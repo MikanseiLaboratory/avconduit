@@ -75,7 +75,8 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | A source that advertises no group matches no requested group | `source::tests::a_source_that_advertises_no_group_matches_nothing` |
 | A discovered source carries the groups and the raw attributes its record advertised | `discovery::tests::the_browser_keeps_the_groups_and_attributes_of_a_txt_record`, `source::tests::advertised_attributes_are_kept_as_they_arrived` |
 | The vector colour path is the scalar path | `color::planar_tests::the_vector_path_matches_the_scalar_path` |
-| A captured picture still decodes to the picture it was captured for | `tests/captures.rs`, one fixture per directory under `fixtures/captures/`; with none it prints where the first one goes |
+| A synthetic picture this repository assembles still decodes to the picture it was encoded from | `tests/captures.rs::every_capture_decodes_to_its_reference_picture` over `fixtures/captures/gradient/` and `fixtures/captures/flat-colour/`, written by `cargo run -p xtask -- fixture <name>` |
+| A captured picture still decodes to the picture it was captured for | `tests/captures.rs::every_capture_decodes_to_its_reference_picture`, one fixture per directory under `fixtures/captures/`; no captured fixture is committed yet, so this row waits for one, while the two synthetic fixtures above keep the harness running |
 | Arbitrary bytes never panic a parser | `properties` in the transport and core crates, and `fuzz_corpus` |
 | Audio converts between float and 16-bit without wrapping | `frame::tests::audio_*` |
 | The same async API runs on any executor | `tests/runtimes.rs`, one scenario under three runtimes |
@@ -112,12 +113,14 @@ implementations are not redistributable. What is repeatable in this repository i
 
 ## Not verified
 
-- Anything about hardware capture: the harness is in place (`tests/captures.rs`,
-  with the conventions in `fixtures/captures/README.md`), but no fixture is
-  committed, so the "Capture-driven conformance" row of `scope.md` still has
-  nothing to compare. It waits for a captured container, the reference picture it
-  must decode to, and a measured PSNR floor; one directory under
-  `fixtures/captures/` is all it takes.
+- Anything about hardware capture: the harness
+  (`tests/captures.rs::every_capture_decodes_to_its_reference_picture`, with the
+  conventions in `fixtures/captures/README.md`) now runs on two checked-in
+  synthetic fixtures, so its parsing, geometry and PSNR checks are exercised.
+  Neither fixture comes from a real stream, so the "Capture-driven conformance"
+  row of `scope.md` still has no peer to compare with. It waits for a captured
+  container, the reference picture it must decode to, and a measured PSNR floor;
+  one directory under `fixtures/captures/` is all it takes.
 - The extended feature set's trust role: the documents describe it and it is not
   implemented.
 - The monitoring wire is plaintext: §3.12's keyless obfuscation is not applied to the

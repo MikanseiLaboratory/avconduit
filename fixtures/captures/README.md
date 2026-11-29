@@ -6,7 +6,8 @@ stream, plus the picture those bytes must decode to. The test needs no network,
 no camera and no capture tool, so it runs on every checkout; it only reads the
 files described here.
 
-With no fixture present, the test passes with one line saying so:
+With the checked-in fixtures it runs each of them and reports its PSNR. With no
+fixture at all it still passes, with one line saying so:
 
 ```
 captures: no fixtures under <workspace>/fixtures/captures; add one directory with frame.bin, expected.txt and reference.rgba, as described in fixtures/captures/README.md
@@ -17,6 +18,46 @@ Run it, with the line visible, with:
 ```sh
 cargo test -p avconduit-relay --test captures -- --nocapture
 ```
+
+## The checked-in synthetic fixtures
+
+The repository ships two fixtures, `gradient/` and `flat-colour/`, so the harness
+has something to run on every checkout. `xtask` writes them, and the same
+commands regenerate them:
+
+```sh
+cargo run -p xtask -- fixture gradient
+cargo run -p xtask -- fixture flat-colour
+```
+
+Each run writes exactly the three files described below. The generator renders a
+deterministic synthetic picture, encodes it with this repository's `ShqEncoder`,
+assembles a container the way the sender does (fixed header, picture extension
+header, payload, with the scramble bit clear because the harness refuses
+scrambled frames), writes the picture that was encoded as `reference.rgba`, and
+measures the PSNR by decoding the assembled container with
+`container::decode_picture`. It prints the measurement and writes `min_psnr` as
+that measurement minus 2 dB. Nothing depends on the clock, the network or the
+host, so the same command produces the same three files.
+
+**What these fixtures prove.** The container header, picture extension header and
+payload that this repository writes parse and decode with its own decoder, at the
+declared layout and size, and the harness's file parsing, geometry checks and PSNR
+check run on a real non-empty stream rather than the "no fixtures" line.
+
+**What they do not prove.** They say nothing about compatibility with a peer. The
+reference is the same picture the encoder consumed, so a disagreement between
+this repository's reading of the format and another implementation's would sit on
+both sides of the comparison. They also do not satisfy the "Capture-driven
+conformance" row of `docs/scope.md`; that needs a container captured from a real
+stream and a reference produced independently of this decoder, as described
+below.
+
+To regenerate after an encoder change, run the two commands and inspect
+`git diff fixtures/captures`. A deterministic fixture whose bytes changed means
+the encoder or the container assembly changed; review that change instead of
+accepting the new bytes. Do not edit `expected.txt` or `reference.rgba` by hand:
+if the measurement moved, rerun the command so the floor moves with it.
 
 ## Layout
 
@@ -95,7 +136,7 @@ the PSNR against this file over all four channels. Every fixture reports its
 measured PSNR, and a mismatch reports the fixture, the dimension or the PSNR
 that failed.
 
-## Making the first fixture from a real stream
+## Making a fixture from a real stream
 
 You need a sender (a camera, a capture card, or a machine playing a still), a
 receiver that puts the picture on screen, and this repository. You do **not**
@@ -257,7 +298,8 @@ Commit `frame.bin`, `expected.txt` and `reference.rgba` when the picture may be
 redistributed — a test pattern, or a scene without people, screens or
 confidential material — and the reference is a reasonable size (a 1280×720
 reference is about 3.5 MiB; keep one or two, not fifty). A committed fixture is
-what makes the regression run for everyone, including CI. Binary files are
+what makes the regression run for everyone, including CI. The two synthetic
+fixtures above are committed for exactly that reason. Binary files are
 welcome here: `.gitignore` only excludes packet captures, and it already makes
 an exception for `fixtures/captures/**/*.pcapng`.
 

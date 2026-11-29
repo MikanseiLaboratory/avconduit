@@ -7,3 +7,5 @@ publish.workspace = true
 description = "Repository chores for avconduit"
 
 [dependencies]
+avconduit-core.workspace = true
+avconduit-relay.workspace = true

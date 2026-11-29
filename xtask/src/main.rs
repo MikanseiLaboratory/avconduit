@@ -3,6 +3,11 @@
 //! `cargo xtask lint-names` walks the shipped surface and fails when a name
 //! that identifies the underlying protocol, its vendor or its origin appears.
 //! Wire constants that must match bytes live in a `wire` module and are exempt.
+//!
+//! `cargo xtask fixture <name>` writes one synthetic picture fixture under
+//! `fixtures/captures/`; see that directory's `README.md`.
+
+mod fixture;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,9 +36,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match command.as_str() {
         "lint-names" => lint_names(),
+        "fixture" => run_fixture(),
         other => {
-            eprintln!("unknown command `{other}`; the available command is `lint-names`");
+            eprintln!(
+                "unknown command `{other}`; the available commands are `fixture <name>` and \
+                 `lint-names`"
+            );
             std::process::exit(2);
+        }
+    }
+}
+
+/// Writes one fixture, printing the measurement and any error.
+fn run_fixture() -> Result<(), Box<dyn std::error::Error>> {
+    let name = std::env::args().nth(2).ok_or(
+        "`fixture` needs a name: run `cargo run -p xtask -- fixture gradient` or \
+         `cargo run -p xtask -- fixture flat-colour`",
+    )?;
+
+    match fixture::write(&name) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            eprintln!("fixture: {error}");
+
+            std::process::exit(1);
         }
     }
 }
