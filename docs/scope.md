@@ -59,7 +59,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Status | Per-connection counters and state, without polling races | statistics type done |
 | Capabilities | What the source says it can do, exposed to the caller | type done, transport planned |
 | Concurrent receivers | Many receivers in one process, each independent | done (64 sessions, 16 per address) |
-| Reconnection | A source that restarts is found again and the session resumes | planned |
+| Reconnection | A source that restarts is found again and the session resumes | done (by address, with backoff) |
 | PTZ receive | A camera's position and status arrive | planned |
 
 ## 4. Runtimes

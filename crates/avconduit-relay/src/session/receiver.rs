@@ -9,9 +9,12 @@
 //!
 //! End of stream exactly at a frame boundary is the clean end of §4.4 and becomes
 //! [`Event::State`] with [`State::Disconnected`]; end of stream inside a frame and
-//! any oversized header ends the session the same way, having been logged. This
-//! layer does not reconnect: address-direct sessions hand the caller the clean end
-//! and leave a new session to the caller. See [`super`] for the full list of gaps.
+//! any oversized header ends the session the same way, having been logged. When the
+//! configured policy asks for it, the receiver reconnects to the same address with an
+//! exponential backoff and reports each attempt as
+//! [`State::Reconnecting`]; reconnecting by
+//! address rather than by name is this layer's choice, because it never resolved a
+//! name. See [`super`] for the full list of gaps.
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     Codec, ColorMatrix, ColorRange, ConduitError, EncodedFrame, Event, Kinds, MediaSource,
-    Metadata, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, State, Statistics,
-    StreamStats, VideoFrame, planes_to_rgba8,
+    Metadata, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy, State,
+    Statistics, StreamStats, VideoFrame, planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
@@ -131,10 +134,8 @@ impl Receiver {
     ///
     /// The same errors as [`Receiver::connect`].
     pub fn connect_with(target: &str, config: &ReceiverConfig) -> Result<Self, ConduitError> {
-        let stream = connect_within_budget(target)?;
-        let mut connection = Connection::new(stream, Limits::DEFAULT)?;
         let shared = Arc::new(Shared {
-            writer: Mutex::new(Some(connection.try_clone()?)),
+            writer: Mutex::new(None),
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
             peer: Mutex::new(Peer::default()),
@@ -148,28 +149,19 @@ impl Receiver {
 
         shared.events.push(Event::State(State::Connecting));
 
-        // The receiver's opening sequence, in the order of §4.2: version, identify,
-        // video, enabled streams, tally. Neither side waits for the other's version;
-        // both write theirs immediately.
-        connection.write_text(Kind::Control, &xml::version())?;
-        connection.write_text(Kind::Control, &xml::identify(RECEIVER_NAME))?;
-        connection.write_text(Kind::Control, &xml::video(REQUESTED_QUALITY))?;
-        connection.write_text(
-            Kind::Control,
-            // §3.7: with no transport attribute this selects the inline carrier,
-            // the only carrier this layer implements (transport.md §2.2).
-            &xml::enabled_streams(
-                config.kinds.contains(Kinds::VIDEO),
-                config.kinds.contains(Kinds::AUDIO),
-                true,
-            ),
-        )?;
-        connection.write_text(Kind::Control, &xml::tally(false, false))?;
+        let connection = open_session(target, config, &shared)?;
 
         shared.events.push(Event::State(State::Connected));
 
+        // The reader owns the session and reconnects by the same address when the
+        // policy asks for it (§4.4). Reconnecting by address rather than by name is
+        // this layer's choice: it never resolved a name in the first place.
         let reader_shared = Arc::clone(&shared);
-        let reader = thread::spawn(move || read_loop(connection, reader_shared));
+        let reader_target = target.to_owned();
+        let reader_config = config.clone();
+        let reader = thread::spawn(move || {
+            read_loop(connection, reader_shared, reader_target, reader_config)
+        });
 
         Ok(Self {
             shared,
@@ -304,34 +296,102 @@ fn connect_within_budget(target: &str) -> Result<TcpStream, ConduitError> {
     }
 }
 
-/// Reads frames until the session ends.
-fn read_loop(mut connection: Connection, shared: Arc<Shared>) {
-    loop {
-        if shared.closed.load(Ordering::Relaxed) {
-            break;
-        }
+/// Connects to `target` and performs the receiver's opening sequence (§4.2).
+///
+/// The five frames go out in order — version, identify, video request, enabled
+/// streams, tally — and neither side waits for the other's version: both write theirs
+/// immediately, so waiting here would deadlock against a conforming source.
+fn open_session(
+    target: &str,
+    config: &ReceiverConfig,
+    shared: &Shared,
+) -> Result<Connection, ConduitError> {
+    let stream = connect_within_budget(target)?;
+    let mut connection = Connection::new(stream, Limits::DEFAULT)?;
 
-        match connection.read_frame_within(SESSION_POLL) {
-            Ok(Wait::Frame(frame)) => {
-                if !handle_frame(frame, &shared) {
+    *lock(&shared.writer) = Some(connection.try_clone()?);
+
+    connection.write_text(Kind::Control, &xml::version())?;
+    connection.write_text(Kind::Control, &xml::identify(RECEIVER_NAME))?;
+    connection.write_text(Kind::Control, &xml::video(REQUESTED_QUALITY))?;
+    connection.write_text(
+        Kind::Control,
+        // §3.7: with no transport attribute this selects the inline carrier, the only
+        // carrier this layer implements (transport.md §2.2).
+        &xml::enabled_streams(
+            config.kinds.contains(Kinds::VIDEO),
+            config.kinds.contains(Kinds::AUDIO),
+            true,
+        ),
+    )?;
+    connection.write_text(Kind::Control, &xml::tally(false, false))?;
+
+    Ok(connection)
+}
+
+/// Reads frames, and reconnects with a backoff when the session ends (§4.4).
+fn read_loop(
+    mut connection: Connection,
+    shared: Arc<Shared>,
+    target: String,
+    config: ReceiverConfig,
+) {
+    let mut attempt: u32 = 0;
+
+    'session: loop {
+        loop {
+            if shared.closed.load(Ordering::Relaxed) {
+                break 'session;
+            }
+
+            match connection.read_frame_within(SESSION_POLL) {
+                Ok(Wait::Frame(frame)) => {
+                    if !handle_frame(frame, &shared) {
+                        break 'session;
+                    }
+                }
+                Ok(Wait::Idle) => {}
+                Ok(Wait::End) => {
+                    // End of stream at a frame boundary is a clean end (§4.4), not an
+                    // error, and still a reason to look for the source again.
+                    log::debug!("source closed the session at a frame boundary");
+                    break;
+                }
+                Err(error) => {
+                    if !shared.closed.load(Ordering::Relaxed) {
+                        log::warn!("session read failed: {error}");
+                    }
+
                     break;
                 }
             }
-            Ok(Wait::Idle) => {}
-            Ok(Wait::End) => {
-                // End of stream at a frame boundary is a clean end (§4.4), not an
-                // error.
-                // UNVERIFIED: §4.4 also asks the receiver to reconnect with a
-                // backoff; this layer reports the clean end and stops.
-                log::debug!("source closed the session at a frame boundary");
-                break;
+        }
+
+        let (min, max) = match config.reconnect {
+            ReconnectPolicy::None => break,
+            ReconnectPolicy::Always { min, max } => (min, max),
+        };
+
+        attempt = attempt.saturating_add(1);
+        shared
+            .events
+            .push(Event::State(State::Reconnecting { attempt }));
+
+        let delay = backoff(min, max, attempt);
+        log::debug!("reconnecting in {delay:?} (attempt {attempt})");
+
+        if !sleep_until(delay, &shared) {
+            break;
+        }
+
+        match open_session(&target, &config, &shared) {
+            Ok(next) => {
+                connection = next;
+                attempt = 0;
+                shared.events.push(Event::State(State::Connected));
             }
             Err(error) => {
-                if !shared.closed.load(Ordering::Relaxed) {
-                    log::warn!("session read failed: {error}");
-                }
-
-                break;
+                log::debug!("reconnect failed: {error}");
             }
         }
     }
@@ -341,6 +401,37 @@ fn read_loop(mut connection: Connection, shared: Arc<Shared>) {
     }
 
     shared.events.close();
+}
+
+/// The delay before attempt `attempt`: doubling from `min`, never past `max`.
+fn backoff(min: Duration, max: Duration, attempt: u32) -> Duration {
+    let factor = 1u32
+        .checked_shl(attempt.saturating_sub(1).min(16))
+        .unwrap_or(u32::MAX);
+
+    min.saturating_mul(factor).min(max)
+}
+
+/// Sleeps in short steps so that a caller's `close` is noticed promptly.
+///
+/// Returns whether the session should carry on; `false` means it was closed while
+/// waiting.
+fn sleep_until(delay: Duration, shared: &Shared) -> bool {
+    let deadline = Instant::now() + delay;
+
+    loop {
+        if shared.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+
+        let now = Instant::now();
+
+        if now >= deadline {
+            return true;
+        }
+
+        thread::sleep(SESSION_POLL.min(deadline - now));
+    }
 }
 
 /// Handles one frame; the return value says whether the session continues.

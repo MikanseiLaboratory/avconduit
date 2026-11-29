@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioFrame, ConduitError, Event, MediaSink, MediaSource, Metadata, PixelFormat, SampleFormat,
-    State, VideoFrame,
+    AudioFrame, ConduitError, Event, MediaSink, MediaSource, Metadata, PixelFormat, ReceiverConfig,
+    ReconnectPolicy, SampleFormat, State, VideoFrame,
 };
 
 use super::receiver::Receiver;
@@ -22,6 +22,17 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the test re-checks a stage that has not finished yet.
 const POLL: Duration = Duration::from_millis(5);
+
+/// A configuration that gives up when the session ends.
+///
+/// The default asks the receiver to reconnect, which is right for a product and wrong
+/// for a test that asserts a terminal state.
+fn no_reconnect() -> ReceiverConfig {
+    ReceiverConfig {
+        reconnect: ReconnectPolicy::None,
+        ..ReceiverConfig::default()
+    }
+}
 
 /// A mid-grey RGBA frame of `width` × `height`.
 fn mid_grey(width: u32, height: u32) -> VideoFrame {
@@ -286,9 +297,11 @@ fn a_source_with_no_receiver_reports_backpressure() {
 
 #[test]
 fn a_closed_source_is_reported_as_a_clean_end() {
+    // Explicitly no reconnection: this test is about the end of a session, not about
+    // what happens next.
     let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
-    let receiver =
-        Receiver::connect(&sender.local_addr().to_string()).expect("connect the receiver");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
     let deadline = Instant::now() + TIMEOUT;
 
     while !sender.is_active() {
@@ -497,7 +510,7 @@ fn the_seventeenth_receiver_from_one_address_is_closed() {
     // The extra connection is refused by a plain close: this source advertises no
     // extension hint, so §2.2 forbids sending it x_idn_refused. It never reaches the
     // media path, whether the refusal arrives before or after its opening sequence.
-    let refused = Receiver::connect(&target);
+    let refused = Receiver::connect_with(&target, &no_reconnect());
 
     send_picture(&sender, &mid_grey(64, 16));
 
@@ -651,4 +664,75 @@ fn loopback_carries_a_metadata_document() {
     }
 
     assert_eq!(received.expect("a document").text.as_ref(), document);
+}
+/// A receiver asks for the source again after it goes away, and rejoins it when it
+/// comes back (§4.4: reconnection with a backoff).
+#[test]
+fn a_receiver_reconnects_when_the_source_returns() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let address = sender.local_addr().to_string();
+
+    let receiver = Receiver::connect_with(
+        &address,
+        &ReceiverConfig {
+            reconnect: ReconnectPolicy::Always {
+                min: Duration::from_millis(50),
+                max: Duration::from_millis(200),
+            },
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    drop(sender);
+
+    // The end of the session is reported as an attempt to reconnect, not a dead end.
+    let deadline = Instant::now() + TIMEOUT;
+    let mut announced = false;
+
+    while !announced {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never reported a reconnect attempt"
+        );
+
+        match receiver.recv(remaining.min(POLL)) {
+            Some(Event::State(State::Reconnecting { attempt })) => {
+                assert!(attempt >= 1, "the attempt counter starts at one");
+                announced = true;
+            }
+            Some(_) => {}
+            None => panic!("the receiver ended without trying to reconnect"),
+        }
+    }
+
+    // The same address, again.
+    let sender = Sender::bind(address.as_str()).expect("rebind the source");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the receiver never rejoined the returning source"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    send_picture(&sender, &mid_grey(64, 16));
+    assert_eq!(next_picture(&receiver).width(), 64);
 }

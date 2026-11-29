@@ -32,11 +32,12 @@
 //!   `ip:port` target, which is what this layer is for, there is nothing to resolve;
 //!   a `host:port` target pays the platform resolver's own time before the bounded
 //!   TCP handshake starts.
-//! - **Reconnection is not implemented.** §4.4 says a receiver that loses its source
-//!   reconnects by name with a backoff. The clean end of a stream is reported as
-//!   [`State::Disconnected`](avconduit_core::State::Disconnected) and the session
-//!   stops; an address-direct caller can open a new one. No backoff state is kept
-//!   and discovery is never consulted.
+//! - **Reconnection goes by address, not by name.** §4.4 has a receiver reconnect
+//!   by name with a backoff so that a source which restarted on a new port is found
+//!   again. This layer never resolved a name, so it retries the address it was given,
+//!   doubling from the configured minimum to its maximum, and reports every attempt as
+//!   [`State::Reconnecting`](avconduit_core::State::Reconnecting). A caller that wants
+//!   the name behaviour can drive [`crate::discovery`] and open a new receiver.
 //! - **Session limits are enforced without the refusal notice.** §2.2 allows 64
 //!   concurrent sessions and 16 from one address; beyond them a new connection is
 //!   closed. `x_idn_refused` is for a receiver that offered `x_idn_ext`, and this
