@@ -142,7 +142,7 @@ would do:
 | Opaque identifiers | The public API names no protocol; a source is a value, not a vendor string | done |
 | `no_std` core | The same frame types work on a host with no operating system | done |
 | Fixed-point colour path | Two independent renderers agree bit for bit | done |
-| Vector colour conversion | The hot path is vectorised, with a scalar path proven equal | planned |
+| Vector colour conversion | The hot path is vectorised, with a scalar path proven equal | done (AVX2; 6 geometries × 2 matrices × 2 ranges byte-identical) |
 | Capture-driven conformance | Every protocol claim has a committed capture or a marked gap | workflow in place |
 | Decoder fuzzing | A malformed stream is an error, never a panic | done (portable corpus; coverage-guided targets in CI) |
 | Compatibility is a test, not a claim | Both directions against the reference bindings, runnable by anyone with the runtime | done (`interop/`) |

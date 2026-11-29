@@ -365,6 +365,17 @@ pub struct PlanarPicture<'a> {
 }
 
 /// The fixed-point coefficients of one conversion.
+/// The pixel geometry a conversion works in.
+#[derive(Clone, Copy)]
+struct Geometry {
+    width: usize,
+    height: usize,
+    chroma_width: usize,
+    chroma_height: usize,
+    step_x: usize,
+    step_y: usize,
+}
+
 #[derive(Clone, Copy)]
 struct Coefficients {
     ky: i64,
@@ -420,6 +431,18 @@ pub fn planes_to_rgba8(
     matrix: ColorMatrix,
     range: ColorRange,
 ) -> Result<(), ConduitError> {
+    convert_with(picture, out, matrix, range, true)
+}
+
+/// The conversion itself, with the choice of path exposed so that the vector and
+/// scalar loops can be compared against each other.
+fn convert_with(
+    picture: &PlanarPicture<'_>,
+    out: &mut [u8],
+    matrix: ColorMatrix,
+    range: ColorRange,
+    vector: bool,
+) -> Result<(), ConduitError> {
     let width = picture.luma.width as usize;
     let height = picture.luma.height as usize;
 
@@ -463,6 +486,29 @@ pub fn planes_to_rgba8(
 
     let c = coefficients(matrix, range);
 
+    // Eight pixels at a time where the geometry allows it; the scalar loop below is
+    // both the fallback and the definition the vector path is tested against.
+    #[cfg(target_arch = "x86_64")]
+    if vector && crate::simd::SimdCaps::detect().avx2 {
+        // SAFETY: the geometry was validated above and the CPU reports AVX2.
+        let geometry = Geometry {
+            width,
+            height,
+            chroma_width,
+            chroma_height,
+            step_x,
+            step_y,
+        };
+
+        // SAFETY: the geometry was validated above and the CPU reports AVX2.
+        if unsafe { convert_rows_avx2(picture, &geometry, &c, out) } {
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = vector;
+
     for row in 0..height {
         let chroma_row = (row / step_y).min(chroma_height - 1);
         let cb_row = chroma_row * picture.cb.stride;
@@ -500,6 +546,202 @@ pub fn planes_to_rgba8(
 #[inline]
 fn clamp_channel(sum: i64) -> u8 {
     ((sum + 32_768) >> 16).clamp(0, 255) as u8
+}
+/// Converts eight pixels at a time with AVX2.
+///
+/// Returns whether it handled the whole picture. The geometry it does not cover — an
+/// alpha plane, a chroma step other than one or two, a width below one vector — is
+/// left to the scalar loop, which is also what this is checked against.
+///
+/// The arithmetic is the scalar one in 32 bits: the intermediate sums stay below 2^31
+/// because a sample is at most 255 and the fixed-point scale is 2^16.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn convert_rows_avx2(
+    picture: &PlanarPicture<'_>,
+    geometry: &Geometry,
+    c: &Coefficients,
+    out: &mut [u8],
+) -> bool {
+    use core::arch::x86_64::*;
+
+    let Geometry {
+        width,
+        height,
+        chroma_width,
+        chroma_height,
+        step_x,
+        step_y,
+    } = *geometry;
+
+    if picture.alpha.is_some() || !(step_x == 1 || step_x == 2) || width < 8 {
+        return false;
+    }
+
+    let ky = _mm256_set1_epi32(c.ky as i32);
+    let kcr_r = _mm256_set1_epi32(c.kcr_r as i32);
+    let kcb_g = _mm256_set1_epi32(c.kcb_g as i32);
+    let kcr_g = _mm256_set1_epi32(c.kcr_g as i32);
+    let kcb_b = _mm256_set1_epi32(c.kcb_b as i32);
+    let yo = _mm256_set1_epi32(c.yo);
+    let mid = _mm256_set1_epi32(32_768);
+    let chroma_mid = _mm256_set1_epi32(128);
+    let zero = _mm256_setzero_si256();
+    let top = _mm256_set1_epi32(255);
+
+    for row in 0..height {
+        let luma_row = row * picture.luma.stride;
+        let chroma_row = (row / step_y).min(chroma_height - 1);
+        let cb_row = chroma_row * picture.cb.stride;
+        let cr_row = chroma_row * picture.cr.stride;
+        let base = row * width;
+
+        let mut column = 0;
+
+        while column + 8 <= width {
+            let luma = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                picture
+                    .luma
+                    .data
+                    .as_ptr()
+                    .add(luma_row + column)
+                    .cast::<__m128i>(),
+            ));
+
+            let (cb_values, cr_values) = if step_x == 1 {
+                let cb = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    picture
+                        .cb
+                        .data
+                        .as_ptr()
+                        .add(cb_row + column)
+                        .cast::<__m128i>(),
+                ));
+                let cr = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    picture
+                        .cr
+                        .data
+                        .as_ptr()
+                        .add(cr_row + column)
+                        .cast::<__m128i>(),
+                ));
+
+                (cb, cr)
+            } else {
+                // Two pixels share one chroma sample; the block starts on an even
+                // column, so four samples cover it.
+                let half = column / 2;
+                let cb = picture.cb.data.as_ptr().add(cb_row + half);
+                let cr = picture.cr.data.as_ptr().add(cr_row + half);
+
+                (
+                    _mm256_setr_epi32(
+                        i32::from(*cb),
+                        i32::from(*cb),
+                        i32::from(*cb.add(1)),
+                        i32::from(*cb.add(1)),
+                        i32::from(*cb.add(2)),
+                        i32::from(*cb.add(2)),
+                        i32::from(*cb.add(3)),
+                        i32::from(*cb.add(3)),
+                    ),
+                    _mm256_setr_epi32(
+                        i32::from(*cr),
+                        i32::from(*cr),
+                        i32::from(*cr.add(1)),
+                        i32::from(*cr.add(1)),
+                        i32::from(*cr.add(2)),
+                        i32::from(*cr.add(2)),
+                        i32::from(*cr.add(3)),
+                        i32::from(*cr.add(3)),
+                    ),
+                )
+            };
+
+            let yv = _mm256_mullo_epi32(_mm256_sub_epi32(luma, yo), ky);
+            let cbv = _mm256_sub_epi32(cb_values, chroma_mid);
+            let crv = _mm256_sub_epi32(cr_values, chroma_mid);
+
+            let red = _mm256_add_epi32(yv, _mm256_mullo_epi32(crv, kcr_r));
+            let green = _mm256_add_epi32(
+                _mm256_add_epi32(yv, _mm256_mullo_epi32(cbv, kcb_g)),
+                _mm256_mullo_epi32(crv, kcr_g),
+            );
+            let blue = _mm256_add_epi32(yv, _mm256_mullo_epi32(cbv, kcb_b));
+
+            let mut reds = [0i32; 8];
+            let mut greens = [0i32; 8];
+            let mut blues = [0i32; 8];
+
+            _mm256_storeu_si256(
+                reds.as_mut_ptr().cast::<__m256i>(),
+                clamp_avx2(red, mid, zero, top),
+            );
+            _mm256_storeu_si256(
+                greens.as_mut_ptr().cast::<__m256i>(),
+                clamp_avx2(green, mid, zero, top),
+            );
+            _mm256_storeu_si256(
+                blues.as_mut_ptr().cast::<__m256i>(),
+                clamp_avx2(blue, mid, zero, top),
+            );
+
+            for index in 0..8 {
+                let at = (base + column + index) * 4;
+
+                out[at] = reds[index] as u8;
+                out[at + 1] = greens[index] as u8;
+                out[at + 2] = blues[index] as u8;
+                out[at + 3] = 0xFF;
+            }
+
+            column += 8;
+        }
+
+        // The remainder of the row, and any row the vector loop did not finish.
+        for column in column..width {
+            let chroma_column = (column / step_x).min(chroma_width - 1);
+
+            let luma = i64::from(picture.luma.data[luma_row + column]);
+            let cb = i64::from(picture.cb.data[cb_row + chroma_column]) - 128;
+            let cr = i64::from(picture.cr.data[cr_row + chroma_column]) - 128;
+
+            let yv = (luma - i64::from(c.yo)) * c.ky;
+
+            let at = (base + column) * 4;
+
+            out[at] = clamp_channel(yv + c.kcr_r * cr);
+            out[at + 1] = clamp_channel(yv + c.kcb_g * cb + c.kcr_g * cr);
+            out[at + 2] = clamp_channel(yv + c.kcb_b * cb);
+            out[at + 3] = 0xFF;
+        }
+    }
+
+    true
+}
+
+/// The scalar clamp, eight lanes at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn clamp_avx2(
+    value: core::arch::x86_64::__m256i,
+    mid: core::arch::x86_64::__m256i,
+    zero: core::arch::x86_64::__m256i,
+    top: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+
+    let shifted = _mm256_srai_epi32(_mm256_add_epi32(value, mid), 16);
+
+    _mm256_max_epi32(_mm256_min_epi32(shifted, top), zero)
 }
 
 #[cfg(test)]
@@ -686,5 +928,97 @@ mod planar_tests {
         assert!(
             planes_to_rgba8(&picture, &mut out, ColorMatrix::BT709, ColorRange::Limited).is_err()
         );
+    }
+
+    /// The vector path must produce exactly what the scalar path produces.
+    ///
+    /// Not "close": the same bytes. Anything else would mean the two disagree about a
+    /// round, a clamp or an edge column, and a caller that switched machines would see
+    /// a different picture.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_vector_path_matches_the_scalar_path() {
+        use crate::simd::SimdCaps;
+
+        if !SimdCaps::detect().avx2 {
+            return;
+        }
+
+        // Chroma steps of one and two, widths that are and are not a multiple of the
+        // vector width, and heights that exercise the chroma row mapping.
+        let cases = [
+            (8usize, 8usize, 1usize, 1usize),
+            (37, 23, 2, 2),
+            (64, 32, 2, 1),
+            (33, 17, 1, 1),
+            (16, 4, 2, 2),
+            (71, 13, 1, 2),
+        ];
+
+        let mut seed = 0x1234_5678u32;
+
+        for (width, height, step_x, step_y) in cases {
+            let chroma_width = width.div_ceil(step_x);
+            let chroma_height = height.div_ceil(step_y);
+
+            let luma: Vec<u8> = (0..width * height)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+
+                    (seed >> 16) as u8
+                })
+                .collect();
+            let cb: Vec<u8> = (0..chroma_width * chroma_height)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+
+                    (seed >> 16) as u8
+                })
+                .collect();
+            let cr: Vec<u8> = (0..chroma_width * chroma_height)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+
+                    (seed >> 16) as u8
+                })
+                .collect();
+
+            let picture = PlanarPicture {
+                luma: PlaneView {
+                    data: &luma,
+                    stride: width,
+                    width: width as u32,
+                    height: height as u32,
+                },
+                cb: PlaneView {
+                    data: &cb,
+                    stride: chroma_width,
+                    width: chroma_width as u32,
+                    height: chroma_height as u32,
+                },
+                cr: PlaneView {
+                    data: &cr,
+                    stride: chroma_width,
+                    width: chroma_width as u32,
+                    height: chroma_height as u32,
+                },
+                alpha: None,
+            };
+
+            for matrix in [ColorMatrix::BT709, ColorMatrix::BT601] {
+                for range in [ColorRange::Limited, ColorRange::Full] {
+                    let mut scalar = vec![0u8; width * height * 4];
+                    let mut vector = vec![0u8; width * height * 4];
+
+                    convert_with(&picture, &mut scalar, matrix, range, false).expect("scalar");
+                    convert_with(&picture, &mut vector, matrix, range, true).expect("vector");
+
+                    assert_eq!(
+                        scalar, vector,
+                        "{width}x{height} step {step_x}x{step_y}, {matrix:?} {range:?}"
+                    );
+                }
+            }
+        }
     }
 }
