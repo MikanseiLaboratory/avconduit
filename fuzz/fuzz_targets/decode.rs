@@ -19,7 +19,9 @@ const LAYOUTS: [Layout; 5] = [
 ];
 
 fuzz_target!(|data: &[u8]| {
-    if data.is_empty() {
+    // Three bytes select the layout and the geometry; anything shorter has nothing to
+    // slice.
+    if data.len() < 3 {
         return;
     }
 
