@@ -37,8 +37,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioFrame, Codec, ConduitError, EncodedFrame, MediaSink, Metadata, Statistics, StreamQuality,
-    StreamStats, VideoFrame,
+    AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, MediaSink, Metadata, Statistics,
+    StreamQuality, StreamStats, VideoFrame,
 };
 
 use super::audio;
@@ -670,6 +670,81 @@ impl MediaSink for Sender {
         Ok(())
     }
 
+    fn send_encoded_audio(&self, unit: &EncodedAudio) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        // The caller named the codec and the geometry; the transport only tags the
+        // payload and writes the bytes. The limits of `audio.md` §3.5 apply to every
+        // audio header, so a geometry the receiver would refuse is refused here rather
+        // than written and counted as sent.
+        let stamp = unit.pts.map_or_else(wall_clock, stamp_of);
+        let header = audio::AudioHeader {
+            fourcc: audio::tag_for(unit.codec),
+            samples: unit.samples,
+            channels: unit.channels,
+            rate: unit.rate,
+            timecode: stamp,
+            timestamp: stamp,
+            metadata: String::new(),
+        };
+
+        if let Err(error) = header.check() {
+            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return Err(error);
+        }
+
+        let _sending = lock(&self.shared.media);
+        let sessions = self.shared.active_sessions();
+
+        if sessions.is_empty() {
+            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return Err(ConduitError::Backpressure);
+        }
+
+        let mut written = 0u64;
+
+        for session in sessions {
+            if !session.active.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let result = lock(&session.writer)
+                .as_mut()
+                .map(|connection| connection.write_audio(&header, &unit.data));
+
+            match result {
+                Some(Ok(())) => written += 1,
+                Some(Err(error)) => {
+                    log::debug!(
+                        "a compressed audio write ended the session with {}: {error}",
+                        session.peer
+                    );
+
+                    self.shared.retire(&session);
+                }
+                None => {}
+            }
+        }
+
+        if written == 0 {
+            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return Err(ConduitError::Backpressure);
+        }
+
+        self.shared.audio_frames.fetch_add(1, Ordering::Relaxed);
+        self.shared.audio_bytes.fetch_add(
+            (unit.data.len() as u64).saturating_mul(written),
+            Ordering::Relaxed,
+        );
+
+        Ok(())
+    }
+
     fn send_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError> {
         if self.shared.closed.load(Ordering::Relaxed) {
             return Err(ConduitError::Disconnected);
@@ -1178,6 +1253,13 @@ fn wall_clock() -> i64 {
             i64::try_from(nanos / 100).unwrap_or(i64::MAX)
         })
         .unwrap_or(0)
+}
+
+/// Converts a duration since the Unix epoch to the wire's 100 ns unit.
+fn stamp_of(since: Duration) -> i64 {
+    let nanos = since.as_nanos();
+
+    i64::try_from(nanos / 100).unwrap_or(i64::MAX)
 }
 
 /// Locks a mutex, recovering from a poisoned lock rather than panicking.

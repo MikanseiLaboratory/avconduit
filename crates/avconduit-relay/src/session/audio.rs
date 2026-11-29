@@ -8,155 +8,29 @@
 //! payload bytes at all, so a block's length depends on its content: a receiver
 //! must compute the expected length from the scales and reject anything else.
 
-use avconduit_core::{AudioFrame, ConduitError, SampleFormat};
+use avconduit_core::{AudioCodec, AudioFrame, ConduitError, SampleFormat};
 
-/// Length of the fixed part of the audio extension header (§3.2).
-pub const FIXED_LEN: usize = 32;
+pub use crate::wire::audio::{
+    AudioHeader, FIXED_LEN, FOURCC_AAC, FOURCC_FOWT, FOURCC_IDF3, MAX_CHANNELS, MAX_RATE,
+    MAX_SAMPLES, MAX_TOTAL, MIN_RATE,
+};
 
-/// The codec tag of the standard block-scaled payload (§3.2).
-pub const FOURCC_FOWT: [u8; 4] = *b"fowt";
-
-/// The codec tag of the lossless float payload (§3.2).
-pub const FOURCC_IDF3: [u8; 4] = *b"IDF3";
-
-/// Samples per channel allowed in one block (§3.5).
-pub const MAX_SAMPLES: u32 = 1 << 18;
-
-/// Samples in one block across every channel (§3.5).
-pub const MAX_TOTAL: u32 = 1 << 22;
-
-/// Channels allowed before any allocation (§3.5).
-pub const MAX_CHANNELS: u32 = 1024;
-
-/// Lowest accepted sample rate (§3.5).
-pub const MIN_RATE: u32 = 8_000;
-
-/// Highest accepted sample rate (§3.5).
-pub const MAX_RATE: u32 = 384_000;
-
-/// The extension header that precedes one audio payload (§3.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AudioHeader {
-    /// The codec tag selecting the payload format.
-    pub fourcc: [u8; 4],
-    /// Sample frames in this block, per channel.
-    pub samples: u32,
-    /// Channels carried.
-    pub channels: u32,
-    /// Sample rate in hertz.
-    pub rate: u32,
-    /// Source timecode in units of 100 ns.
-    pub timecode: i64,
-    /// Source timestamp in units of 100 ns since the Unix epoch.
-    pub timestamp: i64,
-    /// Optional per-block metadata, up to the first NUL.
-    pub metadata: String,
+/// The codec an extension header's tag selects, when this build knows it.
+pub fn codec_from_tag(tag: [u8; 4]) -> Option<AudioCodec> {
+    match tag {
+        FOURCC_FOWT => Some(AudioCodec::BlockScaled),
+        FOURCC_IDF3 => Some(AudioCodec::Float),
+        FOURCC_AAC => Some(AudioCodec::Aac),
+        _ => None,
+    }
 }
 
-impl AudioHeader {
-    /// The header for a standard block-scaled block.
-    pub fn fowt(samples: u32, channels: u32, rate: u32) -> Self {
-        Self {
-            fourcc: FOURCC_FOWT,
-            samples,
-            channels,
-            rate,
-            timecode: 0,
-            timestamp: 0,
-            metadata: String::new(),
-        }
-    }
-
-    /// Whether the payload is the standard block-scaled format.
-    pub fn is_block_scaled(&self) -> bool {
-        self.fourcc == FOURCC_FOWT
-    }
-
-    /// Reads an extension header.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConduitError::Invalid`] when the buffer is shorter than the fixed
-    /// part, the geometry breaks the limits of §3.5, or the metadata is not UTF-8.
-    pub fn parse(bytes: &[u8]) -> Result<Self, ConduitError> {
-        if bytes.len() < FIXED_LEN {
-            return Err(ConduitError::Invalid(
-                "audio header is shorter than its fixed part (audio.md §3.2)",
-            ));
-        }
-
-        let mut fourcc = [0u8; 4];
-        fourcc.copy_from_slice(&bytes[0..4]);
-
-        let header = Self {
-            fourcc,
-            samples: read_u32(bytes, 4),
-            channels: read_u32(bytes, 8),
-            rate: read_u32(bytes, 12),
-            timecode: read_i64(bytes, 16),
-            timestamp: read_i64(bytes, 24),
-            metadata: String::new(),
-        };
-
-        header.check()?;
-
-        let tail = &bytes[FIXED_LEN..];
-        let end = tail
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(tail.len());
-        let metadata = core::str::from_utf8(&tail[..end])
-            .map_err(|_| ConduitError::Invalid("audio metadata is not UTF-8 (audio.md §3.2)"))?;
-
-        Ok(Self {
-            metadata: metadata.into(),
-            ..header
-        })
-    }
-
-    /// Writes the header, metadata included, with a terminating NUL.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![0u8; FIXED_LEN + self.metadata.len() + 1];
-
-        out[0..4].copy_from_slice(&self.fourcc);
-        out[4..8].copy_from_slice(&self.samples.to_le_bytes());
-        out[8..12].copy_from_slice(&self.channels.to_le_bytes());
-        out[12..16].copy_from_slice(&self.rate.to_le_bytes());
-        out[16..24].copy_from_slice(&self.timecode.to_le_bytes());
-        out[24..32].copy_from_slice(&self.timestamp.to_le_bytes());
-        out[FIXED_LEN..FIXED_LEN + self.metadata.len()].copy_from_slice(self.metadata.as_bytes());
-
-        out
-    }
-
-    /// Rejects a geometry the decoder must not allocate for (§3.5).
-    fn check(&self) -> Result<(), ConduitError> {
-        if self.channels == 0 || self.channels > MAX_CHANNELS {
-            return Err(ConduitError::Invalid(
-                "audio channel count is outside the allowed range (audio.md §3.5)",
-            ));
-        }
-
-        if self.samples > MAX_SAMPLES {
-            return Err(ConduitError::Invalid(
-                "audio block has more samples per channel than allowed (audio.md §3.5)",
-            ));
-        }
-
-        if u64::from(self.channels) * u64::from(self.samples) > u64::from(MAX_TOTAL) {
-            return Err(ConduitError::Invalid(
-                "audio block has more samples in total than allowed (audio.md §3.5)",
-            ));
-        }
-
-        if !(MIN_RATE..=MAX_RATE).contains(&self.rate) {
-            return Err(ConduitError::Invalid(
-                "audio sample rate is outside the allowed range (audio.md §3.5)",
-            ));
-        }
-
-        Ok(())
+/// The tag that selects `codec`.
+pub const fn tag_for(codec: AudioCodec) -> [u8; 4] {
+    match codec {
+        AudioCodec::BlockScaled => FOURCC_FOWT,
+        AudioCodec::Float => FOURCC_IDF3,
+        AudioCodec::Aac => FOURCC_AAC,
     }
 }
 
@@ -391,26 +265,22 @@ fn check_geometry(channels: usize, samples: usize) -> Result<(), ConduitError> {
     Ok(())
 }
 
-fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
-
-fn read_i64(bytes: &[u8], at: usize) -> i64 {
-    i64::from_le_bytes([
-        bytes[at],
-        bytes[at + 1],
-        bytes[at + 2],
-        bytes[at + 3],
-        bytes[at + 4],
-        bytes[at + 5],
-        bytes[at + 6],
-        bytes[at + 7],
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_tags_are_the_documented_ones() {
+        assert_eq!(tag_for(AudioCodec::BlockScaled), *b"fowt");
+        assert_eq!(tag_for(AudioCodec::Float), *b"IDF3");
+        assert_eq!(tag_for(AudioCodec::Aac), [0xFF, 0x00, 0x00, 0x00]);
+
+        for codec in [AudioCodec::BlockScaled, AudioCodec::Float, AudioCodec::Aac] {
+            assert_eq!(codec_from_tag(tag_for(codec)), Some(codec));
+        }
+
+        assert_eq!(codec_from_tag(*b"XXXX"), None);
+    }
 
     #[test]
     fn a_header_round_trips() {

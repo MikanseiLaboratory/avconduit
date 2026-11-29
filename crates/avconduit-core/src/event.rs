@@ -1,6 +1,6 @@
 //! The events a receiver can report.
 
-use crate::frame::{AudioFrame, EncodedFrame, VideoFrame};
+use crate::frame::{AudioFrame, EncodedAudio, EncodedFrame, VideoFrame};
 use crate::metadata::Metadata;
 
 /// A frame in either decoded or compressed form.
@@ -39,6 +39,8 @@ pub enum Event {
     Encoded(EncodedFrame),
     /// A block of audio.
     Audio(AudioFrame),
+    /// A compressed audio access unit, passed through without decoding.
+    EncodedAudio(EncodedAudio),
     /// Metadata such as tally or titles.
     Metadata(Metadata),
     /// A change of connection state.
@@ -58,6 +60,14 @@ impl Event {
     pub fn as_audio(&self) -> Option<&AudioFrame> {
         match self {
             Self::Audio(frame) => Some(frame),
+            _ => None,
+        }
+    }
+
+    /// The compressed audio inside, if this event is an encoded audio unit.
+    pub fn as_encoded_audio(&self) -> Option<&EncodedAudio> {
+        match self {
+            Self::EncodedAudio(unit) => Some(unit),
             _ => None,
         }
     }

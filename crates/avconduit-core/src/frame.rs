@@ -303,6 +303,105 @@ impl fmt::Debug for EncodedFrame {
     }
 }
 
+/// A compressed audio codec carried inside an [`EncodedAudio`].
+///
+/// These are the three payload formats the audio extension header can select: the
+/// standard block-scaled format, the lossless float format, and a compressed access
+/// unit whose bytes the transport never inspects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AudioCodec {
+    /// The standard block-scaled 16-bit payload.
+    BlockScaled,
+    /// The lossless float payload.
+    Float,
+    /// A compressed access unit (AAC).
+    Aac,
+}
+
+impl fmt::Display for AudioCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BlockScaled => "block-scaled",
+            Self::Float => "float",
+            Self::Aac => "aac",
+        })
+    }
+}
+
+/// One compressed audio access unit, passed through without decoding.
+///
+/// This is the audio counterpart of [`EncodedFrame`]: the caller encoded the bytes, and
+/// the transport carries them with the codec tag and the geometry that the audio
+/// extension header needs. The geometry is not in the payload, so it travels beside it.
+#[derive(Clone)]
+pub struct EncodedAudio {
+    /// The codec.
+    pub codec: AudioCodec,
+    /// Samples per channel in this block.
+    pub samples: u32,
+    /// Channel count.
+    pub channels: u32,
+    /// Sample rate in hertz.
+    pub rate: u32,
+    /// The compressed bytes.
+    pub data: Arc<[u8]>,
+    /// The presentation timestamp, if known.
+    ///
+    /// Measured from the Unix epoch in the wire's 100 ns unit. `None` means the
+    /// source did not stamp this access unit.
+    pub pts: Option<Duration>,
+}
+
+impl EncodedAudio {
+    /// Wraps one compressed audio access unit.
+    ///
+    /// The caller supplies the geometry the header carries; the transport neither
+    /// derives it from the payload nor changes it. A transport that can carry
+    /// compressed audio refuses a geometry the protocol does not allow.
+    pub fn new(
+        codec: AudioCodec,
+        samples: u32,
+        channels: u32,
+        rate: u32,
+        data: impl Into<Arc<[u8]>>,
+    ) -> Self {
+        Self {
+            codec,
+            samples,
+            channels,
+            rate,
+            data: data.into(),
+            pts: None,
+        }
+    }
+
+    /// Sets the presentation timestamp.
+    ///
+    /// The timestamp is the instant this access unit belongs on the wire clock: 100 ns
+    /// units since the Unix epoch, held as a [`Duration`] since that epoch. A transport
+    /// that carries the audio on the clock writes it into the extension header. Nothing
+    /// is set by default.
+    #[must_use]
+    pub fn with_pts(mut self, pts: Duration) -> Self {
+        self.pts = Some(pts);
+
+        self
+    }
+}
+
+impl fmt::Debug for EncodedAudio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncodedAudio")
+            .field("codec", &self.codec)
+            .field("samples", &self.samples)
+            .field("channels", &self.channels)
+            .field("rate", &self.rate)
+            .field("bytes", &self.data.len())
+            .field("pts", &self.pts)
+            .finish()
+    }
+}
+
 /// Sample layout of an audio frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SampleFormat {

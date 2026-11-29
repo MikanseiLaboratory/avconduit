@@ -37,9 +37,9 @@
 //! the audio simply waits for one, up to its own cap. [`SyncedReceiver::statistics`]
 //! reports the delivered pairs and the counts of what was dropped.
 //!
-//! Compressed pictures (already encoded by the sender) and metadata documents are
-//! passed through in a [`SyncedFrame`] without being paired with audio, because
-//! their timing is the caller's business. Connection state changes are passed
+//! Compressed pictures, compressed audio (already encoded by the sender) and metadata
+//! documents are passed through in a [`SyncedFrame`] without being paired with audio,
+//! because their timing is the caller's business. Connection state changes are passed
 //! through the same way.
 
 use std::collections::VecDeque;
@@ -47,7 +47,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use avconduit_core::{
-    AudioFrame, EncodedFrame, Event, Metadata, State, Statistics, StreamStats, VideoFrame,
+    AudioFrame, EncodedAudio, EncodedFrame, Event, Metadata, State, Statistics, StreamStats,
+    VideoFrame,
 };
 
 use crate::receiver::Receiver;
@@ -86,6 +87,9 @@ pub enum SyncedFrame {
     /// A compressed access unit, passed through without pairing.
     Encoded(EncodedFrame),
 
+    /// A compressed audio access unit, passed through without pairing.
+    EncodedAudio(EncodedAudio),
+
     /// A metadata document, passed through without pairing.
     Metadata(Metadata),
 
@@ -114,6 +118,14 @@ impl SyncedFrame {
     pub fn encoded(&self) -> Option<&EncodedFrame> {
         match self {
             Self::Encoded(frame) => Some(frame),
+            _ => None,
+        }
+    }
+
+    /// The compressed audio access unit, when this frame is one.
+    pub fn encoded_audio(&self) -> Option<&EncodedAudio> {
+        match self {
+            Self::EncodedAudio(unit) => Some(unit),
             _ => None,
         }
     }
@@ -165,9 +177,9 @@ impl SyncedFrame {
 /// of memory and a visible counter. [`statistics`](Self::statistics) reports the
 /// delivered pairs and both drop counts.
 ///
-/// Compressed pictures and metadata documents pass through without being paired
-/// with audio, and connection state changes pass through the same way, because their
-/// timing is the caller's business.
+/// Compressed pictures, compressed audio and metadata documents pass through without
+/// being paired with audio, and connection state changes pass through the same way,
+/// because their timing is the caller's business.
 pub struct SyncedReceiver {
     /// The stream being read.
     receiver: Receiver,
@@ -391,6 +403,7 @@ impl Buffer {
                 }
             }
             Event::Encoded(frame) => self.output.push_back(SyncedFrame::Encoded(frame)),
+            Event::EncodedAudio(unit) => self.output.push_back(SyncedFrame::EncodedAudio(unit)),
             Event::Metadata(metadata) => self.output.push_back(SyncedFrame::Metadata(metadata)),
             Event::State(state) => self.output.push_back(SyncedFrame::State(state)),
         }

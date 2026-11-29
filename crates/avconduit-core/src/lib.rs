@@ -45,7 +45,8 @@ pub use config::{DiscoveryConfig, ReceiverConfig, ReconnectPolicy, SenderConfig}
 pub use error::ConduitError;
 pub use event::{Event, Frame, State};
 pub use frame::{
-    AudioFrame, Codec, EncodedFrame, PictureInfo, PixelFormat, SampleFormat, VideoFrame,
+    AudioCodec, AudioFrame, Codec, EncodedAudio, EncodedFrame, PictureInfo, PixelFormat,
+    SampleFormat, VideoFrame,
 };
 pub use kinds::Kinds;
 pub use metadata::Metadata;

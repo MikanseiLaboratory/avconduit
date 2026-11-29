@@ -85,7 +85,7 @@ everything else here.
 |---|---|---|
 | Compressed picture, send | A caller-encoded H.264/HEVC access unit goes on the wire unchanged | done |
 | Compressed picture, receive | An access unit arrives without being decoded, with geometry and codec | done |
-| Compressed audio, send/receive | AAC access units passed through the same way | planned |
+| Compressed audio, send/receive | AAC access units passed through the same way | done (a caller-encoded access unit is tagged with the compressed codec in the audio header and handed back with its geometry and timestamp; the `audio.md` §3.5 bounds are enforced on both sides; `session::tests::loopback_carries_a_compressed_audio_unit`, `session::tests::compressed_audio_outside_the_geometry_bounds_is_refused`, `tests/forward.rs::a_compressed_audio_unit_crosses_a_relay_unchanged`) |
 | Caller-provided receive buffers | The caller lends one slice; each picture is converted straight into it and only its geometry and timestamp come back, so a loop that reuses the buffer allocates nothing per picture for the delivery. The decoder's own plane scratch is still allocated per picture, and the ordinary `recv` path still builds its own frame buffer | done (relay transport and facade: `MediaSource::recv_video_into`, `Receiver::recv_video_into`; a slice too small for the picture is refused with `ConduitError::BufferTooSmall` and nothing is written, so a size the caller did not expect is reported rather than truncated; `session::tests::several_pictures_are_delivered_into_one_reused_buffer`, `session::tests::a_receive_buffer_too_small_is_refused_and_the_receiver_carries_on`, `session::tests::a_picture_larger_than_the_buffer_is_reported_not_truncated`, `tests/facade.rs::the_facade_delivers_pictures_into_a_reused_buffer`) |
 | Dynamic quality control | A receiver changes its requested quality mid-session and the source follows | done (the receiver asks with a control message; the source switches mid-session, serves the lowest quality any session asked for, and returns to the full stream when the reduced session leaves; `session::tests::a_receiver_asks_for_the_reduced_stream_and_gets_it`, `session::tests::two_receivers_share_the_lowest_requested_stream`) |
 | Queued send with completion | A submission is acknowledged when its bytes reached the wire | done |
@@ -94,8 +94,8 @@ everything else here.
 | Extended source information | Discovery results carry more than a name and an address | done (`SourceInfo` carries the source's groups and every attribute its record advertised, key and value exactly as they arrived; `source::tests::advertised_attributes_are_kept_as_they_arrived`, `discovery::tests::the_browser_keeps_the_groups_and_attributes_of_a_txt_record`) |
 | KVM input | Keyboard and wheel/mouse events cross the connection | planned (needs captures; the framing is not in the documents) |
 
-Two of these are already covered by work recorded above: the compressed picture path
-in both directions, and the tally and capability exchange of section 3.
+Some of these are already covered by work recorded above: the compressed picture and
+audio paths in both directions, and the tally and capability exchange of section 3.
 ## 5. Interoperability matrix
 
 Senders × receivers, run as one script. "Address" means the receiver was given

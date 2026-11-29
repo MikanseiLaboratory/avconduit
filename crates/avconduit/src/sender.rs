@@ -5,8 +5,8 @@ use std::sync::Arc;
 #[cfg(feature = "async")]
 use avconduit_core::Notifier;
 use avconduit_core::{
-    AudioFrame, ConduitError, EncodedFrame, Kinds, MediaSink, Metadata, SenderConfig, Statistics,
-    StreamQuality, Transport, VideoFrame,
+    AudioFrame, ConduitError, EncodedAudio, EncodedFrame, Kinds, MediaSink, Metadata, SenderConfig,
+    Statistics, StreamQuality, Transport, VideoFrame,
 };
 
 /// Publishes one named source.
@@ -130,6 +130,22 @@ impl Sender {
     /// behind.
     pub fn send_encoded(&self, frame: EncodedFrame) -> Result<(), ConduitError> {
         self.sink.send_encoded(&frame)
+    }
+
+    /// Offers a compressed audio access unit the caller has already encoded.
+    ///
+    /// The transport wraps it in an audio container carrying the caller's codec, the
+    /// block geometry and the timestamp; nothing decodes or re-encodes it, so a caller
+    /// that owns an encoder keeps control of the codec and the block size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when this transport cannot carry
+    /// compressed audio, [`ConduitError::Invalid`] when the geometry breaks the
+    /// protocol's bounds, and [`ConduitError::Backpressure`] when the network is
+    /// behind.
+    pub fn send_encoded_audio(&self, unit: EncodedAudio) -> Result<(), ConduitError> {
+        self.sink.send_encoded_audio(&unit)
     }
 
     /// Publishes metadata such as titles and tally.

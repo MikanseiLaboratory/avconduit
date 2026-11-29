@@ -14,7 +14,7 @@ use core::time::Duration;
 use crate::config::{ReceiverConfig, SenderConfig};
 use crate::error::ConduitError;
 use crate::event::Event;
-use crate::frame::{AudioFrame, EncodedFrame, PictureInfo, VideoFrame};
+use crate::frame::{AudioFrame, EncodedAudio, EncodedFrame, PictureInfo, VideoFrame};
 use crate::kinds::Kinds;
 use crate::metadata::Metadata;
 use crate::quality::StreamQuality;
@@ -167,6 +167,17 @@ pub trait MediaSink: Send + Sync {
         let _ = frame;
 
         Err(ConduitError::Unsupported("compressed pictures"))
+    }
+
+    /// Offers one compressed audio access unit, already encoded by the caller.
+    ///
+    /// The transport wraps it in an audio container carrying the caller's codec,
+    /// geometry and timestamp; nothing decodes or re-encodes it. A transport that
+    /// cannot carry compressed audio reports [`ConduitError::Unsupported`].
+    fn send_encoded_audio(&self, unit: &EncodedAudio) -> Result<(), ConduitError> {
+        let _ = unit;
+
+        Err(ConduitError::Unsupported("compressed audio"))
     }
 
     /// Publishes metadata such as titles and tally.

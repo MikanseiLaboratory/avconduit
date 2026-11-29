@@ -5,13 +5,16 @@
 //! vocabulary — which is why the rest of the crate never spells them out, and
 //! why the name guard exempts this directory.
 //!
-//! Each item cites the chapter of `docs/protocol/video.md` that fixes it.
+//! Each item cites the chapter of `docs/protocol/video.md` or
+//! `docs/protocol/audio.md` that fixes it.
 
+pub mod audio;
 pub mod frame;
 pub mod layout;
 pub mod names;
 pub mod picture;
 
+pub use audio::AudioHeader;
 pub use frame::{FrameHeader, HEADER_LEN, Kind};
 pub use layout::{Layout, Sampling};
 pub use picture::{FIXED_LEN, Field, PictureHeader};

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioFrame, Codec, ConduitError, EncodedFrame, Event, MediaSink, MediaSource, Metadata,
-    PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy, SampleFormat, State, StreamQuality,
-    VideoFrame,
+    AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, Event, MediaSink,
+    MediaSource, Metadata, PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy, SampleFormat,
+    State, StreamQuality, VideoFrame,
 };
 
 use super::receiver::Receiver;
@@ -249,6 +249,50 @@ fn send_audio_block(sender: &Sender, frame: &AudioFrame) {
                 std::thread::sleep(POLL);
             }
             Err(error) => panic!("the source could not send audio: {error}"),
+        }
+    }
+}
+
+/// Waits for the next compressed audio access unit, ignoring other events.
+fn next_encoded_audio(receiver: &Receiver) -> EncodedAudio {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never delivered a compressed audio unit"
+        );
+
+        match receiver.recv(remaining.min(POLL)) {
+            Some(Event::EncodedAudio(unit)) => return unit,
+            Some(Event::State(State::Disconnected)) => {
+                panic!("the session ended before a compressed audio unit arrived")
+            }
+            Some(_) => {}
+            None => {}
+        }
+    }
+}
+
+/// Offers one compressed audio access unit, waiting out the moment before any session
+/// has a path.
+fn send_compressed_audio(sender: &Sender, unit: &EncodedAudio) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        match sender.send_encoded_audio(unit) {
+            Ok(()) => return,
+            Err(ConduitError::Backpressure) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never accepted the compressed audio unit"
+                );
+
+                std::thread::sleep(POLL);
+            }
+            Err(error) => panic!("the source could not send compressed audio: {error}"),
         }
     }
 }
@@ -936,6 +980,96 @@ fn loopback_carries_a_compressed_picture() {
     assert_eq!(frame.codec, Codec::H264);
     assert_eq!((frame.width, frame.height), (640, 360));
     assert_eq!(frame.data.as_ref(), bytes.as_ref());
+}
+
+/// Audio the caller encoded travels unchanged, tagged with its codec and carrying the
+/// geometry and timestamp the caller gave (`audio.md` §3.2).
+#[test]
+fn loopback_carries_a_compressed_audio_unit() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    // Not a real access unit: the transport must not care what the bytes mean.
+    let bytes: Arc<[u8]> = vec![0x21, 0x10, 0x05, 0xFF, 0x00, 0x80].into();
+    let sent = EncodedAudio::new(AudioCodec::Aac, 1024, 2, 48_000, Arc::clone(&bytes))
+        .with_pts(Duration::from_millis(1_700_000_000_000));
+
+    send_compressed_audio(&sender, &sent);
+
+    let unit = next_encoded_audio(&receiver);
+
+    assert_eq!(unit.codec, AudioCodec::Aac);
+    assert_eq!((unit.samples, unit.channels, unit.rate), (1024, 2, 48_000));
+    assert_eq!(unit.data.as_ref(), bytes.as_ref());
+    assert_eq!(unit.pts, sent.pts, "the timestamp changed in transit");
+}
+
+/// The geometry bounds of `audio.md` §3.5 apply to a compressed unit on the sending
+/// side too: a zero channel count or an out-of-range rate is refused, not written.
+#[test]
+fn compressed_audio_outside_the_geometry_bounds_is_refused() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    let bytes: Arc<[u8]> = vec![0u8; 16].into();
+    let no_channels = EncodedAudio::new(AudioCodec::Aac, 480, 0, 48_000, Arc::clone(&bytes));
+
+    assert!(
+        matches!(
+            sender.send_encoded_audio(&no_channels),
+            Err(ConduitError::Invalid(_))
+        ),
+        "a zero channel count was not refused"
+    );
+
+    let bad_rate = EncodedAudio::new(AudioCodec::Aac, 480, 2, 1_000, Arc::clone(&bytes));
+
+    assert!(
+        matches!(
+            sender.send_encoded_audio(&bad_rate),
+            Err(ConduitError::Invalid(_))
+        ),
+        "an out-of-range sample rate was not refused"
+    );
+
+    // Neither unit was written, and neither counted as sent.
+    let stats = sender.statistics();
+
+    assert_eq!(stats.audio.frames, 0);
+    assert_eq!(stats.audio.dropped, 2);
+
+    // The session is still healthy: a valid unit crosses.
+    let valid = EncodedAudio::new(AudioCodec::Aac, 480, 2, 48_000, bytes);
+
+    send_compressed_audio(&sender, &valid);
+
+    let unit = next_encoded_audio(&receiver);
+
+    assert_eq!(unit.data.as_ref(), valid.data.as_ref());
 }
 
 /// A receiver asks for the reduced stream mid-session, the next pictures are half the

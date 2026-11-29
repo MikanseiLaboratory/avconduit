@@ -1,13 +1,13 @@
 //! Passing media through without touching it.
 //!
-//! A relay or a gateway does not need to understand the pictures it carries. When the
-//! source sent them compressed, this forwards the access units unchanged: nothing is
-//! decoded and nothing is re-encoded, so the picture quality and the caller's choice
-//! of codec survive a hop.
+//! A relay or a gateway does not need to understand the pictures or the sound it
+//! carries. When the source sent them compressed, this forwards the access units
+//! unchanged: nothing is decoded and nothing is re-encoded, so the quality and the
+//! caller's choice of codec survive a hop.
 
 use std::time::{Duration, Instant};
 
-use avconduit_core::{AudioFrame, ConduitError, EncodedFrame, Event, VideoFrame};
+use avconduit_core::{AudioFrame, ConduitError, EncodedAudio, EncodedFrame, Event, VideoFrame};
 
 use crate::receiver::Receiver;
 use crate::sender::Sender;
@@ -21,6 +21,8 @@ pub enum Forwarded {
     Encoded,
     /// A block of audio.
     Audio,
+    /// A compressed audio access unit, passed on as it arrived.
+    EncodedAudio,
 }
 
 /// One frame waiting to be forwarded.
@@ -28,6 +30,7 @@ enum Pending {
     Picture(VideoFrame),
     Encoded(EncodedFrame),
     Audio(AudioFrame),
+    EncodedAudio(EncodedAudio),
 }
 
 impl Pending {
@@ -36,6 +39,7 @@ impl Pending {
             Self::Picture(_) => Forwarded::Picture,
             Self::Encoded(_) => Forwarded::Encoded,
             Self::Audio(_) => Forwarded::Audio,
+            Self::EncodedAudio(_) => Forwarded::EncodedAudio,
         }
     }
 
@@ -46,6 +50,7 @@ impl Pending {
             Self::Picture(frame) => to.send_video(frame.clone()),
             Self::Encoded(frame) => to.send_encoded(frame.clone()),
             Self::Audio(frame) => to.send_audio(frame.clone()),
+            Self::EncodedAudio(frame) => to.send_encoded_audio(frame.clone()),
         }
     }
 }
@@ -79,6 +84,7 @@ pub fn forward_one(
             Some(Event::Video(frame)) => break Pending::Picture(frame),
             Some(Event::Encoded(frame)) => break Pending::Encoded(frame),
             Some(Event::Audio(frame)) => break Pending::Audio(frame),
+            Some(Event::EncodedAudio(frame)) => break Pending::EncodedAudio(frame),
             Some(_) | None => {}
         }
     };

@@ -36,9 +36,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    Codec, ColorMatrix, ColorRange, ConduitError, EncodedFrame, Event, Kinds, MediaSource,
-    Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig,
-    ReconnectPolicy, State, Statistics, StreamQuality, StreamStats, VideoFrame, planes_to_rgba8,
+    AudioCodec, Codec, ColorMatrix, ColorRange, ConduitError, EncodedAudio, EncodedFrame, Event,
+    Kinds, MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture, PlaneView,
+    ReceiverConfig, ReconnectPolicy, State, Statistics, StreamQuality, StreamStats, VideoFrame,
+    planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
@@ -705,7 +706,8 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
     }
 }
 
-/// Turns one audio container into an [`Event::Audio`] (`audio.md` §3.2, §3.3).
+/// Turns one audio container into an [`Event::Audio`] or an [`Event::EncodedAudio`]
+/// (`audio.md` §3.2, §3.3).
 fn handle_audio(frame: Frame, shared: &Shared) {
     let header = match audio::AudioHeader::parse(&frame.extension) {
         Ok(header) => header,
@@ -717,52 +719,88 @@ fn handle_audio(frame: Frame, shared: &Shared) {
         }
     };
 
-    if !header.is_block_scaled() {
-        log::debug!("ignoring an audio block in a format this build does not decode");
-        shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
-
-        return;
-    }
-
-    let floats = match audio::decode_block_scaled(
-        &frame.payload,
-        header.channels as usize,
-        header.samples as usize,
-    ) {
-        Ok(floats) => floats,
-        Err(error) => {
-            log::warn!("ignoring an audio block the decoder rejected: {error}");
+    let codec = match audio::codec_from_tag(header.fourcc) {
+        Some(codec) => codec,
+        None => {
+            log::debug!("ignoring an audio block in a format this build does not know");
             shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
 
             return;
         }
     };
 
-    let block = match audio::floats_to_frame(floats, header.channels, header.rate) {
-        Ok(block) => block,
-        Err(error) => {
-            log::warn!("ignoring an audio block that cannot be wrapped: {error}");
-            shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+    match codec {
+        AudioCodec::BlockScaled => {
+            let floats = match audio::decode_block_scaled(
+                &frame.payload,
+                header.channels as usize,
+                header.samples as usize,
+            ) {
+                Ok(floats) => floats,
+                Err(error) => {
+                    log::warn!("ignoring an audio block the decoder rejected: {error}");
+                    shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
 
-            return;
+                    return;
+                }
+            };
+
+            let block = match audio::floats_to_frame(floats, header.channels, header.rate) {
+                Ok(block) => block,
+                Err(error) => {
+                    log::warn!("ignoring an audio block that cannot be wrapped: {error}");
+                    shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+                    return;
+                }
+            };
+
+            // A zero stamp means the source did not put this block on the clock. Reporting
+            // it as 1970 would make a synchroniser treat the block as decades old and
+            // discard it, so an unstamped block is reported as "unknown" instead.
+            let block = match wire_time(header.timestamp) {
+                Some(pts) => block.with_pts(pts),
+                None => block,
+            };
+
+            shared.audio_frames.fetch_add(1, Ordering::Relaxed);
+            shared
+                .audio_bytes
+                .fetch_add(block.data().len() as u64, Ordering::Relaxed);
+
+            if push_event(shared, Event::Audio(block)) {
+                shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
-    };
+        AudioCodec::Aac => {
+            // The caller encoded these bytes; this build only names the codec and the
+            // geometry in the header and hands the access unit back untouched.
+            let data: Arc<[u8]> = Arc::from(frame.payload.into_boxed_slice());
+            let mut unit = EncodedAudio::new(
+                AudioCodec::Aac,
+                header.samples,
+                header.channels,
+                header.rate,
+                data,
+            );
 
-    // A zero stamp means the source did not put this block on the clock. Reporting
-    // it as 1970 would make a synchroniser treat the block as decades old and
-    // discard it, so an unstamped block is reported as "unknown" instead.
-    let block = match wire_time(header.timestamp) {
-        Some(pts) => block.with_pts(pts),
-        None => block,
-    };
+            if let Some(pts) = wire_time(header.timestamp) {
+                unit = unit.with_pts(pts);
+            }
 
-    shared.audio_frames.fetch_add(1, Ordering::Relaxed);
-    shared
-        .audio_bytes
-        .fetch_add(block.data().len() as u64, Ordering::Relaxed);
+            shared.audio_frames.fetch_add(1, Ordering::Relaxed);
+            shared
+                .audio_bytes
+                .fetch_add(unit.data.len() as u64, Ordering::Relaxed);
 
-    if push_event(shared, Event::Audio(block)) {
-        shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+            if push_event(shared, Event::EncodedAudio(unit)) {
+                shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        AudioCodec::Float => {
+            log::debug!("ignoring an audio block in a format this build does not decode");
+            shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
