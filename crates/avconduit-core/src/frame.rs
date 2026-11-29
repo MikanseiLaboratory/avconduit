@@ -1,6 +1,7 @@
 //! Frame types shared by every transport.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
@@ -332,6 +333,71 @@ impl AudioFrame {
     pub fn duration(&self) -> Duration {
         Duration::from_secs_f64(self.samples() as f64 / f64::from(self.rate))
     }
+
+    /// The same block as interleaved 16-bit samples.
+    ///
+    /// A block that is already 16-bit comes back unchanged (as a cheap copy of the
+    /// shared buffer). Float samples are scaled by 32767 and clamped, so a value
+    /// outside `-1.0 ..= 1.0` saturates rather than wrapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Invalid`] only when the frame's own geometry is broken,
+    /// which the constructor already refuses.
+    pub fn to_i16(&self) -> Result<Self, ConduitError> {
+        if self.sample == SampleFormat::I16 {
+            return Ok(self.clone());
+        }
+
+        let mut bytes = Vec::with_capacity(self.samples() * usize::from(self.channels) * 2);
+
+        for sample in self.data.as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*sample).clamp(-1.0, 1.0);
+
+            bytes.extend_from_slice(&quantise(value).to_le_bytes());
+        }
+
+        Self::new(self.rate, self.channels, SampleFormat::I16, bytes.into())
+    }
+
+    /// The same block as interleaved 32-bit floats in `-1.0 ..= 1.0`.
+    ///
+    /// A block that is already float comes back unchanged (as a cheap copy of the
+    /// shared buffer).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Invalid`] only when the frame's own geometry is broken,
+    /// which the constructor already refuses.
+    pub fn to_f32(&self) -> Result<Self, ConduitError> {
+        if self.sample == SampleFormat::F32 {
+            return Ok(self.clone());
+        }
+
+        let mut bytes = Vec::with_capacity(self.samples() * usize::from(self.channels) * 4);
+
+        for sample in self.data.as_chunks::<2>().0 {
+            let value = f32::from(i16::from_le_bytes(*sample)) / 32_768.0;
+
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+
+        Self::new(self.rate, self.channels, SampleFormat::F32, bytes.into())
+    }
+}
+
+/// Rounds half away from zero without needing a floating-point `round`, which a
+/// bare-metal build does not have.
+#[inline]
+fn quantise(value: f32) -> i16 {
+    let scaled = value * 32_767.0;
+    let rounded = if scaled >= 0.0 {
+        scaled + 0.5
+    } else {
+        scaled - 0.5
+    };
+
+    rounded as i16
 }
 
 impl fmt::Debug for AudioFrame {
@@ -368,6 +434,60 @@ mod tests {
     #[test]
     fn rejects_ragged_audio() {
         assert!(AudioFrame::new(48_000, 2, SampleFormat::I16, vec![0; 3].into()).is_err());
+    }
+
+    #[test]
+    fn audio_converts_between_float_and_16_bit() {
+        let sent = [-1.0f32, -0.5, 0.0, 0.5, 0.999];
+        let mut bytes = Vec::new();
+
+        for value in sent {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let frame = AudioFrame::new(48_000, 1, SampleFormat::F32, bytes.into()).expect("audio");
+        let sixteen = frame.to_i16().expect("16-bit");
+        let back = sixteen.to_f32().expect("float");
+
+        assert_eq!(sixteen.sample_format(), SampleFormat::I16);
+        assert_eq!(back.sample_format(), SampleFormat::F32);
+
+        let values: Vec<f32> = back
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect();
+
+        for (sent, got) in sent.iter().zip(values.iter()) {
+            assert!(
+                (sent - got).abs() < 1.0 / 16_000.0,
+                "{sent} came back as {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_saturates_rather_than_wrapping() {
+        let mut bytes = Vec::new();
+
+        for value in [2.0f32, -2.0, 1.5] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let frame = AudioFrame::new(48_000, 1, SampleFormat::F32, bytes.into()).expect("audio");
+        let sixteen = frame.to_i16().expect("16-bit");
+
+        let values: Vec<i16> = sixteen
+            .data()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| i16::from_le_bytes(*bytes))
+            .collect();
+
+        assert_eq!(values, vec![32_767, -32_767, 32_767]);
     }
 
     #[test]

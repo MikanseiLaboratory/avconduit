@@ -26,7 +26,7 @@ done; a row without a passing test is not done, however complete the code looks.
 
 | Capability | Definition of done | State |
 |---|---|---|
-| Publish named sources, many per process | Two sources from one process are both visible and independent | planned |
+| Publish named sources, many per process | Two sources from one process are both visible and independent | done |
 | Video, 8-bit 4:4:4 RGB orders | RGBA, BGRA, RGBX, BGRX accepted and converted without a visible colour error | picture conversion done, transport planned |
 | Video, 8-bit 4:2:2 and 4:2:0 | UYVY, UYVA, P216, PA16 | planned |
 | Alpha | Keyed layouts carry alpha end to end | codec done, transport planned |
@@ -58,7 +58,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Video conversion | Any supported input layout to RGBA, on request | 8-bit planar done |
 | Status | Per-connection counters and state, without polling races | statistics type done |
 | Capabilities | What the source says it can do, exposed to the caller | type done, transport planned |
-| Concurrent receivers | Many receivers in one process, each independent | planned |
+| Concurrent receivers | Many receivers in one process, each independent | in progress (source side) |
 | Reconnection | A source that restarts is found again and the session resumes | planned |
 | PTZ receive | A camera's position and status arrive | planned |
 
