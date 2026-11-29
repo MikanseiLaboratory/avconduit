@@ -35,10 +35,21 @@ sender.send_video(frame)?;
 | Piece | How it travels |
 |---|---|
 | Pictures | Encoded by the transport, or handed over already encoded by the caller |
-| Audio | Block-scaled 16-bit on the wire, float or 16-bit at the API, one connection with the picture |
+| Colour and depth | A picture can say which primaries, transfer, matrix, range and bit depth it uses; a receiver converts with them and can tell a stated default from a source that said nothing |
+| Audio | Block-scaled 16-bit, or the lossless float payload the caller can ask for; float or 16-bit at the API, one connection with the picture |
+| Compressed payloads | Pictures and audio the caller encoded itself are wrapped and delivered untouched, and can be relayed without decoding |
 | Metadata | A document per publish, delivered to the receiver's loop |
 | Tally | Combined across every receiver and pushed back to all of them |
 | Capabilities | The source says what it can do; the receiver's caller can read it |
+| Reduced stream | A receiver can ask a running source for the half-size stream and ask for the full one again |
+
+A relay or a gateway does not need to understand the media it carries:
+`forward_one` moves the next picture, compressed picture or audio block from a
+receiver to a sender, passing compressed payloads on as they arrived.
+
+A source can also be a **pointer**: it answers every receiver with the address of
+the source that really carries the media, and the receiver follows it, up to a
+bounded number of hops.
 ## Design
 
 - **One facade.** Applications depend on `avconduit` only. The transports live
@@ -107,8 +118,13 @@ exactly what stands in the way and what is already in place.
 | Session: discovery, connect, video, audio, metadata, tally, capabilities, reconnection | done |
 | Central registry: sources register with it, browsers query it, finders are pushed updates | done |
 | Several receivers at once, up to 64 sessions and 16 per address | done |
-| Compressed pictures both ways, and relaying them without decoding | done |
+| Compressed pictures and audio both ways, and relaying them without decoding | done |
 | Queued sending that confirms when a frame reaches the wire | done |
+| Colour and bit-depth description on the wire, and conversion that honours it | done (the depth is a declaration: pictures are still reconstructed at 8 bits) |
+| Reduced stream on request, and the full one back again | done |
+| Routing: a source points a receiver at the source that carries the media | done |
+| Monitor role: devices advertise their status, monitors subscribe and are pushed changes | done, except the trust layer of the same protocol |
+| Capture regression | harness runs on two checked-in synthetic fixtures; it waits for a captured one |
 | `no_std` core (`avconduit-core`, no default features) | done |
 | Compatibility against the reference bindings, both directions, picture and audio | verified on hardware |
 | Audio-network transport | interface only |
@@ -150,6 +166,8 @@ requires live in a `wire` module and are exempt.
 | `cargo test -p avconduit-relay --test properties` | Parsers never panic on arbitrary input; round trips close |
 | `cargo test -p avconduit-relay --test fuzz_corpus` | Mutated streams are refused, never a panic, on every platform |
 | `cargo test -p avconduit-core --test properties` | Frame validation and the colour kernel hold on arbitrary input |
+| `cargo test -p avconduit-relay --test captures` | A captured picture still decodes to the picture it should, or the run names the fixture and the shortfall |
+| `cargo test -p avconduit --test runtimes` | The same async scenario under each of the three executors |
 | `cargo test --manifest-path interop/Cargo.toml -- --test-threads=1` | Compatibility with the reference bindings, in both directions |
 | see [`fuzz/README.md`](fuzz/README.md) | Coverage-guided fuzzing of the network-facing parsers (Linux, in CI) |
 
