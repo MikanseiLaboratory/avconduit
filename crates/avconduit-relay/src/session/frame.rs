@@ -467,12 +467,14 @@ impl Connection {
         }
         .encode();
 
-        let mut bytes = Vec::with_capacity(HEADER_LEN + extension.len() + payload.len());
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(extension);
-        bytes.extend_from_slice(payload);
-
-        self.stream.write_all(&bytes)?;
+        // The payload is not copied into a staging buffer: a picture is megabytes, and
+        // copying it per session per frame is the largest cost in the sending path. The
+        // three parts go out in order instead. The cost is two extra small writes; the
+        // header and the extension are a few dozen bytes and coalesce in the socket
+        // buffer, while the payload is written straight from the caller's memory.
+        self.stream.write_all(&header)?;
+        self.stream.write_all(extension)?;
+        self.stream.write_all(payload)?;
 
         Ok(())
     }

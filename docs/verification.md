@@ -90,6 +90,8 @@ cells were checked). Those nine cells are **not** part of CI: two of the three
 implementations are not redistributable. What is repeatable in this repository is the
 `interop/` pair above.
 
+- Zero-copy send: the claim is code shape. No test counts allocations, and the codec still builds the bytes it encodes; what is gone is the transport copying a finished payload into a staging buffer before writing it.
+
 ## Not verified
 
 - Anything about hardware capture: no capture fixtures are committed, so the
@@ -103,6 +105,8 @@ implementations are not redistributable. What is repeatable in this repository i
   and that its contents match, not that the process allocated nothing. What the tests
   cannot see is stated in `scope.md`: the decoder's plane scratch is still allocated
   for every picture.
+
+- Zero-copy send: the claim is code shape. No test counts allocations, and the codec still builds the bytes it encodes; what is gone is the transport copying a finished payload into a staging buffer before writing it.
 
 ## Not verified
 

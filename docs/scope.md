@@ -38,7 +38,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Per-frame metadata | A peer receives the XML we attach | done in-library; peer path open |
 | Connection metadata | A peer's connection metadata reaches us and ours reaches it | planned |
 | Tally aggregation | Tally from every receiver is combined and echoed | done |
-| Zero-copy send | A frame is sent without a copy of the picture bytes | planned |
+| Zero-copy send | A frame is sent without a copy of the picture bytes | done (the header, the extension and the caller's buffer are written in sequence; the payload is no longer staged in a `Vec` first. The encoding itself still produces its own bytes, which is the codec's cost, not the transport's) |
 | Queued send | A full queue reports backpressure instead of blocking | planned |
 | PTZ | Pan/tilt/zoom commands reach a camera and its position comes back | planned |
 | Routing | A receiver follows the source a router switches it to | planned |
