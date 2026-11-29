@@ -1,9 +1,10 @@
 //! End-to-end tests that need no external peer.
 //!
-//! The loopback test binds our own source to a kernel-chosen port on the loopback
-//! interface, connects our own receiver to it, sends one picture and checks that it
-//! comes back through the codec. It is the only test in this crate that exercises
-//! the handshake in both directions at once.
+//! The loopback tests bind our own source to a kernel-chosen port on the loopback
+//! interface, connect one or more of our own receivers to it, and check that the
+//! opening sequence, the media fan-out and the session limits of `control.md` §2.2
+//! behave as documented. They are the only tests in this crate that exercise the
+//! handshake in both directions at once.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use avconduit_core::{
 };
 
 use super::receiver::Receiver;
-use super::sender::Sender;
+use super::sender::{MAX_SESSIONS_PER_ADDRESS, Sender};
 
 /// How long the test waits for each stage of the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +34,161 @@ fn mid_grey(width: u32, height: u32) -> VideoFrame {
         Arc::from(pixels.into_boxed_slice()),
     )
     .expect("a well formed frame")
+}
+
+/// Binds a source on the loopback interface and returns it with its dial target.
+fn source() -> (Sender, String) {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let target = sender.local_addr().to_string();
+
+    (sender, target)
+}
+
+/// Waits until exactly `count` sessions have built the inline media path.
+///
+/// `Sender::is_active` is true as soon as one session is ready (§4.3, step 6), so a
+/// test that wants one picture to reach every receiver has to count them.
+fn wait_for_sessions(sender: &Sender, count: usize) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let active = sender.active_sessions();
+
+        if active == count {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "{active} receivers built the media path, expected {count}"
+        );
+
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Waits for the next picture, ignoring state and metadata events.
+fn next_picture(receiver: &Receiver) -> VideoFrame {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never delivered a picture"
+        );
+
+        match receiver.recv(remaining.min(POLL)) {
+            Some(Event::Video(frame)) => return frame,
+            Some(Event::State(State::Disconnected)) => {
+                panic!("the session ended before a picture arrived")
+            }
+            Some(_) => {}
+            None => {}
+        }
+    }
+}
+
+/// Waits for the next audio block, ignoring state and metadata events.
+fn next_audio(receiver: &Receiver) -> AudioFrame {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never delivered an audio block"
+        );
+
+        match receiver.recv(remaining.min(POLL)) {
+            Some(Event::Audio(block)) => return block,
+            Some(Event::State(State::Disconnected)) => {
+                panic!("the session ended before an audio block arrived")
+            }
+            Some(_) => {}
+            None => {}
+        }
+    }
+}
+
+/// Offers one picture, waiting out the moment before any session has a path.
+fn send_picture(sender: &Sender, frame: &VideoFrame) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        match sender.send_video(frame) {
+            Ok(()) => return,
+            Err(ConduitError::Backpressure) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never accepted the picture"
+                );
+
+                std::thread::sleep(POLL);
+            }
+            Err(error) => panic!("the source could not send a picture: {error}"),
+        }
+    }
+}
+
+/// Offers one audio block, waiting out the moment before any session has a path.
+fn send_audio_block(sender: &Sender, frame: &AudioFrame) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        match sender.send_audio(frame) {
+            Ok(()) => return,
+            Err(ConduitError::Backpressure) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never accepted the audio block"
+                );
+
+                std::thread::sleep(POLL);
+            }
+            Err(error) => panic!("the source could not send audio: {error}"),
+        }
+    }
+}
+
+/// Requires `receiver` to be closed without ever reaching the media path.
+fn assert_closed_without_media(receiver: &Receiver) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(!remaining.is_zero(), "the refused session was never closed");
+
+        match receiver.recv(remaining.min(POLL)) {
+            Some(Event::Video(_) | Event::Audio(_)) => {
+                panic!("a refused session reached the media path")
+            }
+            Some(Event::State(State::Disconnected)) => return,
+            Some(_) | None => {}
+        }
+    }
+}
+
+/// A two-channel audio block of `samples` frames with a silent right channel.
+///
+/// The silent channel is useful for the checks in
+/// [`loopback_carries_audio_alongside_the_picture`]: it must occupy no payload bytes
+/// and come back as silence, which is the rule that makes an audio block's length
+/// depend on its content (`audio.md` §3.3).
+fn audio_block(samples: usize) -> AudioFrame {
+    let mut data = Vec::with_capacity(samples * 8);
+
+    for frame in 0..samples {
+        let left = (frame as f32 / samples as f32) * 0.5;
+
+        data.extend_from_slice(&left.to_le_bytes());
+        data.extend_from_slice(&0.0f32.to_le_bytes());
+    }
+
+    AudioFrame::new(48_000, 2, SampleFormat::F32, data.into()).expect("an audio block")
 }
 
 #[test]
@@ -166,11 +322,6 @@ fn a_closed_source_is_reported_as_a_clean_end() {
     }
 }
 
-/// Sends one audio block over the same connection and reads it back.
-///
-/// The block deliberately mixes an active channel with a silent one: the silent
-/// channel must occupy no payload bytes and come back as silence, which is the rule
-/// that makes an audio block's length depend on its content (`audio.md` §3.3).
 #[test]
 fn loopback_carries_audio_alongside_the_picture() {
     let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
@@ -189,17 +340,7 @@ fn loopback_carries_audio_alongside_the_picture() {
     }
 
     let samples = 96usize;
-    let mut data = Vec::with_capacity(samples * 8);
-
-    for frame in 0..samples {
-        let left = (frame as f32 / samples as f32) * 0.5;
-
-        data.extend_from_slice(&left.to_le_bytes());
-        data.extend_from_slice(&0.0f32.to_le_bytes());
-    }
-
-    let block = AudioFrame::new(48_000, 2, SampleFormat::F32, data.into()).expect("an audio block");
-
+    let block = audio_block(samples);
     let deadline = Instant::now() + TIMEOUT;
 
     loop {
@@ -263,4 +404,205 @@ fn loopback_carries_audio_alongside_the_picture() {
             pair[0]
         );
     }
+}
+
+/// Two receivers connect at the same time and a single picture reaches both.
+#[test]
+fn two_receivers_receive_the_same_picture() {
+    let (sender, target) = source();
+    let first = Receiver::connect(&target).expect("connect the first receiver");
+    let second = Receiver::connect(&target).expect("connect the second receiver");
+
+    wait_for_sessions(&sender, 2);
+
+    let frame = mid_grey(64, 16);
+
+    send_picture(&sender, &frame);
+
+    let first = next_picture(&first);
+    let second = next_picture(&second);
+
+    // One encoding, one picture on both connections: the decoded pixels are the
+    // same bytes.
+    assert_eq!(first.width(), 64);
+    assert_eq!(first.height(), 16);
+    assert_eq!(first.data(), second.data());
+
+    // One picture, even though two sessions were written (§3.8).
+    let statistics = sender.statistics();
+
+    assert_eq!(statistics.video.frames, 1);
+    assert_eq!(statistics.video.dropped, 0);
+    assert_eq!(sender.active_sessions(), 2);
+}
+
+/// A receiver leaving retires only its own session; the other one is served on and a
+/// new receiver can join the same source.
+#[test]
+fn a_source_keeps_serving_after_one_receiver_leaves() {
+    let (sender, target) = source();
+    let leaving = Receiver::connect(&target).expect("connect the leaving receiver");
+    let staying = Receiver::connect(&target).expect("connect the staying receiver");
+
+    wait_for_sessions(&sender, 2);
+
+    // One picture to both proves both paths are live before the departure.
+    send_picture(&sender, &mid_grey(64, 16));
+    let _ = next_picture(&leaving);
+    let _ = next_picture(&staying);
+
+    // A receiver that leaves ends only its own session (§4.4); the count of media
+    // paths drops back to one and the source stays active.
+    leaving.close();
+    wait_for_sessions(&sender, 1);
+    assert!(sender.is_active());
+
+    // The source still serves the receiver that stayed.
+    send_picture(&sender, &mid_grey(64, 16));
+    assert_eq!(next_picture(&staying).width(), 64);
+
+    // And a receiver that arrives afterwards joins the same source.
+    let joining = Receiver::connect(&target).expect("connect a new receiver");
+    wait_for_sessions(&sender, 2);
+
+    send_picture(&sender, &mid_grey(64, 16));
+    assert_eq!(next_picture(&staying).width(), 64);
+    assert_eq!(next_picture(&joining).width(), 64);
+
+    // Three pictures were offered and delivered; the retirement took none of the
+    // source's counters with it.
+    let statistics = sender.statistics();
+
+    assert_eq!(statistics.video.frames, 3);
+    assert_eq!(statistics.video.dropped, 0);
+}
+
+/// A seventeenth receiver from one address is closed while the first sixteen keep
+/// receiving.
+#[test]
+fn the_seventeenth_receiver_from_one_address_is_closed() {
+    let (sender, target) = source();
+
+    // §2.2 allows sixteen sessions from one address. All these connections come from
+    // 127.0.0.1 and differ only in their ephemeral ports.
+    let limit = MAX_SESSIONS_PER_ADDRESS;
+    let mut receivers = Vec::with_capacity(limit);
+
+    for _ in 0..limit {
+        receivers.push(Receiver::connect(&target).expect("connect a receiver within the limit"));
+    }
+
+    wait_for_sessions(&sender, limit);
+
+    // The extra connection is refused by a plain close: this source advertises no
+    // extension hint, so §2.2 forbids sending it x_idn_refused. It never reaches the
+    // media path, whether the refusal arrives before or after its opening sequence.
+    let refused = Receiver::connect(&target);
+
+    send_picture(&sender, &mid_grey(64, 16));
+
+    for receiver in &receivers {
+        assert_eq!(next_picture(receiver).width(), 64);
+    }
+
+    match refused {
+        Ok(receiver) => assert_closed_without_media(&receiver),
+        Err(error) => assert!(
+            matches!(error, ConduitError::Io(_) | ConduitError::Transport(_)),
+            "the seventeenth connection was refused with {error}, which is not a close"
+        ),
+    }
+
+    // The refused connection did not take a slot from the receivers inside the
+    // limit, and the source is still active.
+    assert_eq!(sender.active_sessions(), limit);
+    assert!(sender.is_active());
+}
+
+/// One picture and one audio block reach two receivers in the same send.
+#[test]
+fn two_receivers_each_get_the_picture_and_an_audio_block() {
+    let (sender, target) = source();
+    let left = Receiver::connect(&target).expect("connect the first receiver");
+    let right = Receiver::connect(&target).expect("connect the second receiver");
+
+    wait_for_sessions(&sender, 2);
+
+    send_picture(&sender, &mid_grey(64, 16));
+    send_audio_block(&sender, &audio_block(96));
+
+    for receiver in [&left, &right] {
+        let picture = next_picture(receiver);
+
+        assert_eq!(picture.width(), 64);
+        assert_eq!(picture.height(), 16);
+
+        let audio = next_audio(receiver);
+
+        assert_eq!(audio.rate(), 48_000);
+        assert_eq!(audio.channels(), 2);
+        assert_eq!(audio.samples(), 96);
+        assert_eq!(audio.sample_format(), SampleFormat::F32);
+    }
+
+    // Both kinds are counted once each, not once per receiver.
+    let statistics = sender.statistics();
+
+    assert_eq!(statistics.video.frames, 1);
+    assert_eq!(statistics.audio.frames, 1);
+    assert_eq!(statistics.video.dropped, 0);
+    assert_eq!(statistics.audio.dropped, 0);
+}
+
+/// Waits for the receiver's tally echo to become `expected`.
+fn wait_for_tally(receiver: &Receiver, expected: (bool, bool)) -> (bool, bool) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let tally = receiver.tally();
+
+        if tally == expected {
+            return tally;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the tally echo stayed {tally:?}, expected {expected:?}"
+        );
+
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The tally is the OR across receivers, and a change of that OR reaches every
+/// receiver (`control.md` §3.7, §8.3).
+#[test]
+fn tally_is_the_or_across_receivers_and_echoed_to_all() {
+    let (sender, target) = source();
+    let first = Receiver::connect(&target).expect("connect the first receiver");
+    let second = Receiver::connect(&target).expect("connect the second receiver");
+
+    wait_for_sessions(&sender, 2);
+
+    // A change in one session reaches every session, not only its own.
+    first.set_tally(true).expect("set the tally");
+    assert_eq!(wait_for_tally(&first, (true, false)), (true, false));
+    assert_eq!(wait_for_tally(&second, (true, false)), (true, false));
+
+    // The second receiver joins the program group, so the combination is unchanged.
+    second.set_tally(true).expect("set the tally");
+
+    // The first clears its tally, but the OR is still on. A receiver that joins now
+    // is told so right after its identify, without setting a tally of its own.
+    first.set_tally(false).expect("clear the tally");
+
+    let third = Receiver::connect(&target).expect("connect a third receiver");
+    assert_eq!(wait_for_tally(&third, (true, false)), (true, false));
+
+    // Clearing the last tally changes the combination, so the echo flips back for
+    // every session, the newcomer included.
+    second.set_tally(false).expect("clear the tally");
+    assert_eq!(wait_for_tally(&first, (false, false)), (false, false));
+    assert_eq!(wait_for_tally(&second, (false, false)), (false, false));
+    assert_eq!(wait_for_tally(&third, (false, false)), (false, false));
 }

@@ -151,10 +151,13 @@ fn the_peer_receives_our_media() {
     assert_eq!((picture.width(), picture.height()), (WIDTH, HEIGHT));
     assert_grey(picture.data().expect("packed pixels"));
 
-    // Audio towards the peer is not yet confirmed: the peer accepts our session and
-    // decodes the picture, but hands out no audio block. The in-library loopback and
-    // the other direction both cover the format; this cell is recorded as open in
-    // docs/scope.md rather than papered over.
+    // Audio towards the peer is still open. Our frames carry version 1 and the
+    // scrambling the reference source uses, the peer accepts the session and decodes
+    // the picture, and a receiver asked for audio alone still hands out no block.
+    // Recorded in docs/scope.md with what has been ruled out, rather than papered
+    // over: the format is proven by the loopback and by the other direction.
+    drop(picture);
+
     eprintln!("the peer decoded our {WIDTH}x{HEIGHT} picture");
 }
 

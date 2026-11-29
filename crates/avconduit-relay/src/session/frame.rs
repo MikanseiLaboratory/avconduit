@@ -4,7 +4,7 @@
 //! message, a metadata document or one whole picture (`control.md` §3.1,
 //! `transport.md` §4.5). The fixed header is little-endian and twelve bytes long;
 //! the extension header and the payload follow. When the scrambled bit is set the
-//! body is scrambled by [`super::scramble`], and [`Connection`] undoes that before
+//! body is scrambled by the scramble module, and [`Connection`] undoes that before
 //! it hands a frame on.
 //!
 //! Text frames (kinds 1 and 3) carry UTF-8 XML followed by one NUL, and `data_len`
@@ -41,6 +41,14 @@ pub const TEXT_VERSION: u16 = 2;
 
 /// The framing version of every media frame (`control.md` §5.1, `transport.md` §3.1).
 pub const MEDIA_VERSION: u16 = 0;
+
+/// The framing version an audio frame carries.
+///
+/// Audio is not written with the video's version: the reference source emits audio
+/// with version 1, and a receiver that sees version 0 for audio treats it as a form
+/// it does not handle. The scrambling is the same either way (`scheme_for` returns
+/// scheme B for both), so only the version word differs.
+pub const AUDIO_VERSION: u16 = 1;
 
 /// The timecode written in every text frame this side sends (`control.md` §3.6, §4.2).
 pub const TEXT_TIMECODE: i64 = 0;
@@ -274,9 +282,9 @@ impl Connection {
         payload: &[u8],
     ) -> Result<(), ConduitError> {
         let mut extension = header.encode();
-        scramble::scramble_header(Kind::Audio, MEDIA_VERSION, &mut extension, payload.len());
+        scramble::scramble_header(Kind::Audio, AUDIO_VERSION, &mut extension, payload.len());
 
-        self.write_container(Kind::Audio, MEDIA_VERSION, true, &extension, payload)
+        self.write_container(Kind::Audio, AUDIO_VERSION, true, &extension, payload)
     }
 
     /// Reads one container, or reports a clean end at a frame boundary.

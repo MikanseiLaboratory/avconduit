@@ -37,24 +37,26 @@
 //!   [`State::Disconnected`](avconduit_core::State::Disconnected) and the session
 //!   stops; an address-direct caller can open a new one. No backoff state is kept
 //!   and discovery is never consulted.
-//! - **One receiver per listening port.** §2.2 allows 64 concurrent sessions and 16
-//!   from one address, and §2.2/§4.4 refuse the excess with `x_idn_refused` for a
-//!   receiver that offered `x_idn_ext`. This layer accepts the first connection and
-//!   ends when it does.
+//! - **Session limits are enforced without the refusal notice.** §2.2 allows 64
+//!   concurrent sessions and 16 from one address; beyond them a new connection is
+//!   closed. `x_idn_refused` is for a receiver that offered `x_idn_ext`, and this
+//!   layer advertises no extension tokens, so a plain close is what §2.2 describes
+//!   for such a receiver.
 //! - **Extension negotiation is ignored.** No `x_idn_ext` token is advertised, so
 //!   every extension message (`x_idn_ping`, `stats/1`, `color`, and so on) is ignored
 //!   as §4.6 requires when the extension is inactive. `x_idn_routing` is logged and
 //!   not followed: reconnecting by name is discovery's job.
-//! - **Audio towards a peer is not yet confirmed.** Audio in both directions works
-//!   between two of our own sessions and from a peer into ours; a peer does not hand
-//!   out an audio block from our source, so that one cell is open
-//!   (`docs/scope.md`). A kind-5 frame is decoded and delivered as
+//! - **Audio towards a peer is still open.** Audio works in both directions between
+//!   two of our own sessions and from a peer into ours. Towards a peer, our frames
+//!   carry the version the reference source uses (1) and the same scrambling, the peer
+//!   accepts the session and decodes the picture, and a receiver asked for audio alone
+//!   still hands out no block. `docs/scope.md` records it as open together with what
+//!   has been ruled out. A kind-5 frame is decoded and delivered as
 //!   [`Event::Audio`](avconduit_core::Event).
 //!
-//! - **A source still serves one receiver at a time.** A second receiver waits for
-//!   the first to leave. The retired bullet follows for history:
-//!   [`ConduitError::Unsupported`](avconduit_core::ConduitError::Unsupported). Only
-//!   the video path of `transport.md` is built.
+//! - **Only the inline carrier exists.** The multi-TCP, UDP unicast, multicast and
+//!   link carriers of `transport.md` are not built; media always shares the control
+//!   connection.
 //! - **The encoding policy is a local choice.** [`encoder::ShqEncoder`] encodes
 //!   every picture as SHQ2 at quality 98, the layout and quality of the examples in
 //!   `video.md` §3.4 and §3.5. The documents leave the encoder's syntax choices and
@@ -91,10 +93,9 @@
 //! - **The receiver's event queue is a local choice.** It holds eight events and
 //!   drops the oldest when a burst outruns the caller, because inline media is
 //!   lossy for a slow consumer (`transport.md` §4.1). The documents give no depth.
-//! - **The tally echo is not broadcast.** §3.7 has the source push the combined
-//!   tally to every receiver. This layer serves one receiver, so the echo is sent to
-//!   that one and only when the value changes or the receiver's `ndi_identify`
-//!   arrives while it is already non-zero.
+//! - **The tally echo is broadcast to every session.** §3.7 has the source push the
+//!   combined tally to every receiver; the combination is the OR across sessions, and
+//!   a change — including back to all-false — goes to all of them.
 //! - **Names are local choices.** A receiver reports `AVCONDUIT (receiver)` and a
 //!   source defaults to `AVCONDUIT (source)`; §3.7 gives the shape of the name but
 //!   not its value.

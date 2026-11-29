@@ -1,23 +1,29 @@
 //! A session that behaves as a source.
 //!
 //! The source is the TCP listener (`control.md` §2.1). [`Sender::bind`] listens on a
-//! local port and accepts one receiver; the session then follows §4.3 in order: it
+//! local port and accepts receivers continuously: every accepted connection becomes
+//! one session on its own thread, with its own sending half and its own "this
+//! session has built the media path" flag. Each session follows §4.3 in order: it
 //! writes its own `ndi_version` immediately, waits up to ten seconds for the
 //! receiver's first frame, answers `ndi_identify`, and builds the media path when
 //! `ndi_enabled_streams` arrives.
 //!
-//! The path this layer builds is the inline one of `transport.md` §4.5: a kind-7
-//! frame written whole on the same TCP connection, one frame at a time under the
-//! writer lock, and scrambled by version 0's scheme B over the extension header
-//! only. [`MediaSink::send_video`] offers one picture; when no receiver has built a
-//! path yet, or the five-second write timeout has ended the session, the call fails
-//! instead of blocking the caller.
+//! §2.2 allows 64 concurrent sessions and 16 from one peer address. A connection
+//! beyond either limit is closed without a message: this side advertises no
+//! extension hint, and a receiver that did not announce `x_idn_ext` must not be sent
+//! an element it does not understand.
 //!
-//! One listening port serves one receiver. The 64 concurrent sessions, the sixteen
-//! per address and the refusal element of §2.2 are not implemented; see [`super`].
+//! The path this layer builds is the inline one of `transport.md` §4.5: a kind-7
+//! frame written whole on the session's own TCP connection, one frame at a time
+//! under that session's writer lock, and scrambled by version 0's scheme B over the
+//! extension header only. [`MediaSink::send_video`] encodes one picture and offers
+//! the same bytes to every session that has built the path; when none has, the call
+//! fails instead of blocking the caller. A write that fails retires only the
+//! session it was written to: a source outlives its receivers and the other
+//! receivers never notice (§4.4).
 
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -35,6 +41,12 @@ use crate::wire::{Field, Kind, PictureHeader};
 
 /// The source's budget to read the receiver's first frame (`control.md` §2.2, §4.3, §5.3).
 pub const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The most sessions one source serves at once (`control.md` §2.2).
+pub(crate) const MAX_SESSIONS: usize = 64;
+
+/// The most sessions one peer address may hold at once (`control.md` §2.2).
+pub(crate) const MAX_SESSIONS_PER_ADDRESS: usize = 16;
 
 /// How often the non-blocking accept loop checks for a shutdown.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -72,7 +84,7 @@ pub struct Sender {
     session: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Everything the session thread and the caller share.
+/// Everything the accept loop, the session threads and the caller share.
 struct Shared {
     /// The name to report in `ndi_identify`.
     name: String,
@@ -80,42 +92,66 @@ struct Shared {
     /// The picture encoder in use.
     encoder: Arc<dyn PictureEncoder>,
 
-    /// The sending half of the accepted connection, once there is one.
-    writer: Mutex<Option<Connection>>,
+    /// Every accepted session, in arrival order (§2.1, §2.2).
+    sessions: Mutex<Vec<Arc<Session>>>,
 
-    /// The tally this receiver last asked for.
-    tally: Mutex<Tally>,
+    /// The combined tally last echoed to the sessions (§3.7).
+    ///
+    /// The echo is pushed only when the combination changes, so the value the
+    /// receivers last saw has to be remembered; comparing the combination with it
+    /// is what keeps a receiver that repeats its `ndi_tally` from causing a storm.
+    echoed: Mutex<Tally>,
 
-    /// Whether a receiver has built the inline media path.
-    active: AtomicBool,
+    /// Held for one whole media send.
+    ///
+    /// It makes "encode once, then write to every session" one step, so the
+    /// sessions cannot receive two pictures interleaved and the counters stay a
+    /// count of pictures rather than of racing calls.
+    media: Mutex<()>,
 
-    /// Set by [`Sender::close`] and by the session thread when it ends.
+    /// Set by [`Sender::close`] and by the accept loop when it ends.
     closed: AtomicBool,
 
-    /// Pictures written to the connection.
+    /// Pictures written to at least one session.
     video_frames: AtomicU64,
 
-    /// Payload bytes written.
+    /// Payload bytes actually written, one payload per session that received it.
     video_bytes: AtomicU64,
 
-    /// Pictures refused because no path existed or a write failed.
+    /// Pictures refused because no session had a path or every write failed.
     video_dropped: AtomicU64,
 
     /// Pictures offered so far, used to advance the timecode.
     frame_index: AtomicU64,
 
-    /// Audio blocks written.
+    /// Audio blocks written to at least one session.
     audio_frames: AtomicU64,
 
-    /// Audio payload bytes written.
+    /// Audio payload bytes actually written, one payload per session that received
+    /// it.
     audio_bytes: AtomicU64,
 
-    /// Audio blocks refused because no path existed or a write failed.
+    /// Audio blocks refused because no session had a path or every write failed.
     audio_dropped: AtomicU64,
 }
 
-/// The tally state of the one receiver this session serves.
-#[derive(Default)]
+/// One accepted connection and the state that belongs to it alone.
+struct Session {
+    /// The peer's socket address, for the per-address limit (§2.2).
+    peer: SocketAddr,
+
+    /// The sending half of this session's connection, once it is configured.
+    writer: Mutex<Option<Connection>>,
+
+    /// Whether this session has built the inline media path (§4.3, step 6).
+    active: AtomicBool,
+
+    /// The tally this receiver last asked for.
+    tally: Mutex<Tally>,
+}
+
+/// One receiver's tally state (`control.md` §3.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tally {
     /// The program tally.
     on_program: bool,
@@ -124,8 +160,32 @@ struct Tally {
     on_preview: bool,
 }
 
+impl Tally {
+    /// Whether either tally is on.
+    ///
+    /// §3.7 withholds the echo after a receiver's `ndi_identify` while both are
+    /// false; a change of the combination is echoed even when it turns everything
+    /// off again.
+    fn any(self) -> bool {
+        self.on_program || self.on_preview
+    }
+}
+
+impl Session {
+    /// A session whose sending half has not been stored yet.
+    fn new(peer: SocketAddr) -> Self {
+        Self {
+            peer,
+            writer: Mutex::new(None),
+            active: AtomicBool::new(false),
+            tally: Mutex::new(Tally::default()),
+        }
+    }
+}
+
 impl Sender {
-    /// Listens on `addr` and serves one receiver, using the default name and encoder.
+    /// Listens on `addr` and serves the receivers that connect, using the default
+    /// name and encoder.
     ///
     /// # Errors
     ///
@@ -163,9 +223,9 @@ impl Sender {
         let shared = Arc::new(Shared {
             name: name.to_owned(),
             encoder,
-            writer: Mutex::new(None),
-            tally: Mutex::new(Tally::default()),
-            active: AtomicBool::new(false),
+            sessions: Mutex::new(Vec::new()),
+            echoed: Mutex::new(Tally::default()),
+            media: Mutex::new(()),
             closed: AtomicBool::new(false),
             video_frames: AtomicU64::new(0),
             video_bytes: AtomicU64::new(0),
@@ -194,23 +254,203 @@ impl Sender {
         self.local
     }
 
-    /// Whether a receiver has selected the inline media path and pictures can flow.
+    /// Whether at least one receiver has built the inline media path.
+    ///
+    /// This is the OR across sessions: a source with several receivers is active
+    /// while any one of them can take media (§4.3, step 6).
     pub fn is_active(&self) -> bool {
-        self.shared.active.load(Ordering::Relaxed)
+        self.shared.is_active()
     }
 
-    /// Ends the session and waits for the accepting thread.
+    /// The number of sessions that have built the inline media path.
     ///
-    /// Idempotent; also called when the value is dropped.
+    /// `is_active` is true as soon as one session is ready, so a test that wants to
+    /// know when every receiver is ready counts them here.
+    #[cfg(test)]
+    pub(crate) fn active_sessions(&self) -> usize {
+        self.shared.active_sessions().len()
+    }
+
+    /// Ends every session and stops accepting.
+    ///
+    /// Idempotent; also called when the value is dropped. The session threads are
+    /// not joined: a thread already inside a partially received frame cannot be
+    /// interrupted without violating §5.3, and shutdown has already closed its
+    /// socket, so it ends on its own at the next frame boundary.
     pub fn close(&self) {
         self.shared.closed.store(true, Ordering::Relaxed);
 
-        if let Some(connection) = lock(&self.shared.writer).take() {
-            connection.shutdown();
-        }
+        // Every session goes down before the accept loop is joined: until the loop
+        // next looks at the flag it may still accept a connection, and joining it
+        // first would leave that connection's session running.
+        self.shared.shutdown_sessions();
 
         if let Some(session) = lock(&self.session).take() {
             let _ = session.join();
+        }
+    }
+}
+
+impl Shared {
+    /// Registers one session unless a limit of §2.2 has been reached.
+    ///
+    /// The check and the insertion happen under one lock, so a burst of connections
+    /// cannot slip a session past either limit.
+    fn admit(&self, session: &Arc<Session>) -> bool {
+        let mut sessions = lock(&self.sessions);
+
+        if sessions.len() >= MAX_SESSIONS {
+            return false;
+        }
+
+        let peer_ip = session.peer.ip();
+        let from_peer = sessions
+            .iter()
+            .filter(|other| other.peer.ip() == peer_ip)
+            .count();
+
+        if from_peer >= MAX_SESSIONS_PER_ADDRESS {
+            return false;
+        }
+
+        sessions.push(Arc::clone(session));
+
+        true
+    }
+
+    /// Every accepted session, in arrival order.
+    fn snapshot(&self) -> Vec<Arc<Session>> {
+        lock(&self.sessions).clone()
+    }
+
+    /// The sessions that have built the inline media path (§4.3, step 6).
+    fn active_sessions(&self) -> Vec<Arc<Session>> {
+        self.snapshot()
+            .into_iter()
+            .filter(|session| session.active.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Whether at least one session has built the inline media path.
+    fn is_active(&self) -> bool {
+        lock(&self.sessions)
+            .iter()
+            .any(|session| session.active.load(Ordering::Relaxed))
+    }
+
+    /// The OR of every session's tally (`control.md` §3.7).
+    fn combined_tally(&self) -> Tally {
+        let mut combined = Tally::default();
+
+        for session in self.snapshot() {
+            let tally = *lock(&session.tally);
+
+            combined.on_program |= tally.on_program;
+            combined.on_preview |= tally.on_preview;
+        }
+
+        combined
+    }
+
+    /// Recomputes the combined tally and echoes it when it changed (§3.7).
+    ///
+    /// A change in any session updates the combination; the echo goes to every
+    /// session, not only to the one whose tally moved. Because a departed receiver's
+    /// tally stops counting (§4.4), this is also called when a session is retired.
+    fn echo_tally(&self) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let combined = self.combined_tally();
+        let changed = {
+            let mut echoed = lock(&self.echoed);
+            let changed = *echoed != combined;
+
+            if changed {
+                *echoed = combined;
+            }
+
+            changed
+        };
+
+        if changed {
+            // §3.7 pushes the combination when it changes, which includes the
+            // change back to all-false; §8.3 step 4 checks exactly that on two
+            // connections.
+            send_tally_echo(self, combined.on_program, combined.on_preview);
+        }
+    }
+
+    /// Writes one text document to every session (§3.7's echo is a broadcast).
+    ///
+    /// A write that fails retires only that session: the source and the other
+    /// receivers carry on.
+    fn broadcast_text(&self, kind: Kind, document: &str) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+
+        for session in self.snapshot() {
+            // A session whose sending half is not stored yet, or which was retired
+            // between the snapshot and this lock, is skipped: there is nothing to
+            // write and the session is not to be blamed for it.
+            let failure = lock(&session.writer)
+                .as_mut()
+                .and_then(|connection| connection.write_text(kind, document).err());
+
+            if let Some(error) = failure {
+                log::debug!(
+                    "a text write ended the session with {}: {error}",
+                    session.peer
+                );
+
+                self.retire(&session);
+            }
+        }
+    }
+
+    /// Ends one session without touching the source or any other session.
+    ///
+    /// A receiver that stopped reading or closed its connection is retired here
+    /// (§2.2, §4.4); the listener stays up, which is the difference between "a
+    /// source outlives its receivers" and "the first departure takes the source
+    /// down". Idempotent, because a failure can be seen from both the sending and
+    /// the reading side.
+    fn retire(&self, session: &Arc<Session>) {
+        session.active.store(false, Ordering::Relaxed);
+
+        if let Some(connection) = lock(&session.writer).take() {
+            // §4.4: never write on after a partial write; shutting the socket down
+            // wakes both directions.
+            connection.shutdown();
+        }
+
+        let removed = {
+            let mut sessions = lock(&self.sessions);
+            let before = sessions.len();
+
+            sessions.retain(|other| !Arc::ptr_eq(other, session));
+
+            sessions.len() != before
+        };
+
+        if removed {
+            // A receiver's tally stops counting when it leaves (§4.4), so the
+            // combination can change with no message at all and the receivers that
+            // remain still need the echo.
+            self.echo_tally();
+        }
+    }
+
+    /// Shuts every session down, leaving the listener to the accept loop.
+    fn shutdown_sessions(&self) {
+        for session in self.snapshot() {
+            session.active.store(false, Ordering::Relaxed);
+
+            if let Some(connection) = lock(&session.writer).take() {
+                connection.shutdown();
+            }
         }
     }
 }
@@ -221,7 +461,10 @@ impl MediaSink for Sender {
             return Err(ConduitError::Disconnected);
         }
 
-        if !self.shared.active.load(Ordering::Relaxed) {
+        let _sending = lock(&self.shared.media);
+        let sessions = self.shared.active_sessions();
+
+        if sessions.is_empty() {
             // No receiver has built the media path yet (§4.3, step 6); the caller can
             // try again once one connects.
             self.shared.video_dropped.fetch_add(1, Ordering::Relaxed);
@@ -229,44 +472,55 @@ impl MediaSink for Sender {
             return Err(ConduitError::Backpressure);
         }
 
+        // One encoding for every receiver: the picture is not re-encoded per
+        // session, only its bytes are written more than once.
         let encoded = self.shared.encoder.encode(frame)?;
         let index = self.shared.frame_index.fetch_add(1, Ordering::Relaxed);
         let header = picture_header(frame, &encoded, index);
+        let mut written = 0u64;
 
-        let result = {
-            let mut writer = lock(&self.shared.writer);
-            let Some(connection) = writer.as_mut() else {
-                return Err(ConduitError::Disconnected);
-            };
-
-            let result = connection.write_picture(&header, &encoded.payload);
-
-            if result.is_err() {
-                // The peer stopped reading: after a five-second write timeout the
-                // connection is shut rather than written on (§4.4).
-                connection.shutdown();
+        for session in sessions {
+            if !session.active.load(Ordering::Relaxed) {
+                // Retired between the snapshot and now; nothing to write.
+                continue;
             }
 
-            result
-        };
+            let result = lock(&session.writer)
+                .as_mut()
+                .map(|connection| connection.write_picture(&header, &encoded.payload));
 
-        if let Err(error) = result {
-            // The peer stopped reading, or the session ended between frames. Retire
-            // this session and keep the source alive: a source outlives its receivers,
-            // and closing here would also withdraw it from discovery.
-            self.shared.active.store(false, Ordering::Relaxed);
+            match result {
+                Some(Ok(())) => written += 1,
+                Some(Err(error)) => {
+                    // The peer stopped reading (§4.4). Retire this session and keep
+                    // the source and the other receivers: a picture the caller
+                    // offered to one slow receiver must not take the source down.
+                    log::debug!(
+                        "a picture write ended the session with {}: {error}",
+                        session.peer
+                    );
+
+                    self.shared.retire(&session);
+                }
+                None => {}
+            }
+        }
+
+        if written == 0 {
+            // Nothing went out anywhere, so this is the same backpressure the caller
+            // sees when no path exists at all.
             self.shared.video_dropped.fetch_add(1, Ordering::Relaxed);
-            *lock(&self.shared.writer) = None;
-
-            log::debug!("picture write ended the session: {error}");
 
             return Err(ConduitError::Backpressure);
         }
 
+        // One picture is counted once, however many sessions received it; the byte
+        // count is what actually went out, one payload per session.
         self.shared.video_frames.fetch_add(1, Ordering::Relaxed);
-        self.shared
-            .video_bytes
-            .fetch_add(encoded.payload.len() as u64, Ordering::Relaxed);
+        self.shared.video_bytes.fetch_add(
+            (encoded.payload.len() as u64).saturating_mul(written),
+            Ordering::Relaxed,
+        );
 
         Ok(())
     }
@@ -276,7 +530,10 @@ impl MediaSink for Sender {
             return Err(ConduitError::Disconnected);
         }
 
-        if !self.shared.active.load(Ordering::Relaxed) {
+        let _sending = lock(&self.shared.media);
+        let sessions = self.shared.active_sessions();
+
+        if sessions.is_empty() {
             self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
 
             return Err(ConduitError::Backpressure);
@@ -288,36 +545,42 @@ impl MediaSink for Sender {
         let payload = audio::encode_block_scaled(&floats, channels, samples)?;
         let header =
             audio::AudioHeader::fowt(samples as u32, u32::from(frame.channels()), frame.rate());
+        let mut written = 0u64;
 
-        let result = {
-            let mut writer = lock(&self.shared.writer);
-            let Some(connection) = writer.as_mut() else {
-                return Err(ConduitError::Disconnected);
-            };
-
-            let result = connection.write_audio(&header, &payload);
-
-            if result.is_err() {
-                connection.shutdown();
+        for session in sessions {
+            if !session.active.load(Ordering::Relaxed) {
+                continue;
             }
 
-            result
-        };
+            let result = lock(&session.writer)
+                .as_mut()
+                .map(|connection| connection.write_audio(&header, &payload));
 
-        if let Err(error) = result {
-            self.shared.active.store(false, Ordering::Relaxed);
+            match result {
+                Some(Ok(())) => written += 1,
+                Some(Err(error)) => {
+                    log::debug!(
+                        "an audio write ended the session with {}: {error}",
+                        session.peer
+                    );
+
+                    self.shared.retire(&session);
+                }
+                None => {}
+            }
+        }
+
+        if written == 0 {
             self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
-            *lock(&self.shared.writer) = None;
-
-            log::debug!("audio write ended the session: {error}");
 
             return Err(ConduitError::Backpressure);
         }
 
         self.shared.audio_frames.fetch_add(1, Ordering::Relaxed);
-        self.shared
-            .audio_bytes
-            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        self.shared.audio_bytes.fetch_add(
+            (payload.len() as u64).saturating_mul(written),
+            Ordering::Relaxed,
+        );
 
         Ok(())
     }
@@ -359,40 +622,75 @@ impl Drop for Sender {
     }
 }
 
-/// Accepts receivers and runs their sessions.
+/// Accepts receivers continuously and runs each session on its own thread.
 ///
-/// Sessions are served one after another: a second receiver that arrives while the
-/// first is still connected waits, rather than being refused. Concurrent sessions
-/// (§2.2 allows 64) need one writer per receiver and are the next step.
+/// The listener is non-blocking so that a shutdown is noticed within
+/// [`ACCEPT_POLL`]; a connection the limits of §2.2 refuse is closed without a
+/// message, because no extension hint was advertised.
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     while !shared.closed.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
                 if let Err(error) = stream.set_nonblocking(false) {
                     log::warn!("cannot make the accepted connection blocking: {error}");
+
                     continue;
                 }
 
-                run_session(stream, &shared);
+                let session = Arc::new(Session::new(peer));
+
+                if !shared.admit(&session) {
+                    // §2.2: beyond 64 sessions, or beyond 16 from one address, the
+                    // connection is refused. This side implements no extension hint,
+                    // so the documented refusal for a receiver that did not offer
+                    // x_idn_ext is a plain close; x_idn_refused is never sent.
+                    log::warn!(
+                        "refusing a session from {peer}: the limits of control.md §2.2 are reached"
+                    );
+                    let _ = stream.shutdown(Shutdown::Both);
+
+                    continue;
+                }
+
+                let thread_shared = Arc::clone(&shared);
+                let thread_session = Arc::clone(&session);
+
+                // The handle is dropped on purpose: a session thread that is already
+                // inside a partially received frame cannot be interrupted without
+                // breaking §5.3, so shutdown closes its socket and lets it end at the
+                // next frame boundary instead of making `close` wait for the peer.
+                let _session = thread::spawn(move || {
+                    run_session(stream, &thread_shared, &thread_session);
+                });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL),
             Err(error) => {
                 log::warn!("accept failed: {error}");
+
                 break;
             }
         }
     }
 
-    shared.active.store(false, Ordering::Relaxed);
     shared.closed.store(true, Ordering::Relaxed);
-
-    if let Some(connection) = lock(&shared.writer).take() {
-        connection.shutdown();
-    }
+    shared.shutdown_sessions();
 }
 
 /// Runs the source's side of one accepted connection (§4.3).
-fn run_session(stream: TcpStream, shared: &Shared) {
+///
+/// The session is retired on every exit path, which ends it alone: the source keeps
+/// listening and the other receivers keep their sessions (§4.4).
+fn run_session(stream: TcpStream, shared: &Arc<Shared>, session: &Arc<Session>) {
+    serve(stream, shared, session);
+    shared.retire(session);
+}
+
+/// The body of one session, up to the point where it ends.
+fn serve(stream: TcpStream, shared: &Shared, session: &Arc<Session>) {
+    if shared.closed.load(Ordering::Relaxed) {
+        return;
+    }
+
     let mut connection = match Connection::new(stream, Limits::CONTROL) {
         Ok(connection) => connection,
         Err(error) => {
@@ -411,10 +709,17 @@ fn run_session(stream: TcpStream, shared: &Shared) {
         }
     };
 
-    *lock(&shared.writer) = Some(writer);
+    // The sending half becomes visible to `send_video`, `send_audio` and the tally
+    // echo here. A session that was accepted just before a shutdown stores it anyway
+    // and is closed by `retire` below.
+    *lock(&session.writer) = Some(writer);
+
+    if shared.closed.load(Ordering::Relaxed) {
+        return;
+    }
 
     // Step 2 of §4.3: the source writes its version before reading anything.
-    if let Err(error) = write_text(shared, Kind::Control, &xml::version()) {
+    if let Err(error) = write_text(session, Kind::Control, &xml::version()) {
         log::warn!("cannot write the source version: {error}");
 
         return;
@@ -480,16 +785,14 @@ fn run_session(stream: TcpStream, shared: &Shared) {
             },
         };
 
-        if !handle_frame(frame, shared) {
+        if !handle_frame(frame, shared, session) {
             break;
         }
     }
-
-    shared.active.store(false, Ordering::Relaxed);
 }
 
 /// Handles one frame from the receiver; the return value says whether to continue.
-fn handle_frame(frame: Frame, shared: &Shared) -> bool {
+fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
     match frame.kind {
         Kind::Control | Kind::Metadata => {
             let element = match frame
@@ -510,20 +813,26 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
                     // Step 4 of §4.3: answer with the source's own identity.
                     let document = xml::identify(&shared.name);
 
-                    if let Err(error) = write_text(shared, Kind::Control, &document) {
+                    if let Err(error) = write_text(session, Kind::Control, &document) {
                         log::warn!("cannot answer ndi_identify: {error}");
 
                         return false;
                     }
 
-                    let tally = lock(&shared.tally);
-                    let (on_program, on_preview) = (tally.on_program, tally.on_preview);
-                    drop(tally);
+                    // §3.7 sends the echo to a receiver that joins while the
+                    // combination is not all-false, even though nothing changed; it
+                    // goes to the joining receiver, which is the one that has not
+                    // seen the current value yet.
+                    let combined = shared.combined_tally();
 
-                    if (on_program || on_preview)
-                        && send_tally_echo(shared, on_program, on_preview).is_err()
-                    {
-                        return false;
+                    if combined.any() {
+                        let document = xml::tally_echo(combined.on_program, combined.on_preview);
+
+                        if let Err(error) = write_text(session, Kind::Metadata, &document) {
+                            log::warn!("cannot send the tally echo after ndi_identify: {error}");
+
+                            return false;
+                        }
                     }
 
                     true
@@ -543,35 +852,37 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
                     let on_program = element.flag("on_program").unwrap_or(false);
                     let on_preview = element.flag("on_preview").unwrap_or(false);
 
-                    let changed = {
-                        let mut tally = lock(&shared.tally);
-                        let changed =
-                            tally.on_program != on_program || tally.on_preview != on_preview;
+                    {
+                        let mut tally = lock(&session.tally);
+
                         tally.on_program = on_program;
                         tally.on_preview = on_preview;
-
-                        changed
-                    };
-
-                    if changed
-                        && (on_program || on_preview)
-                        && send_tally_echo(shared, on_program, on_preview).is_err()
-                    {
-                        return false;
                     }
+
+                    // §3.7: the echo carries the logical OR of every session's tally
+                    // and is pushed to all of them when that combination changes. A
+                    // change that leaves the combination where it was echoes nothing.
+                    shared.echo_tally();
 
                     true
                 }
                 "ndi_enabled_streams" => {
                     // Step 6 of §4.3: with no transport attributes this is the inline
-                    // path. Only video is carried by this layer.
+                    // path. §3.7 lets a receiver decline one kind; this layer keeps
+                    // one "built the path" flag per session (§2.2) and writes both
+                    // kinds to an active session, so a receiver that asks for audio
+                    // only is served its audio. A session that declines both stays
+                    // idle.
                     let video = element.flag("video").unwrap_or(false);
+                    let audio = element.flag("audio").unwrap_or(false);
 
-                    if !video {
-                        log::warn!("receiver did not ask for video; the media path stays idle");
+                    if !video && !audio {
+                        log::warn!(
+                            "receiver asked for neither video nor audio; its media path stays idle"
+                        );
                     }
 
-                    shared.active.store(video, Ordering::Relaxed);
+                    session.active.store(video || audio, Ordering::Relaxed);
 
                     true
                 }
@@ -590,25 +901,22 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
     }
 }
 
-/// Writes one text document through the shared sending half.
-fn write_text(shared: &Shared, kind: Kind, document: &str) -> Result<(), ConduitError> {
-    let mut writer = lock(&shared.writer);
+/// Writes one text document through one session's sending half.
+fn write_text(session: &Session, kind: Kind, document: &str) -> Result<(), ConduitError> {
+    let mut writer = lock(&session.writer);
     let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
 
     connection.write_text(kind, document)
 }
 
-/// Sends the source-to-receiver tally echo as a kind-3 frame (§3.7).
-// UNVERIFIED: §3.7 broadcasts the combined tally to every receiver; this layer has
-// one receiver, so the echo is not a broadcast.
-fn send_tally_echo(
-    shared: &Shared,
-    on_program: bool,
-    on_preview: bool,
-) -> Result<(), ConduitError> {
+/// Sends the source-to-receiver tally echo as a kind-3 frame to every session (§3.7).
+///
+/// The document carries the combined tally, which is the OR of every receiver's;
+/// §3.7 pushes it to all receivers, not only to the one whose change produced it.
+fn send_tally_echo(shared: &Shared, on_program: bool, on_preview: bool) {
     let document = xml::tally_echo(on_program, on_preview);
 
-    write_text(shared, Kind::Metadata, &document)
+    shared.broadcast_text(Kind::Metadata, &document);
 }
 
 /// Builds the extension header for one encoded picture.

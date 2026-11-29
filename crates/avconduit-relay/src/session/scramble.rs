@@ -10,7 +10,7 @@
 //! | control (kind 1) | 2 | A | yes |
 //! | metadata (kind 3) | 2 | B | yes |
 //! | video (kind 7) | 0 | B | no |
-//! | audio (kind 5) | 0 | B | no |
+//! | audio (kind 5) | 1 | B | no |
 //!
 //! Scheme A carries one state across the extension header and then the payload,
 //! processing each buffer in eight-byte little-endian words with the last word

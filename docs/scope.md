@@ -36,7 +36,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Audio, float and 16-bit | Sample-accurate round trip, with channel count and rate | done in-library; a peer accepts our audio: open |
 | Per-frame metadata | A peer receives the XML we attach | planned |
 | Connection metadata | A peer's connection metadata reaches us and ours reaches it | planned |
-| Tally aggregation | Tally from every receiver is combined and echoed | planned |
+| Tally aggregation | Tally from every receiver is combined and echoed | done |
 | Zero-copy send | A frame is sent without a copy of the picture bytes | planned |
 | Queued send | A full queue reports backpressure instead of blocking | planned |
 | PTZ | Pan/tilt/zoom commands reach a camera and its position comes back | planned |
@@ -58,7 +58,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Video conversion | Any supported input layout to RGBA, on request | 8-bit planar done |
 | Status | Per-connection counters and state, without polling races | statistics type done |
 | Capabilities | What the source says it can do, exposed to the caller | type done, transport planned |
-| Concurrent receivers | Many receivers in one process, each independent | in progress (source side) |
+| Concurrent receivers | Many receivers in one process, each independent | done (64 sessions, 16 per address) |
 | Reconnection | A source that restarts is found again and the session resumes | planned |
 | PTZ receive | A camera's position and status arrive | planned |
 
