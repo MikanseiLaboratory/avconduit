@@ -47,6 +47,11 @@ jobs:
   # `crates/avconduit-relay/tests/fuzz_corpus.rs`.
   fuzz:
     runs-on: ubuntu-latest
+    # The repository pins a stable toolchain for everyday builds, which overrides the
+    # toolchain this job installs. A sanitizer needs nightly, so say so for the steps
+    # that fuzz rather than changing the pin every build depends on.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
