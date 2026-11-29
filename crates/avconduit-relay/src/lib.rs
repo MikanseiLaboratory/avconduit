@@ -2,16 +2,19 @@
 //!
 //! The wire format is documented in `docs/protocol/`: [`wire`] holds the
 //! container and picture headers, [`codec`] the intra picture decoder and
-//! [`container`] joins them into a frame.
+//! [`container`] joins them into a frame. [`session`] carries them over one TCP
+//! connection: a receiver dials an `ip:port` target and a source listens on a local
+//! port, with the opening sequences, framing and inline media of `control.md` and
+//! `transport.md`.
 //!
-//! The session, discovery and socket layers land next. Until they do, the
-//! transport entry points report [`ConduitError::Unsupported`], which lets callers
-//! be written against the real interface today.
+//! Discovery, the out-of-band media carriers and the link are not written yet; the
+//! gaps are listed in [`session`].
 
 #![warn(missing_docs)]
 
 pub mod codec;
 pub mod container;
+pub mod session;
 pub mod wire;
 
 use std::sync::Arc;
@@ -37,19 +40,40 @@ impl BackendFactory for Relay {
 
     fn create_sink(
         &self,
-        _name: &str,
-        _kinds: Kinds,
-        _config: &SenderConfig,
+        name: &str,
+        kinds: Kinds,
+        config: &SenderConfig,
     ) -> Result<Arc<dyn MediaSink>, ConduitError> {
-        Err(ConduitError::Unsupported("sending over this transport"))
+        if !kinds.contains(Kinds::VIDEO) {
+            return Err(ConduitError::Unsupported("sources without video"));
+        }
+
+        let interface = config.interface.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+        // UNVERIFIED: SenderConfig has no port and this layer does not announce, so
+        // the source takes an ephemeral port and a caller reads `local_addr`.
+        let sender = session::Sender::bind_named(
+            std::net::SocketAddr::new(std::net::IpAddr::V4(interface), 0),
+            name,
+        )?;
+
+        log::info!(
+            "relay source {name:?} listening for one receiver on {}",
+            sender.local_addr()
+        );
+
+        Ok(Arc::new(sender))
     }
 
     fn open_source(
         &self,
-        _id: &SourceId,
-        _config: &ReceiverConfig,
+        id: &SourceId,
+        config: &ReceiverConfig,
     ) -> Result<Arc<dyn MediaSource>, ConduitError> {
-        Err(ConduitError::Unsupported("receiving over this transport"))
+        let target = id
+            .target()
+            .ok_or(ConduitError::Unsupported("sources found by discovery"))?;
+
+        Ok(Arc::new(session::Receiver::connect_with(target, config)?))
     }
 }
 

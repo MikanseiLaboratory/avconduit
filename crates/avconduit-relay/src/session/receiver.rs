@@ -1,0 +1,546 @@
+//! A session that behaves as a receiver.
+//!
+//! The receiver is the TCP client (`control.md` §2.1). [`Receiver::connect`] dials
+//! the source's `ip:port` within five seconds, sends the five opening frames of
+//! §4.2 in the order that chapter gives, and then reads frames forever on a
+//! background thread. Text frames update the session's view of its peer; a kind-7
+//! frame is handed to the codec and, when it is one of the five intra layouts,
+//! arrives at the caller as [`Event::Video`].
+//!
+//! End of stream exactly at a frame boundary is the clean end of §4.4 and becomes
+//! [`Event::State`] with [`State::Disconnected`]; end of stream inside a frame and
+//! any oversized header ends the session the same way, having been logged. This
+//! layer does not reconnect: address-direct sessions hand the caller the clean end
+//! and leave a new session to the caller. See [`super`] for the full list of gaps.
+
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use avconduit_core::{
+    Codec, ColorMatrix, ColorRange, ConduitError, EncodedFrame, Event, Kinds, MediaSource,
+    PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, State, Statistics, StreamStats,
+    VideoFrame, planes_to_rgba8,
+};
+use avconduit_net::Queue;
+
+use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
+use super::xml::{self, Element};
+use crate::codec::{self, Picture, Plane};
+use crate::wire::{Kind, Layout, PictureHeader};
+
+/// Budget to establish the TCP connection (`control.md` §4.2).
+pub const CONNECT_BUDGET: Duration = Duration::from_secs(5);
+
+/// How many events the receiver holds for a caller that is briefly late.
+///
+/// The documents give no receiver-side queue depth; media is lossy for a slow
+/// consumer by design, so the oldest event is dropped when a burst outruns the
+/// caller (`transport.md` §4.1).
+// UNVERIFIED: this depth is a local choice; no chapter fixes one.
+const EVENT_QUEUE: usize = 8;
+
+/// The name this side reports in `ndi_identify` (`control.md` §3.7).
+///
+/// The documents do not fix a receiver's name; this is a local choice.
+// UNVERIFIED: §3.7 gives the shape of a name, not its value.
+const RECEIVER_NAME: &str = "AVCONDUIT (receiver)";
+
+/// The quality this receiver asks for (`control.md` §3.7).
+const REQUESTED_QUALITY: xml::Quality = xml::Quality::High;
+
+/// A source the caller reads from, as a [`MediaSource`].
+pub struct Receiver {
+    /// Session state shared with the reading thread.
+    shared: Arc<Shared>,
+
+    /// The reading thread, joined on shutdown.
+    reader: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Everything the reading thread and the caller share.
+struct Shared {
+    /// The sending half of the socket; tally is the only thing written after the
+    /// opening sequence.
+    writer: Mutex<Option<Connection>>,
+
+    /// Events waiting for the caller.
+    events: Queue<Event>,
+
+    /// Set by [`Receiver::close`] and by the reading thread when it ends.
+    closed: AtomicBool,
+
+    /// What the peer has told us about itself.
+    peer: Mutex<Peer>,
+
+    /// Decoded pictures delivered.
+    video_frames: AtomicU64,
+
+    /// Payload bytes decoded.
+    video_bytes: AtomicU64,
+
+    /// Pictures dropped because the caller was late or the codec refused them.
+    video_dropped: AtomicU64,
+}
+
+/// What the source has said about itself in text frames (`control.md` §3.7).
+#[derive(Default)]
+struct Peer {
+    /// The name from `ndi_identify`.
+    name: Option<String>,
+
+    /// The program tally from `ndi_tally_echo`.
+    on_program: bool,
+
+    /// The preview tally from `ndi_tally_echo`.
+    on_preview: bool,
+}
+
+impl Receiver {
+    /// Connects to `target`, an `ip:port` or `host:port`, and performs the
+    /// receiver's opening sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Config`] when the target cannot be resolved,
+    /// [`ConduitError::Io`] when the connection or a write fails or times out, and
+    /// [`ConduitError::Invalid`] for a target that names no address.
+    pub fn connect(target: &str) -> Result<Self, ConduitError> {
+        Self::connect_with(target, &ReceiverConfig::default())
+    }
+
+    /// Connect with an explicit receiver configuration.
+    ///
+    /// `config.kinds` decides the `video` attribute of `ndi_enabled_streams`.
+    /// `audio` is always declined because this layer does not carry it, and `text`
+    /// is always requested so that tally echoes can arrive.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Receiver::connect`].
+    pub fn connect_with(target: &str, config: &ReceiverConfig) -> Result<Self, ConduitError> {
+        let stream = connect_within_budget(target)?;
+        let mut connection = Connection::new(stream, Limits::DEFAULT)?;
+        let shared = Arc::new(Shared {
+            writer: Mutex::new(Some(connection.try_clone()?)),
+            events: Queue::new(EVENT_QUEUE),
+            closed: AtomicBool::new(false),
+            peer: Mutex::new(Peer::default()),
+            video_frames: AtomicU64::new(0),
+            video_bytes: AtomicU64::new(0),
+            video_dropped: AtomicU64::new(0),
+        });
+
+        shared.events.push(Event::State(State::Connecting));
+
+        // The receiver's opening sequence, in the order of §4.2: version, identify,
+        // video, enabled streams, tally. Neither side waits for the other's version;
+        // both write theirs immediately.
+        connection.write_text(Kind::Control, &xml::version())?;
+        connection.write_text(Kind::Control, &xml::identify(RECEIVER_NAME))?;
+        connection.write_text(Kind::Control, &xml::video(REQUESTED_QUALITY))?;
+        connection.write_text(
+            Kind::Control,
+            // §3.7: with no transport attribute this selects the inline carrier,
+            // the only carrier this layer implements (transport.md §2.2).
+            &xml::enabled_streams(config.kinds.contains(Kinds::VIDEO), false, true),
+        )?;
+        connection.write_text(Kind::Control, &xml::tally(false, false))?;
+
+        shared.events.push(Event::State(State::Connected));
+
+        let reader_shared = Arc::clone(&shared);
+        let reader = thread::spawn(move || read_loop(connection, reader_shared));
+
+        Ok(Self {
+            shared,
+            reader: Mutex::new(Some(reader)),
+        })
+    }
+
+    /// The peer's reported name, once its `ndi_identify` has arrived.
+    pub fn peer_name(&self) -> Option<String> {
+        lock(&self.shared.peer).name.clone()
+    }
+
+    /// The most recent tally echo: `(on_program, on_preview)`.
+    pub fn tally(&self) -> (bool, bool) {
+        let peer = lock(&self.shared.peer);
+
+        (peer.on_program, peer.on_preview)
+    }
+
+    /// Ends the session and waits for the reading thread.
+    ///
+    /// Idempotent; also called when the value is dropped.
+    pub fn close(&self) {
+        self.shared.closed.store(true, Ordering::Relaxed);
+
+        if let Some(connection) = lock(&self.shared.writer).take() {
+            connection.shutdown();
+        }
+
+        self.shared.events.close();
+
+        if let Some(reader) = lock(&self.reader).take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl MediaSource for Receiver {
+    fn recv(&self, timeout: Duration) -> Option<Event> {
+        self.shared.events.pop_timeout(timeout)
+    }
+
+    fn set_tally(&self, on: bool) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        let document = xml::tally(on, false);
+        let mut writer = lock(&self.shared.writer);
+        let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
+
+        connection.write_text(Kind::Control, &document)
+    }
+
+    fn statistics(&self) -> Statistics {
+        Statistics {
+            video: StreamStats {
+                frames: self.shared.video_frames.load(Ordering::Relaxed),
+                bytes: self.shared.video_bytes.load(Ordering::Relaxed),
+                dropped: self.shared.video_dropped.load(Ordering::Relaxed),
+                ..StreamStats::default()
+            },
+            ..Statistics::default()
+        }
+    }
+
+    fn shutdown(&self) {
+        self.close();
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Connects to the first address of `target` within the five-second budget.
+///
+/// The budget covers the TCP handshake. A host name is resolved first with the
+/// platform's resolver, which the standard library gives no way to bound; an
+/// address-direct caller passes an `ip:port` and never pays for it.
+fn connect_within_budget(target: &str) -> Result<TcpStream, ConduitError> {
+    let target = target.trim();
+
+    if target.is_empty() {
+        return Err(ConduitError::Config(
+            "a receiver needs an ip:port target".to_owned(),
+        ));
+    }
+
+    let addresses: Vec<SocketAddr> = target
+        .to_socket_addrs()
+        .map_err(|error| ConduitError::Config(format!("cannot resolve {target}: {error}")))?
+        .collect();
+
+    if addresses.is_empty() {
+        return Err(ConduitError::Config(format!(
+            "{target} resolved to no address"
+        )));
+    }
+
+    let started = Instant::now();
+    let mut last_error = None;
+
+    for address in addresses {
+        let Some(remaining) = CONNECT_BUDGET.checked_sub(started.elapsed()) else {
+            break;
+        };
+
+        if remaining.is_zero() {
+            break;
+        }
+
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    match last_error {
+        Some(error) => Err(ConduitError::Io(error)),
+        None => Err(ConduitError::Transport(format!(
+            "could not connect to {target} within {CONNECT_BUDGET:?}"
+        ))),
+    }
+}
+
+/// Reads frames until the session ends.
+fn read_loop(mut connection: Connection, shared: Arc<Shared>) {
+    loop {
+        if shared.closed.load(Ordering::Relaxed) {
+            break;
+        }
+
+        match connection.read_frame_within(SESSION_POLL) {
+            Ok(Wait::Frame(frame)) => {
+                if !handle_frame(frame, &shared) {
+                    break;
+                }
+            }
+            Ok(Wait::Idle) => {}
+            Ok(Wait::End) => {
+                // End of stream at a frame boundary is a clean end (§4.4), not an
+                // error.
+                // UNVERIFIED: §4.4 also asks the receiver to reconnect with a
+                // backoff; this layer reports the clean end and stops.
+                log::debug!("source closed the session at a frame boundary");
+                break;
+            }
+            Err(error) => {
+                if !shared.closed.load(Ordering::Relaxed) {
+                    log::warn!("session read failed: {error}");
+                }
+
+                break;
+            }
+        }
+    }
+
+    if !shared.closed.swap(true, Ordering::Relaxed) {
+        shared.events.push(Event::State(State::Disconnected));
+    }
+
+    shared.events.close();
+}
+
+/// Handles one frame; the return value says whether the session continues.
+fn handle_frame(frame: Frame, shared: &Shared) -> bool {
+    match frame.kind {
+        Kind::Control | Kind::Metadata => match frame.text() {
+            Ok(text) => match Element::parse(text.as_bytes()) {
+                Ok(element) => handle_text(&element, shared),
+                Err(error) => {
+                    // A malformed document is not a known control message; §4.6 says
+                    // to ignore what this layer does not understand.
+                    log::warn!("ignoring a malformed text message: {error}");
+                    true
+                }
+            },
+            Err(error) => {
+                log::warn!("ignoring a text frame without valid text: {error}");
+                true
+            }
+        },
+        Kind::Video => {
+            handle_picture(frame, shared);
+            true
+        }
+        Kind::Audio => {
+            // Audio is outside this session layer's scope; the frame is consumed so
+            // the stream stays in sync.
+            // UNVERIFIED: audio is not carried; a real receiver would deliver an
+            // Event::Audio here.
+            log::debug!("ignoring an audio frame: this session carries video only");
+            true
+        }
+    }
+}
+
+/// Applies one text message to the session state.
+fn handle_text(element: &Element, shared: &Shared) -> bool {
+    match element.name() {
+        "ndi_identify" => {
+            lock(&shared.peer).name = element.attribute("name").map(ToOwned::to_owned);
+
+            true
+        }
+        "ndi_version" => {
+            // sdk, platform and any x_idn_ext tokens are informational here. No
+            // extension is advertised by this side, so every extension message is
+            // ignored (§4.6).
+            log::debug!(
+                "source advertises sdk {:?} on {:?}",
+                element.attribute("sdk"),
+                element.attribute("platform")
+            );
+
+            true
+        }
+        "ndi_tally_echo" => {
+            let mut peer = lock(&shared.peer);
+            peer.on_program = element.flag("on_program").unwrap_or(false);
+            peer.on_preview = element.flag("on_preview").unwrap_or(false);
+
+            true
+        }
+        "x_idn_refused" => {
+            log::warn!(
+                "source refused the session: {}",
+                element.attribute("reason").unwrap_or("no reason given")
+            );
+
+            false
+        }
+        "ndi_routing" => {
+            // Address-direct sessions do not follow redirects: the caller chose this
+            // endpoint, and reconnecting by name is discovery's job.
+            log::warn!(
+                "ignoring a routing redirect to {}",
+                element.attribute("ip").unwrap_or("an unknown address")
+            );
+
+            true
+        }
+        "ndi_capabilities" => true,
+        other => {
+            log::debug!("ignoring control message <{other}/>");
+
+            true
+        }
+    }
+}
+
+/// Decodes one kind-7 frame and offers it to the caller.
+fn handle_picture(frame: Frame, shared: &Shared) {
+    let header = match PictureHeader::parse(&frame.extension) {
+        Ok(header) => header,
+        Err(error) => {
+            log::warn!("ignoring a picture with a bad extension header: {error}");
+
+            return;
+        }
+    };
+
+    if header.layout.is_decoded_picture() {
+        let picture = match codec::decode(
+            &frame.payload,
+            header.layout,
+            header.width,
+            header.height,
+            header.field,
+        ) {
+            Ok(picture) => picture,
+            Err(error) => {
+                log::warn!("ignoring a picture the codec rejected: {error}");
+                shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+
+                return;
+            }
+        };
+
+        let video = match to_video(&picture) {
+            Ok(video) => video,
+            Err(error) => {
+                log::warn!("ignoring a picture that cannot be converted to RGBA: {error}");
+                shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+
+                return;
+            }
+        };
+
+        shared.video_frames.fetch_add(1, Ordering::Relaxed);
+        shared
+            .video_bytes
+            .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+
+        if shared.events.push(Event::Video(video)) {
+            shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+
+        return;
+    }
+
+    match header.layout {
+        Layout::H264 | Layout::Hevc => {
+            let codec = if header.layout == Layout::H264 {
+                Codec::H264
+            } else {
+                Codec::H265
+            };
+
+            // UNVERIFIED: the video extension header of video.md §3.2 carries no
+            // keyframe flag. Every access unit is reported as a keyframe, which is
+            // true for an intra-only sender and only a hint otherwise.
+            let data: Arc<[u8]> = Arc::from(frame.payload.into_boxed_slice());
+            let encoded = EncodedFrame {
+                codec,
+                keyframe: true,
+                data,
+                pts: None,
+            };
+
+            shared.video_frames.fetch_add(1, Ordering::Relaxed);
+            shared
+                .video_bytes
+                .fetch_add(encoded.data.len() as u64, Ordering::Relaxed);
+
+            if shared.events.push(Event::Encoded(encoded)) {
+                shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        other => {
+            log::debug!("ignoring a {other:?} payload: this build does not decode it");
+        }
+    }
+}
+
+/// Converts a decoded picture to one RGBA frame.
+///
+/// The colour description defaults to Rec. 709 at limited range, which is what the
+/// protocol assumes when the frame metadata says nothing (`video.md` §2.4).
+// UNVERIFIED: the frame metadata's `ndi_color_info` is not parsed, so a picture
+// that declares another matrix or range is still converted as Rec. 709 limited.
+fn to_video(picture: &Picture) -> Result<VideoFrame, ConduitError> {
+    let planes = &picture.planes;
+    let planar = PlanarPicture {
+        luma: view(&planes[0]),
+        cb: view(&planes[1]),
+        cr: view(&planes[2]),
+        alpha: if planes[3].width == 0 {
+            None
+        } else {
+            Some(view(&planes[3]))
+        },
+    };
+
+    let width = planar.luma.width;
+    let height = planar.luma.height;
+    let needed = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(ConduitError::Invalid("picture size overflows"))?;
+    let mut rgba = vec![0u8; needed];
+
+    planes_to_rgba8(&planar, &mut rgba, ColorMatrix::BT709, ColorRange::Limited)?;
+
+    VideoFrame::new(
+        PixelFormat::Rgba8,
+        width,
+        height,
+        Arc::from(rgba.into_boxed_slice()),
+    )
+}
+
+/// Borrows one decoded plane.
+fn view(plane: &Plane) -> PlaneView<'_> {
+    PlaneView {
+        data: &plane.data,
+        width: plane.width,
+        height: plane.height,
+        stride: plane.stride,
+    }
+}
+
+/// Locks a mutex, recovering from a poisoned lock rather than panicking.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

@@ -1,0 +1,118 @@
+//! The control session of `docs/protocol/control.md`.
+//!
+//! This is the address-direct session layer: a receiver dials an `ip:port` target
+//! and a source listens on a local port. Discovery — both mDNS and the discovery
+//! server of `discovery.md` — is deliberately not part of this module, because an
+//! address-direct session is what can be verified without an external peer.
+//!
+//! | Module | Role |
+//! |---|---|
+//! | [`frame`] | one container, read or written on a `TcpStream` (§3.1, §3.3, §5.3) |
+//! | [`xml`] | the documents of §3.7, serialised by §3.3 |
+//! | [`receiver`] | the TCP client and the receiver's opening sequence and loop (§4.2, §4.4) |
+//! | [`sender`] | the TCP listener and the source's opening sequence and inline media path (§4.3, `transport.md` §4.5) |
+//! | [`encoder`] | the seam to the picture encoder, joined to `codec::encode` |
+//!
+//! The body scrambles of §3.4 live in a private `scramble` module; they are not
+//! useful on their own and their behaviour is pinned by the three known-good frames
+//! of §3.5.
+//!
+//! # What is still unverified
+//!
+//! Points where the documents are silent, where the protocol leaves a choice, or
+//! where this layer deliberately stops short. Each is also marked with a
+//! `UNVERIFIED:` comment at the decision site where there is one.
+//!
+//! - **TCP keepalive is not applied.** §4.2 asks for keepalive with a 3 s idle
+//!   time, a 1 s interval and 3 probes, and §5.5 repeats it. `std::net` exposes no
+//!   keepalive option and this crate may not add a dependency for it, so only
+//!   `TCP_NODELAY` and the five-second write timeout are set. The constants are kept
+//!   in [`frame`] for the socket layer that can apply them.
+//! - **Name resolution sits outside the five-second connect budget.** With an
+//!   `ip:port` target, which is what this layer is for, there is nothing to resolve;
+//!   a `host:port` target pays the platform resolver's own time before the bounded
+//!   TCP handshake starts.
+//! - **Reconnection is not implemented.** §4.4 says a receiver that loses its source
+//!   reconnects by name with a backoff. The clean end of a stream is reported as
+//!   [`State::Disconnected`](avconduit_core::State::Disconnected) and the session
+//!   stops; an address-direct caller can open a new one. No backoff state is kept
+//!   and discovery is never consulted.
+//! - **One receiver per listening port.** §2.2 allows 64 concurrent sessions and 16
+//!   from one address, and §2.2/§4.4 refuse the excess with `x_idn_refused` for a
+//!   receiver that offered `x_idn_ext`. This layer accepts the first connection and
+//!   ends when it does.
+//! - **Extension negotiation is ignored.** No `x_idn_ext` token is advertised, so
+//!   every extension message (`x_idn_ping`, `stats/1`, `color`, and so on) is ignored
+//!   as §4.6 requires when the extension is inactive. `x_idn_routing` is logged and
+//!   not followed: reconnecting by name is discovery's job.
+//! - **Audio is not carried.** A kind-5 frame is consumed and ignored, and
+//!   [`MediaSink::send_audio`](avconduit_core::MediaSink::send_audio) returns
+//!   [`ConduitError::Unsupported`](avconduit_core::ConduitError::Unsupported). Only
+//!   the video path of `transport.md` is built.
+//! - **The encoding policy is a local choice.** [`encoder::ShqEncoder`] encodes
+//!   every picture as SHQ2 at quality 98, the layout and quality of the examples in
+//!   `video.md` §3.4 and §3.5. The documents leave the encoder's syntax choices and
+//!   its quantiser free (§7), and a real source will want rate control. The
+//!   [`encoder::PictureEncoder`] trait is the seam for a policy-aware encoder.
+//! - **Colour description from the frame metadata is not read.** `video.md` §2.4
+//!   says the picture's colour space comes from `ndi_color_info` in the per-frame
+//!   XML and defaults to BT.709. This receiver always converts with Rec. 709 at
+//!   limited range and does not parse the metadata.
+//! - **`Encoded` frames have no keyframe flag.** The video extension header of
+//!   `video.md` §3.2 carries none, so every H.264/HEVC access unit is reported with
+//!   `keyframe: true`. `AV01` and `IDNR` payloads are not representable in
+//!   [`Event`](avconduit_core::Event) and are skipped with a log message.
+//! - **Media header fields are sender-side choices.** The frame rate is written as
+//!   30000/1001, the aspect ratio as width/height, `field` is progressive, `stream`
+//!   is 1 (full quality), the timecode advances by 333 333 units of 100 ns per
+//!   picture and the timestamp is 0. The documents give examples, not policy
+//!   (§3.2), and the real encoder may override all of these.
+//! - **The source's first-frame deadline runs while no frame has started.** §4.3
+//!   says a peer that sends nothing for ten seconds is dropped. This reads that as
+//!   "starts no frame within ten seconds"; a frame that has started is allowed to
+//!   finish, because a partial frame is not an error (§5.3), and a peer that closes
+//!   cleanly at a boundary is simply gone.
+//! - **Sessions poll their own socket to notice a local shutdown.** The base protocol
+//!   has no application-level heartbeat (§4.5). A session therefore reads with a
+//!   250 ms idle budget ([`frame::SESSION_POLL`]) and checks its shutdown flag between
+//!   frames; once a frame has started, the read blocks until it is complete.
+//! - **A peer that stalls in the middle of a frame cannot be interrupted from
+//!   `close`.** §5.3 says a partial frame is not an error and the reader keeps
+//!   buffering, so the body read carries no timeout; liveness is TCP keepalive's job,
+//!   and that is not applied here. Closing a session therefore stops the wait between
+//!   frames promptly, but a thread already inside a partially received frame waits
+//!   for that frame or for the peer to disconnect.
+//! - **The receiver's event queue is a local choice.** It holds eight events and
+//!   drops the oldest when a burst outruns the caller, because inline media is
+//!   lossy for a slow consumer (`transport.md` §4.1). The documents give no depth.
+//! - **The tally echo is not broadcast.** §3.7 has the source push the combined
+//!   tally to every receiver. This layer serves one receiver, so the echo is sent to
+//!   that one and only when the value changes or the receiver's `ndi_identify`
+//!   arrives while it is already non-zero.
+//! - **Names are local choices.** A receiver reports `AVCONDUIT (receiver)` and a
+//!   source defaults to `AVCONDUIT (source)`; §3.7 gives the shape of the name but
+//!   not its value.
+//! - **A source bound through the facade gets an ephemeral port.** `SenderConfig`
+//!   has no port, and with no announcement there is nothing for a caller to read.
+//!   [`sender::Sender::local_addr`] is how a caller, a test or an embedding host
+//!   learns the port; the facade's announcement path is the discovery work that is
+//!   out of scope here.
+//! - **Only the inline carrier exists.** Multi-TCP, UDP unicast, multicast and the
+//!   QUIC link of `transport.md` §2 are not implemented; `ndi_enabled_streams` with
+//!   no transport attributes is the form this layer sends.
+
+pub mod encoder;
+pub mod frame;
+pub mod receiver;
+pub mod sender;
+pub mod xml;
+
+mod scramble;
+
+#[cfg(test)]
+mod tests;
+
+pub use encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
+pub use frame::{Connection, Frame, Limits};
+pub use receiver::Receiver;
+pub use sender::Sender;

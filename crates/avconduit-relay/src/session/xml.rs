@@ -1,0 +1,583 @@
+//! The XML documents of `docs/protocol/control.md` §3.7.
+//!
+//! Everything here is written by the serialisation rule of §3.3: no whitespace,
+//! attributes in the order given, escapes limited to `&`, `<`, `>` and `"`, a NUL
+//! character dropped, and an element with neither children nor text written as
+//! `<x/>`. All the elements this session sends are empty elements, so the writers
+//! are a single `element` helper plus one function per document.
+//!
+//! [`Element`] is a deliberately small reader for the same documents: it reads the
+//! root element's name and its attributes, resolves the five predefined entities
+//! and numeric character references, and refuses a DTD or an external entity. It
+//! does not build a tree, because no control message in this layer needs one; a
+//! root with children is still accepted and its attributes are still readable,
+//! which is what a multicast announcement needs.
+
+use avconduit_core::ConduitError;
+
+/// The advertised text kind, `3`, as a decimal string (§3.7).
+const TEXT_KIND: &str = "3";
+
+/// The advertised video kind, `7`, as a decimal string (§3.7).
+const VIDEO_KIND: &str = "7";
+
+/// The advertised audio kind, `5`, as a decimal string (§3.7).
+const AUDIO_KIND: &str = "5";
+
+/// The SDK version advertised in `ndi_version` (§5.4).
+const SDK_VERSION: &str = "6.3.2.0";
+
+/// The platform string advertised in `ndi_version` (§5.4).
+const PLATFORM: &str = "OPENSRC";
+
+/// The stream quality a receiver may ask for (§3.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Quality {
+    /// The full-resolution stream.
+    High,
+    /// The proxy stream.
+    Low,
+}
+
+impl Quality {
+    /// The attribute value on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Low => "low",
+        }
+    }
+}
+
+/// The version advertisement sent by both sides immediately (§3.7, §5.4).
+#[must_use]
+pub fn version() -> String {
+    element(
+        "ndi_version",
+        &[
+            ("text", TEXT_KIND),
+            ("video", VIDEO_KIND),
+            ("audio", AUDIO_KIND),
+            ("sdk", SDK_VERSION),
+            ("platform", PLATFORM),
+        ],
+    )
+}
+
+/// The identity of one side (§3.7).
+#[must_use]
+pub fn identify(name: &str) -> String {
+    element("ndi_identify", &[("name", name)])
+}
+
+/// The stream quality request a receiver sends to a source (§3.7).
+///
+/// `quality_timestamp` is always written as `0`; §3.7 and open question 7 record
+/// that its intended unit is not stated by the source.
+#[must_use]
+pub fn video(quality: Quality) -> String {
+    element(
+        "ndi_video",
+        &[("quality", quality.as_str()), ("quality_timestamp", "0")],
+    )
+}
+
+/// Which media a receiver wants, with no transport attributes (§3.7).
+///
+/// Sending no transport attribute is what selects the inline carrier, which is the
+/// only carrier this session layer implements (`transport.md` §2.2).
+///
+/// The two picture-format flags are not optional in practice: a source that does
+/// not see them answers in an older picture form this decoder does not read. They
+/// are the whole difference between "a session opened" and "pictures arrive".
+#[must_use]
+pub fn enabled_streams(video: bool, audio: bool, text: bool) -> String {
+    element(
+        "ndi_enabled_streams",
+        &[
+            ("video", bool_value(video)),
+            ("audio", bool_value(audio)),
+            ("text", bool_value(text)),
+            ("shq_skip_block", "true"),
+            ("shq_short_dc", "true"),
+        ],
+    )
+}
+
+/// Tally, receiver to source (§3.7).
+#[must_use]
+pub fn tally(on_program: bool, on_preview: bool) -> String {
+    element(
+        "ndi_tally",
+        &[
+            ("on_program", bool_value(on_program)),
+            ("on_preview", bool_value(on_preview)),
+        ],
+    )
+}
+
+/// Tally echo, source to every receiver, carried as a kind-3 frame (§3.7).
+#[must_use]
+pub fn tally_echo(on_program: bool, on_preview: bool) -> String {
+    element(
+        "ndi_tally_echo",
+        &[
+            ("on_program", bool_value(on_program)),
+            ("on_preview", bool_value(on_preview)),
+        ],
+    )
+}
+
+/// The lowercase `true`/`false` the protocol writes for booleans (§3.7).
+const fn bool_value(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
+/// Serialises one empty element by the rule of §3.3.
+fn element(name: &str, attributes: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(32 + name.len());
+
+    out.push('<');
+    out.push_str(name);
+
+    for (key, value) in attributes {
+        out.push(' ');
+        out.push_str(key);
+        out.push_str("=\"");
+        escape_into(&mut out, value);
+        out.push('"');
+    }
+
+    out.push_str("/>");
+    out
+}
+
+/// Appends `value` with only the four escapes of §3.3 and NUL dropped.
+fn escape_into(out: &mut String, value: &str) {
+    for character in value.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\0' => {}
+            other => out.push(other),
+        }
+    }
+}
+
+/// One parsed XML element: its root name and attributes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Element {
+    /// The root element's name.
+    name: String,
+
+    /// The root element's attributes, in document order.
+    attributes: Vec<(String, String)>,
+}
+
+impl Element {
+    /// Parses the root element of one XML document.
+    ///
+    /// A leading XML declaration, comments and whitespace are skipped. The root's
+    /// children, text and any trailing markup are ignored, so this handles both the
+    /// empty elements of §3.7 and a document such as the multicast announcement
+    /// whose interesting data is in child elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Invalid`] when the document is not UTF-8, has no root
+    /// element, has a malformed start tag, uses an unknown entity or a character
+    /// reference that is not a Unicode scalar value, or declares a document type.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ConduitError> {
+        let text = core::str::from_utf8(bytes)
+            .map_err(|_| ConduitError::Invalid("XML document is not UTF-8 (control.md §3.3)"))?;
+        let mut cursor = 0usize;
+
+        skip_whitespace(text, &mut cursor);
+        skip_prologue(text, &mut cursor)?;
+
+        if text.as_bytes().get(cursor) != Some(&b'<') {
+            return Err(ConduitError::Invalid(
+                "XML document has no root element (control.md §3.3)",
+            ));
+        }
+
+        cursor += 1;
+
+        if matches!(text.as_bytes().get(cursor), Some(b'!') | Some(b'?')) {
+            return Err(ConduitError::Invalid(
+                "XML document type declarations are refused (control.md §3.3)",
+            ));
+        }
+
+        let name_start = cursor;
+
+        while let Some(&byte) = text.as_bytes().get(cursor) {
+            if byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>' | b'=') {
+                break;
+            }
+
+            cursor += 1;
+        }
+
+        if cursor == name_start {
+            return Err(ConduitError::Invalid(
+                "XML element has no name (control.md §3.3)",
+            ));
+        }
+
+        let name = text[name_start..cursor].to_owned();
+        let mut attributes = Vec::new();
+
+        loop {
+            skip_whitespace(text, &mut cursor);
+
+            if text[cursor..].starts_with("/>") {
+                break;
+            }
+
+            if text[cursor..].starts_with('>') {
+                // The rest of the document (children, text, the closing tag) is not
+                // needed to interpret any control message in this layer.
+                break;
+            }
+
+            let key = read_attribute_name(text, &mut cursor)?;
+            skip_whitespace(text, &mut cursor);
+
+            if text.as_bytes().get(cursor) != Some(&b'=') {
+                return Err(ConduitError::Invalid(
+                    "XML attribute has no value (control.md §3.3)",
+                ));
+            }
+
+            cursor += 1;
+            skip_whitespace(text, &mut cursor);
+
+            let quote = match text.as_bytes().get(cursor) {
+                Some(&quote @ (b'"' | b'\'')) => quote,
+                _ => {
+                    return Err(ConduitError::Invalid(
+                        "XML attribute value is not quoted (control.md §3.3)",
+                    ));
+                }
+            };
+
+            cursor += 1;
+            let value_start = cursor;
+
+            while let Some(&byte) = text.as_bytes().get(cursor) {
+                if byte == quote {
+                    break;
+                }
+
+                cursor += 1;
+            }
+
+            if text.as_bytes().get(cursor) != Some(&quote) {
+                return Err(ConduitError::Invalid(
+                    "XML attribute value is not terminated (control.md §3.3)",
+                ));
+            }
+
+            let raw = &text[value_start..cursor];
+            cursor += 1;
+            attributes.push((key, unescape(raw)?));
+        }
+
+        Ok(Self { name, attributes })
+    }
+
+    /// The root element's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The value of an attribute, if the root has it.
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The value of a `true`/`false` attribute, if present and well formed.
+    ///
+    /// Values other than the two lowercase words are reported as `None` rather than
+    /// guessed at (§3.7 writes booleans in lowercase).
+    pub fn flag(&self, name: &str) -> Option<bool> {
+        match self.attribute(name)? {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Advances past whitespace before the root element.
+fn skip_whitespace(text: &str, cursor: &mut usize) {
+    while let Some(byte) = text.as_bytes().get(*cursor) {
+        if !byte.is_ascii_whitespace() {
+            break;
+        }
+
+        *cursor += 1;
+    }
+}
+
+/// Skips an XML declaration or a comment before the root element.
+fn skip_prologue(text: &str, cursor: &mut usize) -> Result<(), ConduitError> {
+    loop {
+        if text[*cursor..].starts_with("<?") {
+            let end = text[*cursor..].find("?>").ok_or(ConduitError::Invalid(
+                "XML declaration is not terminated (control.md §3.3)",
+            ))?;
+
+            *cursor += end + 2;
+            skip_whitespace(text, cursor);
+        } else if text[*cursor..].starts_with("<!--") {
+            let end = text[*cursor..].find("-->").ok_or(ConduitError::Invalid(
+                "XML comment is not terminated (control.md §3.3)",
+            ))?;
+
+            *cursor += end + 3;
+            skip_whitespace(text, cursor);
+        } else if text[*cursor..].starts_with("<!") {
+            return Err(ConduitError::Invalid(
+                "XML document type declarations are refused (control.md §3.3)",
+            ));
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+/// Reads one attribute name, which stops at whitespace, `=`, `/` or `>`.
+fn read_attribute_name(text: &str, cursor: &mut usize) -> Result<String, ConduitError> {
+    let start = *cursor;
+
+    while let Some(&byte) = text.as_bytes().get(*cursor) {
+        if byte.is_ascii_whitespace() || matches!(byte, b'=' | b'/' | b'>') {
+            break;
+        }
+
+        *cursor += 1;
+    }
+
+    if *cursor == start {
+        return Err(ConduitError::Invalid(
+            "XML attribute has no name (control.md §3.3)",
+        ));
+    }
+
+    Ok(text[start..*cursor].to_owned())
+}
+
+/// Resolves the five predefined entities and numeric character references (§3.3).
+fn unescape(raw: &str) -> Result<String, ConduitError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+
+    while cursor < raw.len() {
+        let Some(character) = raw[cursor..].chars().next() else {
+            break;
+        };
+
+        if character != '&' {
+            out.push(character);
+            cursor += character.len_utf8();
+            continue;
+        }
+
+        let rest = &raw[cursor + 1..];
+        let end = rest.find(';').ok_or(ConduitError::Invalid(
+            "XML entity is not terminated (control.md §3.3)",
+        ))?;
+        let entity = &rest[..end];
+
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => out.push(decode_character_reference(entity)?),
+        }
+
+        cursor += end + 2;
+    }
+
+    Ok(out)
+}
+
+/// Resolves `#123` or `#x7B` to the character it names.
+fn decode_character_reference(entity: &str) -> Result<char, ConduitError> {
+    let digits = entity.strip_prefix('#').ok_or(ConduitError::Invalid(
+        "XML entity is not one of the predefined five (control.md §3.3)",
+    ))?;
+
+    let code = if let Some(hex) = digits
+        .strip_prefix('x')
+        .or_else(|| digits.strip_prefix('X'))
+    {
+        u32::from_str_radix(hex, 16)
+    } else {
+        digits.parse::<u32>()
+    }
+    .map_err(|_| ConduitError::Invalid("XML character reference is malformed (control.md §3.3)"))?;
+
+    char::from_u32(code).ok_or(ConduitError::Invalid(
+        "XML character reference is not a Unicode scalar value (control.md §3.3)",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_has_the_documented_bytes() {
+        assert_eq!(
+            version(),
+            "<ndi_version text=\"3\" video=\"7\" audio=\"5\" sdk=\"6.3.2.0\" platform=\"OPENSRC\"/>"
+        );
+    }
+
+    #[test]
+    fn identify_has_the_documented_bytes() {
+        assert_eq!(identify("SND (LAB)"), "<ndi_identify name=\"SND (LAB)\"/>");
+    }
+
+    #[test]
+    fn video_has_the_documented_bytes() {
+        assert_eq!(
+            video(Quality::High),
+            "<ndi_video quality=\"high\" quality_timestamp=\"0\"/>"
+        );
+        assert_eq!(
+            video(Quality::Low),
+            "<ndi_video quality=\"low\" quality_timestamp=\"0\"/>"
+        );
+    }
+
+    #[test]
+    fn enabled_streams_has_the_documented_bytes() {
+        assert_eq!(
+            enabled_streams(true, true, true),
+            "<ndi_enabled_streams video=\"true\" audio=\"true\" text=\"true\" \
+             shq_skip_block=\"true\" shq_short_dc=\"true\"/>"
+        );
+        assert_eq!(
+            enabled_streams(false, true, true),
+            "<ndi_enabled_streams video=\"false\" audio=\"true\" text=\"true\" \
+             shq_skip_block=\"true\" shq_short_dc=\"true\"/>"
+        );
+    }
+
+    #[test]
+    fn tally_has_the_documented_bytes() {
+        assert_eq!(
+            tally(false, false),
+            "<ndi_tally on_program=\"false\" on_preview=\"false\"/>"
+        );
+        assert_eq!(
+            tally_echo(true, false),
+            "<ndi_tally_echo on_program=\"true\" on_preview=\"false\"/>"
+        );
+    }
+
+    #[test]
+    fn escaping_is_limited_to_the_four_entities_and_drops_nul() {
+        assert_eq!(
+            identify("A & B <C> \"D\"\0"),
+            "<ndi_identify name=\"A &amp; B &lt;C&gt; &quot;D&quot;\"/>"
+        );
+    }
+
+    #[test]
+    fn reads_every_written_element_back() {
+        let documents = [
+            version(),
+            identify("HOST (receiver)"),
+            video(Quality::High),
+            enabled_streams(true, false, true),
+            tally(true, false),
+            tally_echo(false, true),
+        ];
+
+        for document in documents {
+            let element = Element::parse(document.as_bytes()).expect("parse");
+
+            assert_eq!(
+                document,
+                format!("<{}{}/>", element.name(), attributes(&element))
+            );
+        }
+    }
+
+    /// Rebuilds the attribute list of a parsed element, for the round-trip above.
+    fn attributes(element: &Element) -> String {
+        let mut out = String::new();
+
+        for (key, value) in &element.attributes {
+            out.push(' ');
+            out.push_str(key);
+            out.push_str("=\"");
+            out.push_str(value);
+            out.push('"');
+        }
+
+        out
+    }
+
+    #[test]
+    fn resolves_entities_and_character_references() {
+        let element =
+            Element::parse(b"<x a=\"&amp;&lt;&gt;&quot;&apos;&#65;&#x42;\"/>").expect("parse");
+
+        assert_eq!(element.attribute("a"), Some("&<>\"'AB"));
+    }
+
+    #[test]
+    fn accepts_a_declaration_comments_and_children() {
+        let document = b"<?xml version=\"1.0\"?>\n<!-- a comment -->\n<ndi_multicast_v2 x_idn_mc=\"1\"><stream type=\"amc\" address=\"239.255.1.2:29252\" id=\"3\"/></ndi_multicast_v2>";
+
+        let element = Element::parse(document).expect("parse");
+
+        assert_eq!(element.name(), "ndi_multicast_v2");
+        assert_eq!(element.flag("x_idn_mc"), None);
+        assert_eq!(element.attribute("x_idn_mc"), Some("1"));
+    }
+
+    #[test]
+    fn flags_are_strict_and_attributes_are_ordered() {
+        let element = Element::parse(b"<z a=\"true\" b=\"false\" c=\"TRUE\"/>").expect("parse");
+
+        assert_eq!(element.flag("a"), Some(true));
+        assert_eq!(element.flag("b"), Some(false));
+        assert_eq!(element.flag("c"), None);
+        assert_eq!(element.flag("missing"), None);
+    }
+
+    #[test]
+    fn rejects_malformed_documents() {
+        for document in [
+            &b""[..],
+            b"no root",
+            b"<x a=/>",
+            b"<x a>",
+            b"<x a=\"unterminated/>",
+            b"<!DOCTYPE x><x/>",
+            b"<x a=\"&bogus;\"/>",
+            b"<x a=\"&#x110000;\"/>",
+            b"<x a=\"&no-semicolon\"/>",
+        ] {
+            assert!(
+                Element::parse(document).is_err(),
+                "{} must be rejected",
+                String::from_utf8_lossy(document)
+            );
+        }
+    }
+}

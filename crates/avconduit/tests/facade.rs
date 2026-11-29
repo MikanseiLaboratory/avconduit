@@ -1,8 +1,8 @@
 //! What the facade promises regardless of which transports are built in.
 
 use avconduit::{
-    ConduitError, Discovery, DiscoveryConfig, Kinds, ReceiverConfig, Sender, SenderConfig,
-    Transport, available_transports,
+    AudioFrame, ConduitError, Discovery, DiscoveryConfig, Kinds, ReceiverConfig, SampleFormat,
+    Sender, SenderConfig, Transport, available_transports,
 };
 
 #[test]
@@ -55,11 +55,30 @@ fn a_source_carries_at_least_one_kind() {
 }
 
 #[test]
-fn an_unimplemented_transport_says_so() {
-    let error = Sender::create("Program", Kinds::video(), SenderConfig::default())
-        .expect_err("the wire format is not written yet");
+fn a_video_source_binds_a_listening_port() {
+    let sender = Sender::create("Program", Kinds::video(), SenderConfig::default())
+        .expect("a video source opens a listener");
 
-    assert!(matches!(error, ConduitError::Unsupported(_)));
+    let port = sender.port().expect("the local transport listens");
+
+    assert_ne!(port, 0);
+}
+
+#[test]
+fn audio_is_not_carried_by_the_local_transport_yet() {
+    let sender = Sender::create(
+        "Program",
+        Kinds::video() | Kinds::AUDIO,
+        SenderConfig::default(),
+    )
+    .expect("a source");
+
+    let frame = AudioFrame::new(48_000, 2, SampleFormat::I16, vec![0u8; 8].into()).expect("audio");
+
+    assert!(matches!(
+        sender.send_audio(frame),
+        Err(ConduitError::Unsupported(_))
+    ));
 }
 
 #[test]

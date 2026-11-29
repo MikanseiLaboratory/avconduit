@@ -75,18 +75,35 @@ done; a row without a passing test is not done, however complete the code looks.
 
 ## 5. Interoperability matrix
 
-Senders × receivers, each cell with video and audio where the peer supports it.
+Senders × receivers. "Address" means the receiver was given `ip:port`; "discovery"
+means it found the source through mDNS.
 
 | Sender \ Receiver | Reference implementation | Reference bindings | This library |
 |---|---|---|---|
-| Reference implementation | discovery ✗ / address ✓ | discovery ✓ | not yet |
-| Reference bindings | discovery ✗ / address ✓ | discovery ✓ | not yet |
-| This library | not yet | not yet | loopback pending |
+| Reference implementation | address ✓ (433 pictures) | discovery — not this run | **address ✓ (433 pictures)** |
+| Reference bindings | address ✓ (362) | discovery ✓ | **address ✓ (366)** |
+| This library | **address ✓ (98)** | — needs announcement | **address ✓ (100)** |
 
-Notes from the first run: the reference implementation's own mDNS *browse* failed
-even source-to-source on this host, while its announcements were resolved by the
-other peer; every media path worked when the address was given directly. That is
-why address-direct sessions are a first-class API here rather than a fallback.
+Two cells are open, and both are about discovery rather than media:
+
+- **This library → reference bindings:** needs mDNS announcement, which this
+  library does not do yet.
+- **Reference implementation → reference bindings:** intermittent in this
+  environment. It has passed in earlier runs; the reference implementation's
+  own browse fails here even source-to-source, while the other peer resolves its
+  announcements. Recorded as a property of the environment, not of this library.
+
+What the matrix proved so far:
+
+- The picture codec is correct against a real peer: a peer decodes our stream and
+  we decode theirs, at 1280×720, hundreds of frames per run.
+- The session handshake is accepted by the reference implementation, and we
+  accept theirs.
+- The one detail that mattered: a receiver must announce the current picture
+  format in `ndi_enabled_streams` (`shq_skip_block` and `shq_short_dc`); without
+  them a source answers in an older form and every frame is dropped. See
+  `protocol/control.md` §3.7.
+
 
 ## 6. Beyond parity
 

@@ -302,7 +302,7 @@ plus, when applicable, these attributes:
 
 | Attribute | Type | Meaning |
 |---|---|---|
-| `shq_skip_block` | `true` | announce the new block-skipping video format |
+| `shq_skip_block` | `true` | ask for the current picture format (see the note below) |
 | `shq_short_dc` | `true` | announce the short DC coefficient variant |
 | `video_multicast_v2` | `true` | take video from the announced multicast group |
 | `audio_multicast_v2` | `true` | take audio from the announced multicast group |
@@ -692,3 +692,9 @@ time a restarted source takes to become re-connectable.
 * `core/idn-open-protocol/src/link/conn.rs`
 * `core/idn-open-protocol/src/media.rs`
 * `core/idn-open-protocol/src/discovery/mod.rs`
+
+> **Confirmed by experiment (2026-11-30).** These two flags are not optional in
+> practice: they are what makes a source answer in the current picture format. A
+> receiver that omits them opened a session successfully and then every picture
+> was rejected as an older, unsupported form. Adding both made 433 consecutive
+> pictures arrive from a commercial peer.

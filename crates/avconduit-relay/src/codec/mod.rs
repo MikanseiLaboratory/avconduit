@@ -44,7 +44,10 @@ use crate::wire::{Field, Layout};
 
 pub mod bits;
 pub mod block;
+pub mod encode;
 pub mod tables;
+
+pub use encode::{encode, picture_from_rgba};
 
 use bits::BitReader;
 use block::{BlockKind, Context};
