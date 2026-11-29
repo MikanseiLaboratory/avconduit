@@ -493,6 +493,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::wire::names;
 
     /// Builds a connected pair on the loopback interface.
     fn pair() -> (TcpStream, TcpStream) {
@@ -520,16 +521,15 @@ mod tests {
         let (client, server) = pair();
         let mut writer = Connection::new(client, Limits::DEFAULT).expect("writer");
         let mut reader = Connection::new(server, Limits::DEFAULT).expect("reader");
+        let document = format!("<{} {}=\"A\"/>", names::IDENTIFY, names::NAME);
 
-        writer
-            .write_text(Kind::Control, "<ndi_identify name=\"A\"/>")
-            .expect("write");
+        writer.write_text(Kind::Control, &document).expect("write");
 
         let frame = reader.read_frame().expect("read").expect("frame");
 
         assert_eq!(frame.kind, Kind::Control);
         assert_eq!(frame.version, TEXT_VERSION);
-        assert_eq!(frame.text().expect("text"), "<ndi_identify name=\"A\"/>");
+        assert_eq!(frame.text().expect("text"), document);
         assert_eq!(frame.extension.len(), 8);
     }
 

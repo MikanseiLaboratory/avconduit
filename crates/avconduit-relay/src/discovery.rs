@@ -19,8 +19,11 @@ use avconduit_core::{
 use avconduit_net::Queue;
 use avconduit_net::mdns::{DiscoveryEvent as MdnsEvent, Mdns, ServiceSpec};
 
-/// The service type sources are published under (`discovery.md` §2).
-pub const SERVICE_TYPE: &str = "_ndi._tcp.local.";
+use crate::wire::names::{GROUP_PUBLIC, TXT_GROUPS};
+
+// The service type belongs to the wire definition; re-exported so that
+// `discovery::SERVICE_TYPE` stays the path a caller uses.
+pub use crate::wire::names::SERVICE_TYPE;
 
 /// How long the responder is kept alive.
 fn daemon() -> Result<Arc<Mdns>, ConduitError> {
@@ -210,7 +213,7 @@ impl Announcement {
             port,
             // `discovery.md` §3.4: the group a receiver must share, and the listing
             // service this process does not run.
-            txt: vec![("groups".to_owned(), "public".to_owned())],
+            txt: vec![(TXT_GROUPS.to_owned(), GROUP_PUBLIC.to_owned())],
             addresses: local_addresses(interface),
         };
 
@@ -282,9 +285,9 @@ mod tests {
 
     #[test]
     fn a_locator_is_stable_and_distinct() {
-        let first = locator_of("HOST (Camera 1)._ndi._tcp.local.");
-        let again = locator_of("HOST (Camera 1)._ndi._tcp.local.");
-        let other = locator_of("HOST (Camera 2)._ndi._tcp.local.");
+        let first = locator_of(&format!("HOST (Camera 1).{SERVICE_TYPE}"));
+        let again = locator_of(&format!("HOST (Camera 1).{SERVICE_TYPE}"));
+        let other = locator_of(&format!("HOST (Camera 2).{SERVICE_TYPE}"));
 
         assert_eq!(first, again);
         assert_ne!(first, other);

@@ -9,6 +9,7 @@
 
 pub mod frame;
 pub mod layout;
+pub mod names;
 pub mod picture;
 
 pub use frame::{FrameHeader, HEADER_LEN, Kind};

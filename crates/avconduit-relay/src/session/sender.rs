@@ -4,14 +4,14 @@
 //! local port and accepts receivers continuously: every accepted connection becomes
 //! one session on its own thread, with its own sending half and its own "this
 //! session has built the media path" flag. Each session follows §4.3 in order: it
-//! writes its own `ndi_version` immediately, waits up to ten seconds for the
-//! receiver's first frame, answers `ndi_identify`, and builds the media path when
-//! `ndi_enabled_streams` arrives.
+//! writes its own version element immediately, waits up to ten seconds for the
+//! receiver's first frame, answers the identify element, and builds the media path
+//! when the enabled-streams element arrives.
 //!
 //! §2.2 allows 64 concurrent sessions and 16 from one peer address. A connection
 //! beyond either limit is closed without a message: this side advertises no
-//! extension hint, and a receiver that did not announce `x_idn_ext` must not be sent
-//! an element it does not understand.
+//! extension token, and a receiver that did not announce the extension tokens must
+//! not be sent an element it does not understand.
 //!
 //! The path this layer builds is the inline one of `transport.md` §4.5: a kind-7
 //! frame written whole on the session's own TCP connection, one frame at a time
@@ -38,6 +38,7 @@ use super::audio;
 use super::encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
+use crate::wire::names;
 use crate::wire::{Field, Kind, Layout, PictureHeader};
 
 /// The source's budget to read the receiver's first frame (`control.md` §2.2, §4.3, §5.3).
@@ -52,7 +53,8 @@ pub(crate) const MAX_SESSIONS_PER_ADDRESS: usize = 16;
 /// How often the non-blocking accept loop checks for a shutdown.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 
-/// The name reported in `ndi_identify` when the caller gives none (`control.md` §3.7).
+/// The name reported in the identify element when the caller gives none (`control.md`
+/// §3.7).
 ///
 /// The documents do not fix a source's name; this is a local choice.
 // UNVERIFIED: §3.7 gives the shape of a name, not its value.
@@ -87,7 +89,7 @@ pub struct Sender {
 
 /// Everything the accept loop, the session threads and the caller share.
 struct Shared {
-    /// The name to report in `ndi_identify`.
+    /// The name to report in the identify element.
     name: String,
 
     /// The picture encoder in use.
@@ -100,7 +102,7 @@ struct Shared {
     ///
     /// The echo is pushed only when the combination changes, so the value the
     /// receivers last saw has to be remembered; comparing the combination with it
-    /// is what keeps a receiver that repeats its `ndi_tally` from causing a storm.
+    /// is what keeps a receiver that repeats its tally from causing a storm.
     echoed: Mutex<Tally>,
 
     /// Held for one whole media send.
@@ -164,7 +166,7 @@ struct Tally {
 impl Tally {
     /// Whether either tally is on.
     ///
-    /// §3.7 withholds the echo after a receiver's `ndi_identify` while both are
+    /// §3.7 withholds the echo after a receiver's identify while both are
     /// false; a change of the combination is echoed even when it turns everything
     /// off again.
     fn any(self) -> bool {
@@ -196,7 +198,7 @@ impl Sender {
         Self::bind_with(addr, SOURCE_NAME, Arc::new(ShqEncoder))
     }
 
-    /// Listens on `addr`, reporting `name` in `ndi_identify`.
+    /// Listens on `addr`, reporting `name` in the identify element.
     ///
     /// # Errors
     ///
@@ -738,9 +740,10 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 
                 if !shared.admit(&session) {
                     // §2.2: beyond 64 sessions, or beyond 16 from one address, the
-                    // connection is refused. This side implements no extension hint,
-                    // so the documented refusal for a receiver that did not offer
-                    // x_idn_ext is a plain close; x_idn_refused is never sent.
+                    // connection is refused. This side implements no extension token,
+                    // so the documented refusal for a receiver that did not offer the
+                    // extension tokens is a plain close; the refusal element is never
+                    // sent.
                     log::warn!(
                         "refusing a session from {peer}: the limits of control.md §2.2 are reached"
                     );
@@ -906,12 +909,12 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
             };
 
             match element.name() {
-                "ndi_identify" => {
+                names::IDENTIFY => {
                     // Step 4 of §4.3: answer with the source's own identity.
                     let document = xml::identify(&shared.name);
 
                     if let Err(error) = write_text(session, Kind::Control, &document) {
-                        log::warn!("cannot answer ndi_identify: {error}");
+                        log::warn!("cannot answer {}: {error}", names::IDENTIFY);
 
                         return false;
                     }
@@ -919,7 +922,7 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                     // Step 4 of §4.3 also allows the source to say what it can do.
                     // This one changes quality slowly and nothing else, which is what a
                     // receiver needs before asking for a lower bitrate.
-                    let capabilities = xml::capabilities(&[("q_change_slow", "true")]);
+                    let capabilities = xml::capabilities(&[(names::QUALITY_CHANGE_SLOW, "true")]);
 
                     if let Err(error) = write_text(session, Kind::Metadata, &capabilities) {
                         log::warn!("cannot advertise capabilities: {error}");
@@ -937,7 +940,10 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                         let document = xml::tally_echo(combined.on_program, combined.on_preview);
 
                         if let Err(error) = write_text(session, Kind::Metadata, &document) {
-                            log::warn!("cannot send the tally echo after ndi_identify: {error}");
+                            log::warn!(
+                                "cannot send the tally echo after {}: {error}",
+                                names::IDENTIFY
+                            );
 
                             return false;
                         }
@@ -945,20 +951,20 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
 
                     true
                 }
-                "ndi_version" => {
+                names::VERSION => {
                     // Extension tokens are ignored: this side advertises none, so no
                     // extension is active (§4.6).
                     log::debug!(
                         "receiver advertises sdk {:?} on {:?}",
-                        element.attribute("sdk"),
-                        element.attribute("platform")
+                        element.attribute(names::SDK),
+                        element.attribute(names::PLATFORM)
                     );
 
                     true
                 }
-                "ndi_tally" => {
-                    let on_program = element.flag("on_program").unwrap_or(false);
-                    let on_preview = element.flag("on_preview").unwrap_or(false);
+                names::TALLY => {
+                    let on_program = element.flag(names::ON_PROGRAM).unwrap_or(false);
+                    let on_preview = element.flag(names::ON_PREVIEW).unwrap_or(false);
 
                     {
                         let mut tally = lock(&session.tally);
@@ -974,15 +980,15 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
 
                     true
                 }
-                "ndi_enabled_streams" => {
+                names::ENABLED_STREAMS => {
                     // Step 6 of §4.3: with no transport attributes this is the inline
                     // path. §3.7 lets a receiver decline one kind; this layer keeps
                     // one "built the path" flag per session (§2.2) and writes both
                     // kinds to an active session, so a receiver that asks for audio
                     // only is served its audio. A session that declines both stays
                     // idle.
-                    let video = element.flag("video").unwrap_or(false);
-                    let audio = element.flag("audio").unwrap_or(false);
+                    let video = element.flag(names::VIDEO).unwrap_or(false);
+                    let audio = element.flag(names::AUDIO).unwrap_or(false);
 
                     if !video && !audio {
                         log::warn!(

@@ -15,6 +15,8 @@
 
 use avconduit_core::ConduitError;
 
+use crate::wire::names;
+
 /// The advertised text kind, `3`, as a decimal string (§3.7).
 const TEXT_KIND: &str = "3";
 
@@ -24,10 +26,10 @@ const VIDEO_KIND: &str = "7";
 /// The advertised audio kind, `5`, as a decimal string (§3.7).
 const AUDIO_KIND: &str = "5";
 
-/// The SDK version advertised in `ndi_version` (§5.4).
+/// The SDK version advertised in the version element (§5.4).
 const SDK_VERSION: &str = "6.3.2.0";
 
-/// The platform string advertised in `ndi_version` (§5.4).
+/// The platform string advertised in the version element (§5.4).
 const PLATFORM: &str = "OPENSRC";
 
 /// The stream quality a receiver may ask for (§3.7).
@@ -53,13 +55,13 @@ impl Quality {
 #[must_use]
 pub fn version() -> String {
     element(
-        "ndi_version",
+        names::VERSION,
         &[
-            ("text", TEXT_KIND),
-            ("video", VIDEO_KIND),
-            ("audio", AUDIO_KIND),
-            ("sdk", SDK_VERSION),
-            ("platform", PLATFORM),
+            (names::TEXT, TEXT_KIND),
+            (names::VIDEO, VIDEO_KIND),
+            (names::AUDIO, AUDIO_KIND),
+            (names::SDK, SDK_VERSION),
+            (names::PLATFORM, PLATFORM),
         ],
     )
 }
@@ -67,7 +69,7 @@ pub fn version() -> String {
 /// The identity of one side (§3.7).
 #[must_use]
 pub fn identify(name: &str) -> String {
-    element("ndi_identify", &[("name", name)])
+    element(names::IDENTIFY, &[(names::NAME, name)])
 }
 
 /// The stream quality request a receiver sends to a source (§3.7).
@@ -77,8 +79,11 @@ pub fn identify(name: &str) -> String {
 #[must_use]
 pub fn video(quality: Quality) -> String {
     element(
-        "ndi_video",
-        &[("quality", quality.as_str()), ("quality_timestamp", "0")],
+        names::VIDEO_REQUEST,
+        &[
+            (names::QUALITY, quality.as_str()),
+            (names::QUALITY_TIMESTAMP, "0"),
+        ],
     )
 }
 
@@ -93,13 +98,13 @@ pub fn video(quality: Quality) -> String {
 #[must_use]
 pub fn enabled_streams(video: bool, audio: bool, text: bool) -> String {
     element(
-        "ndi_enabled_streams",
+        names::ENABLED_STREAMS,
         &[
-            ("video", bool_value(video)),
-            ("audio", bool_value(audio)),
-            ("text", bool_value(text)),
-            ("shq_skip_block", "true"),
-            ("shq_short_dc", "true"),
+            (names::VIDEO, bool_value(video)),
+            (names::AUDIO, bool_value(audio)),
+            (names::TEXT, bool_value(text)),
+            (names::SKIP_BLOCK, "true"),
+            (names::SHORT_DC, "true"),
         ],
     )
 }
@@ -108,17 +113,17 @@ pub fn enabled_streams(video: bool, audio: bool, text: bool) -> String {
 /// §3.7).
 #[must_use]
 pub fn capabilities(pairs: &[(&str, &str)]) -> String {
-    element("ndi_capabilities", pairs)
+    element(names::CAPABILITIES, pairs)
 }
 
 /// Tally, receiver to source (§3.7).
 #[must_use]
 pub fn tally(on_program: bool, on_preview: bool) -> String {
     element(
-        "ndi_tally",
+        names::TALLY,
         &[
-            ("on_program", bool_value(on_program)),
-            ("on_preview", bool_value(on_preview)),
+            (names::ON_PROGRAM, bool_value(on_program)),
+            (names::ON_PREVIEW, bool_value(on_preview)),
         ],
     )
 }
@@ -127,10 +132,10 @@ pub fn tally(on_program: bool, on_preview: bool) -> String {
 #[must_use]
 pub fn tally_echo(on_program: bool, on_preview: bool) -> String {
     element(
-        "ndi_tally_echo",
+        names::TALLY_ECHO,
         &[
-            ("on_program", bool_value(on_program)),
-            ("on_preview", bool_value(on_preview)),
+            (names::ON_PROGRAM, bool_value(on_program)),
+            (names::ON_PREVIEW, bool_value(on_preview)),
         ],
     )
 }
@@ -448,28 +453,59 @@ fn decode_character_reference(entity: &str) -> Result<char, ConduitError> {
 mod tests {
     use super::*;
 
+    /// Builds the documented bytes of one empty element, so that an expectation
+    /// spells the protocol's names through the constants rather than repeating them.
+    fn documented_bytes(name: &str, attributes: &[(&str, &str)]) -> String {
+        let mut out = format!("<{name}");
+
+        for (key, value) in attributes {
+            out.push_str(&format!(" {key}=\"{value}\""));
+        }
+
+        out.push_str("/>");
+        out
+    }
+
     #[test]
     fn version_has_the_documented_bytes() {
         assert_eq!(
             version(),
-            "<ndi_version text=\"3\" video=\"7\" audio=\"5\" sdk=\"6.3.2.0\" platform=\"OPENSRC\"/>"
+            documented_bytes(
+                names::VERSION,
+                &[
+                    (names::TEXT, TEXT_KIND),
+                    (names::VIDEO, VIDEO_KIND),
+                    (names::AUDIO, AUDIO_KIND),
+                    (names::SDK, SDK_VERSION),
+                    (names::PLATFORM, PLATFORM),
+                ]
+            )
         );
     }
 
     #[test]
     fn identify_has_the_documented_bytes() {
-        assert_eq!(identify("SND (LAB)"), "<ndi_identify name=\"SND (LAB)\"/>");
+        assert_eq!(
+            identify("SND (LAB)"),
+            documented_bytes(names::IDENTIFY, &[(names::NAME, "SND (LAB)")])
+        );
     }
 
     #[test]
     fn video_has_the_documented_bytes() {
         assert_eq!(
             video(Quality::High),
-            "<ndi_video quality=\"high\" quality_timestamp=\"0\"/>"
+            documented_bytes(
+                names::VIDEO_REQUEST,
+                &[(names::QUALITY, "high"), (names::QUALITY_TIMESTAMP, "0")]
+            )
         );
         assert_eq!(
             video(Quality::Low),
-            "<ndi_video quality=\"low\" quality_timestamp=\"0\"/>"
+            documented_bytes(
+                names::VIDEO_REQUEST,
+                &[(names::QUALITY, "low"), (names::QUALITY_TIMESTAMP, "0")]
+            )
         );
     }
 
@@ -477,13 +513,29 @@ mod tests {
     fn enabled_streams_has_the_documented_bytes() {
         assert_eq!(
             enabled_streams(true, true, true),
-            "<ndi_enabled_streams video=\"true\" audio=\"true\" text=\"true\" \
-             shq_skip_block=\"true\" shq_short_dc=\"true\"/>"
+            documented_bytes(
+                names::ENABLED_STREAMS,
+                &[
+                    (names::VIDEO, "true"),
+                    (names::AUDIO, "true"),
+                    (names::TEXT, "true"),
+                    (names::SKIP_BLOCK, "true"),
+                    (names::SHORT_DC, "true"),
+                ]
+            )
         );
         assert_eq!(
             enabled_streams(false, true, true),
-            "<ndi_enabled_streams video=\"false\" audio=\"true\" text=\"true\" \
-             shq_skip_block=\"true\" shq_short_dc=\"true\"/>"
+            documented_bytes(
+                names::ENABLED_STREAMS,
+                &[
+                    (names::VIDEO, "false"),
+                    (names::AUDIO, "true"),
+                    (names::TEXT, "true"),
+                    (names::SKIP_BLOCK, "true"),
+                    (names::SHORT_DC, "true"),
+                ]
+            )
         );
     }
 
@@ -491,11 +543,17 @@ mod tests {
     fn tally_has_the_documented_bytes() {
         assert_eq!(
             tally(false, false),
-            "<ndi_tally on_program=\"false\" on_preview=\"false\"/>"
+            documented_bytes(
+                names::TALLY,
+                &[(names::ON_PROGRAM, "false"), (names::ON_PREVIEW, "false")]
+            )
         );
         assert_eq!(
             tally_echo(true, false),
-            "<ndi_tally_echo on_program=\"true\" on_preview=\"false\"/>"
+            documented_bytes(
+                names::TALLY_ECHO,
+                &[(names::ON_PROGRAM, "true"), (names::ON_PREVIEW, "false")]
+            )
         );
     }
 
@@ -503,7 +561,10 @@ mod tests {
     fn escaping_is_limited_to_the_four_entities_and_drops_nul() {
         assert_eq!(
             identify("A & B <C> \"D\"\0"),
-            "<ndi_identify name=\"A &amp; B &lt;C&gt; &quot;D&quot;\"/>"
+            documented_bytes(
+                names::IDENTIFY,
+                &[(names::NAME, "A &amp; B &lt;C&gt; &quot;D&quot;")]
+            )
         );
     }
 
@@ -553,13 +614,27 @@ mod tests {
 
     #[test]
     fn accepts_a_declaration_comments_and_children() {
-        let document = b"<?xml version=\"1.0\"?>\n<!-- a comment -->\n<ndi_multicast_v2 x_idn_mc=\"1\"><stream type=\"amc\" address=\"239.255.1.2:29252\" id=\"3\"/></ndi_multicast_v2>";
+        // A multicast announcement: a root with the encryption marker and one child
+        // stream element, which the reader must accept even though it ignores children.
+        let document = format!(
+            "<?xml version=\"1.0\"?>\n<!-- a comment -->\n\
+             <{announcement} {encrypted}=\"1\">\
+             <{stream} {kind}=\"{audio}\" {address}=\"239.255.1.2:29252\" {id}=\"3\"/>\
+             </{announcement}>",
+            announcement = names::MULTICAST_ANNOUNCEMENT,
+            encrypted = names::MULTICAST_ENCRYPTED,
+            stream = names::STREAM,
+            kind = names::TYPE,
+            audio = names::STREAM_TYPE_AUDIO,
+            address = names::ADDRESS,
+            id = names::ID,
+        );
 
-        let element = Element::parse(document).expect("parse");
+        let element = Element::parse(document.as_bytes()).expect("parse");
 
-        assert_eq!(element.name(), "ndi_multicast_v2");
-        assert_eq!(element.flag("x_idn_mc"), None);
-        assert_eq!(element.attribute("x_idn_mc"), Some("1"));
+        assert_eq!(element.name(), names::MULTICAST_ANNOUNCEMENT);
+        assert_eq!(element.flag(names::MULTICAST_ENCRYPTED), None);
+        assert_eq!(element.attribute(names::MULTICAST_ENCRYPTED), Some("1"));
     }
 
     #[test]

@@ -295,12 +295,15 @@ mod tests {
 
     #[test]
     fn vector_1_scheme_a_control_frame() {
-        // Kind 1 / version 2, timecode 0, `<ndi_identify name="SND (LAB)"/>`.
+        // Kind 1 / version 2, timecode 0, the identify document for `SND (LAB)`.
+        let mut document = crate::session::xml::identify("SND (LAB)").into_bytes();
+        document.push(0);
+
         check_vector(
             Kind::Control,
             2,
             &0i64.to_le_bytes(),
-            b"<ndi_identify name=\"SND (LAB)\"/>\x00",
+            &document,
             "018002000800000021000000ed065d6b17747967b2693e7dcbe61489f6c57f392a050cef3bd026c10fee40916aea819fd891bdf4db",
         );
     }

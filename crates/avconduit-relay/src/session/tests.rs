@@ -16,6 +16,7 @@ use avconduit_core::{
 
 use super::receiver::Receiver;
 use super::sender::{MAX_SESSIONS_PER_ADDRESS, Sender};
+use crate::wire::names;
 
 /// How long the test waits for each stage of the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -209,7 +210,7 @@ fn loopback_sends_and_receives_one_mid_grey_picture() {
         Receiver::connect(&sender.local_addr().to_string()).expect("connect the receiver");
 
     // The media path exists once the source has parsed the receiver's
-    // ndi_enabled_streams (§4.3, step 6).
+    // enabled-streams element (§4.3, step 6).
     let deadline = Instant::now() + TIMEOUT;
 
     while !sender.is_active() {
@@ -508,8 +509,8 @@ fn the_seventeenth_receiver_from_one_address_is_closed() {
     wait_for_sessions(&sender, limit);
 
     // The extra connection is refused by a plain close: this source advertises no
-    // extension hint, so §2.2 forbids sending it x_idn_refused. It never reaches the
-    // media path, whether the refusal arrives before or after its opening sequence.
+    // extension token, so §2.2 forbids sending it the refusal element. It never reaches
+    // the media path, whether the refusal arrives before or after its opening sequence.
     let refused = Receiver::connect_with(&target, &no_reconnect());
 
     send_picture(&sender, &mid_grey(64, 16));
@@ -759,7 +760,7 @@ fn loopback_learns_the_peer_name_and_capabilities() {
     loop {
         if let Some(info) = receiver.peer_info()
             && info.name.as_deref() == Some("Probe Source")
-            && info.capability("q_change_slow") == Some("true")
+            && info.capability(names::QUALITY_CHANGE_SLOW) == Some("true")
         {
             return;
         }

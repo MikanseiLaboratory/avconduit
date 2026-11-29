@@ -33,6 +33,7 @@ use super::audio;
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
 use crate::codec::{self, Picture, Plane};
+use crate::wire::names;
 use crate::wire::{Kind, Layout, PictureHeader};
 
 /// Budget to establish the TCP connection (`control.md` §4.2).
@@ -46,7 +47,7 @@ pub const CONNECT_BUDGET: Duration = Duration::from_secs(5);
 // UNVERIFIED: this depth is a local choice; no chapter fixes one.
 const EVENT_QUEUE: usize = 8;
 
-/// The name this side reports in `ndi_identify` (`control.md` §3.7).
+/// The name this side reports in the identify element (`control.md` §3.7).
 ///
 /// The documents do not fix a receiver's name; this is a local choice.
 // UNVERIFIED: §3.7 gives the shape of a name, not its value.
@@ -101,13 +102,13 @@ struct Shared {
 /// What the source has said about itself in text frames (`control.md` §3.7).
 #[derive(Default)]
 struct Peer {
-    /// The name from `ndi_identify`.
+    /// The name from the identify element.
     name: Option<String>,
 
-    /// The program tally from `ndi_tally_echo`.
+    /// The program tally from the tally echo element.
     on_program: bool,
 
-    /// The preview tally from `ndi_tally_echo`.
+    /// The preview tally from the tally echo element.
     on_preview: bool,
 
     /// Capabilities the source advertised (`control.md` §3.7), attribute by attribute.
@@ -129,7 +130,7 @@ impl Receiver {
 
     /// Connect with an explicit receiver configuration.
     ///
-    /// `config.kinds` decides the `video` attribute of `ndi_enabled_streams`.
+    /// `config.kinds` decides the video attribute of the enabled-streams element.
     /// `audio` is always declined because this layer does not carry it, and `text`
     /// is always requested so that tally echoes can arrive.
     ///
@@ -172,7 +173,7 @@ impl Receiver {
         })
     }
 
-    /// The peer's reported name, once its `ndi_identify` has arrived.
+    /// The peer's reported name, once its identify element has arrived.
     pub fn peer_name(&self) -> Option<String> {
         lock(&self.shared.peer).name.clone()
     }
@@ -551,17 +552,17 @@ fn handle_audio(frame: Frame, shared: &Shared) {
 
 /// Whether an element name is one of this layer's own control messages.
 ///
-/// The protocol names them `ndi_something`; the extensions this build does not
-/// implement are `x_idn_something`. Everything else on kind 3 is the sender's
-/// metadata (`control.md` §3.7).
+/// The protocol gives its own elements the control prefix; the extensions this build
+/// does not implement use the extension prefix. Everything else on kind 3 is the
+/// sender's metadata (`control.md` §3.7).
 fn names_a_control_message(name: &str) -> bool {
-    name.starts_with("ndi_") || name.starts_with("x_idn_")
+    name.starts_with(names::CONTROL_PREFIX) || name.starts_with(names::EXTENSION_PREFIX)
 }
 
 /// Applies one text message to the session state.
 fn handle_text(element: &Element, shared: &Shared) -> bool {
     match element.name() {
-        "ndi_capabilities" => {
+        names::CAPABILITIES => {
             // §3.7: the source may advertise what it can do, one attribute per capability.
             let mut peer = lock(&shared.peer);
 
@@ -573,44 +574,46 @@ fn handle_text(element: &Element, shared: &Shared) -> bool {
 
             true
         }
-        "ndi_identify" => {
-            lock(&shared.peer).name = element.attribute("name").map(ToOwned::to_owned);
+        names::IDENTIFY => {
+            lock(&shared.peer).name = element.attribute(names::NAME).map(ToOwned::to_owned);
 
             true
         }
-        "ndi_version" => {
-            // sdk, platform and any x_idn_ext tokens are informational here. No
+        names::VERSION => {
+            // sdk, platform and any extension tokens are informational here. No
             // extension is advertised by this side, so every extension message is
             // ignored (§4.6).
             log::debug!(
                 "source advertises sdk {:?} on {:?}",
-                element.attribute("sdk"),
-                element.attribute("platform")
+                element.attribute(names::SDK),
+                element.attribute(names::PLATFORM)
             );
 
             true
         }
-        "ndi_tally_echo" => {
+        names::TALLY_ECHO => {
             let mut peer = lock(&shared.peer);
-            peer.on_program = element.flag("on_program").unwrap_or(false);
-            peer.on_preview = element.flag("on_preview").unwrap_or(false);
+            peer.on_program = element.flag(names::ON_PROGRAM).unwrap_or(false);
+            peer.on_preview = element.flag(names::ON_PREVIEW).unwrap_or(false);
 
             true
         }
-        "x_idn_refused" => {
+        names::REFUSED => {
             log::warn!(
                 "source refused the session: {}",
-                element.attribute("reason").unwrap_or("no reason given")
+                element
+                    .attribute(names::REASON)
+                    .unwrap_or("no reason given")
             );
 
             false
         }
-        "ndi_routing" => {
+        names::ROUTING => {
             // Address-direct sessions do not follow redirects: the caller chose this
             // endpoint, and reconnecting by name is discovery's job.
             log::warn!(
                 "ignoring a routing redirect to {}",
-                element.attribute("ip").unwrap_or("an unknown address")
+                element.attribute(names::IP).unwrap_or("an unknown address")
             );
 
             true
@@ -713,7 +716,7 @@ fn handle_picture(frame: Frame, shared: &Shared) {
 ///
 /// The colour description defaults to Rec. 709 at limited range, which is what the
 /// protocol assumes when the frame metadata says nothing (`video.md` §2.4).
-// UNVERIFIED: the frame metadata's `ndi_color_info` is not parsed, so a picture
+// UNVERIFIED: the frame metadata's colour-info element is not parsed, so a picture
 // that declares another matrix or range is still converted as Rec. 709 limited.
 fn to_video(picture: &Picture) -> Result<VideoFrame, ConduitError> {
     let planes = &picture.planes;

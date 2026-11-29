@@ -40,13 +40,13 @@
 //!   the name behaviour can drive [`crate::discovery`] and open a new receiver.
 //! - **Session limits are enforced without the refusal notice.** §2.2 allows 64
 //!   concurrent sessions and 16 from one address; beyond them a new connection is
-//!   closed. `x_idn_refused` is for a receiver that offered `x_idn_ext`, and this
-//!   layer advertises no extension tokens, so a plain close is what §2.2 describes
-//!   for such a receiver.
-//! - **Extension negotiation is ignored.** No `x_idn_ext` token is advertised, so
-//!   every extension message (`x_idn_ping`, `stats/1`, `color`, and so on) is ignored
-//!   as §4.6 requires when the extension is inactive. `x_idn_routing` is logged and
-//!   not followed: reconnecting by name is discovery's job.
+//!   closed. The refusal element is for a receiver that offered the extension tokens,
+//!   and this layer advertises no extension tokens, so a plain close is what §2.2
+//!   describes for such a receiver.
+//! - **Extension negotiation is ignored.** No extension token is advertised, so
+//!   every extension message (the clock ping, `stats/1`, `color`, and so on) is
+//!   ignored as §4.6 requires when the extension is inactive. A routing redirect is
+//!   logged and not followed: reconnecting by name is discovery's job.
 //! - **Audio frames carry the clock.** The header's timecode and timestamp are what a
 //!   receiver pairs audio to video by; all-zeroes reads as epoch-old media and is
 //!   discarded rather than played. Both directions work: a kind-5 frame is decoded and
@@ -70,13 +70,13 @@
 //! - **A sender's metadata is a kind-3 document.** [`MediaSink::set_metadata`](avconduit_core::MediaSink::set_metadata) writes
 //!   the caller's text as a kind-3 text frame to every session, and a receiver hands a
 //!   kind-3 document to the caller as [`Event::Metadata`](avconduit_core::Event) unless
-//!   its element name is one of the protocol's own (`ndi_…` / `x_idn_…`), which are
+//!   its element name carries the protocol's control or extension prefix, which are
 //!   handled as control (`control.md` §3.2, §3.7).
 //!
 //! - **Colour description from the frame metadata is not read.** `video.md` §2.4
-//!   says the picture's colour space comes from `ndi_color_info` in the per-frame
-//!   XML and defaults to BT.709. This receiver always converts with Rec. 709 at
-//!   limited range and does not parse the metadata.
+//!   says the picture's colour space comes from the colour-info element in the
+//!   per-frame XML and defaults to BT.709. This receiver always converts with Rec. 709
+//!   at limited range and does not parse the metadata.
 //! - **`Encoded` frames have no keyframe flag.** The video extension header of
 //!   `video.md` §3.2 carries none, so every H.264/HEVC access unit is reported with
 //!   `keyframe: true`. `AV01` and `IDNR` payloads are not representable in
@@ -122,8 +122,8 @@
 //!   re-encodes them, so the caller keeps control of the codec and the picture type.
 //!
 //! - **Only the inline carrier exists.** Multi-TCP, UDP unicast, multicast and the
-//!   QUIC link of `transport.md` §2 are not implemented; `ndi_enabled_streams` with
-//!   no transport attributes is the form this layer sends.
+//!   QUIC link of `transport.md` §2 are not implemented; the enabled-streams element
+//!   with no transport attributes is the form this layer sends.
 
 pub mod audio;
 pub mod encoder;
