@@ -9,4 +9,5 @@ description = "Local-network video transport for avconduit"
 [dependencies]
 avconduit-core.workspace = true
 avconduit-net.workspace = true
+if-addrs = "0.15"
 log.workspace = true

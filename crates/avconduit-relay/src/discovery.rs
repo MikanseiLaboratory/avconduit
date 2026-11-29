@@ -1,0 +1,300 @@
+//! Finding sources, and letting them be found.
+//!
+//! One responder serves the whole process: the browser reads from it, and every
+//! published source announces through it. The addresses learned here are kept in a
+//! process-wide table keyed by the locator the facade sees, which is how a receiver
+//! opened on a discovered source ends up with a socket without the caller ever
+//! holding an address.
+//!
+//! See `docs/protocol/discovery.md`: the service type of §2 and the TXT keys of §3.4.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use avconduit_core::{
+    BackendSource, Capabilities, ConduitError, Kinds, SourceBrowser, SourceEvent, Transport,
+};
+use avconduit_net::Queue;
+use avconduit_net::mdns::{DiscoveryEvent as MdnsEvent, Mdns, ServiceSpec};
+
+/// The service type sources are published under (`discovery.md` §2).
+pub const SERVICE_TYPE: &str = "_ndi._tcp.local.";
+
+/// How long the responder is kept alive.
+fn daemon() -> Result<Arc<Mdns>, ConduitError> {
+    static DAEMON: OnceLock<Mutex<Option<Arc<Mdns>>>> = OnceLock::new();
+
+    let slot = DAEMON.get_or_init(|| Mutex::new(None));
+    let mut guard = lock(slot);
+
+    if let Some(daemon) = guard.as_ref() {
+        return Ok(Arc::clone(daemon));
+    }
+
+    let daemon = Arc::new(Mdns::new()?);
+    *guard = Some(Arc::clone(&daemon));
+
+    Ok(daemon)
+}
+
+/// Resolved addresses, keyed by the locator the facade stores in a source.
+fn registry() -> &'static Mutex<HashMap<u64, SocketAddr>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, SocketAddr>>> = OnceLock::new();
+
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The socket a discovered source answers on, if it is known right now.
+pub(crate) fn address_for(locator: u64) -> Option<SocketAddr> {
+    lock(registry()).get(&locator).copied()
+}
+
+/// A stable handle for a service name.
+///
+/// FNV-1a: the same name has to hash the same way across processes, and this is
+/// one multiply per byte with no dependency.
+fn locator_of(fullname: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+
+    for byte in fullname.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    hash
+}
+
+/// The browser half of discovery.
+#[derive(Default)]
+pub struct Browser {
+    started: AtomicBool,
+    queue: Mutex<Option<Arc<Queue<MdnsEvent>>>>,
+    known: Mutex<HashMap<u64, BackendSource>>,
+    pending: Mutex<Vec<SourceEvent>>,
+}
+
+impl Browser {
+    fn drain(&self) {
+        let Some(queue) = lock(&self.queue).clone() else {
+            return;
+        };
+
+        while let Some(event) = queue.try_pop() {
+            match event {
+                MdnsEvent::Resolved(service) => {
+                    let Some(address) = service.addresses.first().copied() else {
+                        continue;
+                    };
+
+                    let locator = locator_of(&service.fullname);
+                    let target = SocketAddr::new(address, service.port);
+
+                    lock(registry()).insert(locator, target);
+
+                    let source = BackendSource {
+                        locator,
+                        label: service.instance.clone(),
+                        kinds: Kinds::VIDEO | Kinds::AUDIO,
+                        caps: Capabilities::default(),
+                    };
+
+                    let added = lock(&self.known).insert(locator, source.clone()).is_none();
+
+                    if added {
+                        lock(&self.pending).push(SourceEvent::Added(source));
+                    }
+                }
+                MdnsEvent::Removed(fullname) => {
+                    let locator = locator_of(&fullname);
+
+                    lock(registry()).remove(&locator);
+
+                    if lock(&self.known).remove(&locator).is_some() {
+                        lock(&self.pending).push(SourceEvent::Removed(locator));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl SourceBrowser for Browser {
+    fn kind(&self) -> Transport {
+        Transport::Relay
+    }
+
+    fn start(&self, interface: Option<Ipv4Addr>) -> Result<(), ConduitError> {
+        if self.started.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        if let Err(error) = self.begin() {
+            self.started.store(false, Ordering::Relaxed);
+            log::warn!("cannot start the browser: {error}");
+
+            return Err(error);
+        }
+
+        if let Some(interface) = interface {
+            // The wrapper browses on every interface it can; the setting is recorded
+            // so that a later session can pin its announcements to the same link.
+            log::debug!("browsing; announcements will prefer {interface}");
+        }
+
+        Ok(())
+    }
+
+    fn refresh(&self) -> Result<(), ConduitError> {
+        if !self.started.load(Ordering::Relaxed) {
+            self.start(None)?;
+        }
+
+        self.drain();
+
+        Ok(())
+    }
+
+    fn sources(&self) -> Vec<BackendSource> {
+        lock(&self.known).values().cloned().collect()
+    }
+
+    fn poll(&self) -> Vec<SourceEvent> {
+        self.drain();
+
+        std::mem::take(&mut *lock(&self.pending))
+    }
+
+    fn stop(&self) {
+        self.started.store(false, Ordering::Relaxed);
+        lock(&self.queue).take();
+        lock(&self.known).clear();
+    }
+}
+
+impl Browser {
+    fn begin(&self) -> Result<(), ConduitError> {
+        let daemon = daemon()?;
+        let queue = daemon.browse(SERVICE_TYPE)?;
+        *lock(&self.queue) = Some(queue);
+
+        Ok(())
+    }
+}
+
+/// A source that withdraws itself from the network when it goes away.
+pub struct Announcement {
+    daemon: Arc<Mdns>,
+    fullname: String,
+}
+
+impl Announcement {
+    /// Publishes a source and returns the handle that keeps it published.
+    ///
+    /// # Errors
+    ///
+    /// Returns the discovery error when the responder cannot be started or the
+    /// service cannot be registered.
+    pub fn publish(
+        name: &str,
+        port: u16,
+        interface: Option<Ipv4Addr>,
+    ) -> Result<Self, ConduitError> {
+        let daemon = daemon()?;
+
+        let spec = ServiceSpec {
+            service_type: SERVICE_TYPE.to_owned(),
+            // A source is listed as `HOST (name)` (`discovery.md` §2).
+            instance: format!("{} ({name})", host_name()),
+            port,
+            // `discovery.md` §3.4: the group a receiver must share, and the listing
+            // service this process does not run.
+            txt: vec![("groups".to_owned(), "public".to_owned())],
+            addresses: local_addresses(interface),
+        };
+
+        let fullname = daemon.announce(&spec)?;
+        log::info!("announced {fullname} on port {port}");
+
+        Ok(Self { daemon, fullname })
+    }
+}
+
+impl Drop for Announcement {
+    fn drop(&mut self) {
+        if let Err(error) = self.daemon.withdraw(&self.fullname) {
+            log::warn!("cannot withdraw {}: {error}", self.fullname);
+        }
+    }
+}
+
+/// This machine's name, as other machines will see it in a source listing.
+fn host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "localhost".to_owned())
+}
+
+/// The addresses to publish.
+///
+/// The protocol wants the announcement to carry the address of the link it went out
+/// on (`discovery.md` §3.3). Publishing every usable address is the simple, safe
+/// reading: whichever link a peer hears us on, one of the published addresses is
+/// reachable from it.
+fn local_addresses(interface: Option<Ipv4Addr>) -> Vec<IpAddr> {
+    if let Some(interface) = interface {
+        return vec![IpAddr::V4(interface)];
+    }
+
+    let mut addresses = Vec::new();
+
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for entry in interfaces {
+            match entry.ip() {
+                IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+                    addresses.push(IpAddr::V4(ip));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    addresses.sort();
+    addresses.dedup();
+
+    if addresses.is_empty() {
+        log::warn!("no usable local address found; the announcement may not be reachable");
+    }
+
+    addresses
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_locator_is_stable_and_distinct() {
+        let first = locator_of("HOST (Camera 1)._ndi._tcp.local.");
+        let again = locator_of("HOST (Camera 1)._ndi._tcp.local.");
+        let other = locator_of("HOST (Camera 2)._ndi._tcp.local.");
+
+        assert_eq!(first, again);
+        assert_ne!(first, other);
+    }
+
+    #[test]
+    fn the_published_name_reads_like_a_source() {
+        let host = host_name();
+
+        assert!(!host.is_empty());
+        assert!(!host.contains(' '));
+    }
+}

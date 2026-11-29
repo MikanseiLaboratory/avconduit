@@ -80,6 +80,7 @@ version = "0.1.0"
 dependencies = [
  "avconduit-core",
  "avconduit-net",
+ "if-addrs",
  "log",
 ]
 

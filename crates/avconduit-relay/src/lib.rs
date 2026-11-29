@@ -5,24 +5,25 @@
 //! [`container`] joins them into a frame. [`session`] carries them over one TCP
 //! connection: a receiver dials an `ip:port` target and a source listens on a local
 //! port, with the opening sequences, framing and inline media of `control.md` and
-//! `transport.md`.
+//! `transport.md`. [`discovery`] makes a published source findable and keeps a
+//! browser's resolved addresses.
 //!
-//! Discovery, the out-of-band media carriers and the link are not written yet; the
-//! gaps are listed in [`session`].
+//! The out-of-band media carriers and the link are not written yet; the gaps are
+//! listed in [`session`].
 
 #![warn(missing_docs)]
 
 pub mod codec;
 pub mod container;
+pub mod discovery;
 pub mod session;
 pub mod wire;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use avconduit_core::{
-    BackendFactory, BackendSource, ConduitError, Kinds, MediaSink, MediaSource, ReceiverConfig,
-    SenderConfig, SourceBrowser, SourceEvent, SourceId, Transport,
+    AudioFrame, BackendFactory, ConduitError, Kinds, MediaSink, MediaSource, Metadata,
+    ReceiverConfig, SenderConfig, SourceBrowser, SourceId, Statistics, Transport, VideoFrame,
 };
 
 /// The local-network video transport.
@@ -35,7 +36,7 @@ impl BackendFactory for Relay {
     }
 
     fn browser(&self) -> Result<Arc<dyn SourceBrowser>, ConduitError> {
-        Ok(Arc::new(Browser::default()))
+        Ok(Arc::new(discovery::Browser::default()))
     }
 
     fn create_sink(
@@ -56,12 +57,30 @@ impl BackendFactory for Relay {
             name,
         )?;
 
+        // Announce only once the port is known: the record carries it, and a source
+        // nobody can resolve is the same as no source.
+        let announcement = match discovery::Announcement::publish(
+            name,
+            sender.local_addr().port(),
+            config.interface,
+        ) {
+            Ok(announcement) => Some(announcement),
+            Err(error) => {
+                log::warn!("source {name:?} is reachable by address only: {error}");
+
+                None
+            }
+        };
+
         log::info!(
-            "relay source {name:?} listening for one receiver on {}",
+            "relay source {name:?} listening for receivers on {}",
             sender.local_addr()
         );
 
-        Ok(Arc::new(sender))
+        Ok(Arc::new(Announced {
+            sender,
+            announcement,
+        }))
     }
 
     fn open_source(
@@ -69,43 +88,55 @@ impl BackendFactory for Relay {
         id: &SourceId,
         config: &ReceiverConfig,
     ) -> Result<Arc<dyn MediaSource>, ConduitError> {
-        let target = id
-            .target()
-            .ok_or(ConduitError::Unsupported("sources found by discovery"))?;
+        let target = match id.target() {
+            Some(target) => target.to_owned(),
+            None => {
+                let locator = id
+                    .locator()
+                    .ok_or(ConduitError::Unsupported("a source with no address"))?;
 
-        Ok(Arc::new(session::Receiver::connect_with(target, config)?))
+                discovery::address_for(locator)
+                    .ok_or(ConduitError::NotFound)?
+                    .to_string()
+            }
+        };
+
+        Ok(Arc::new(session::Receiver::connect_with(&target, config)?))
     }
 }
 
-#[derive(Default)]
-struct Browser {
-    started: AtomicBool,
+/// A published source: the session plus the announcement that makes it findable.
+struct Announced {
+    sender: session::Sender,
+    announcement: Option<discovery::Announcement>,
 }
 
-impl SourceBrowser for Browser {
-    fn kind(&self) -> Transport {
-        Transport::Relay
+impl MediaSink for Announced {
+    fn send_video(&self, frame: &VideoFrame) -> Result<(), ConduitError> {
+        self.sender.send_video(frame)
     }
 
-    fn start(&self, _interface: Option<std::net::Ipv4Addr>) -> Result<(), ConduitError> {
-        self.started.store(true, Ordering::Relaxed);
-
-        Ok(())
+    fn send_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError> {
+        self.sender.send_audio(frame)
     }
 
-    fn refresh(&self) -> Result<(), ConduitError> {
-        Ok(())
+    fn set_metadata(&self, metadata: &Metadata) -> Result<(), ConduitError> {
+        self.sender.set_metadata(metadata)
     }
 
-    fn sources(&self) -> Vec<BackendSource> {
-        Vec::new()
+    fn statistics(&self) -> Statistics {
+        self.sender.statistics()
     }
 
-    fn poll(&self) -> Vec<SourceEvent> {
-        Vec::new()
+    fn port(&self) -> Option<u16> {
+        self.sender.port()
     }
 
-    fn stop(&self) {
-        self.started.store(false, Ordering::Relaxed);
+    fn shutdown(&self) {
+        self.sender.shutdown();
+
+        // The announcement withdraws itself when the sink goes away, which is the
+        // same moment receivers should stop seeing it.
+        let _ = &self.announcement;
     }
 }

@@ -238,11 +238,16 @@ impl MediaSink for Sender {
         };
 
         if let Err(error) = result {
+            // The peer stopped reading, or the session ended between frames. Retire
+            // this session and keep the source alive: a source outlives its receivers,
+            // and closing here would also withdraw it from discovery.
             self.shared.active.store(false, Ordering::Relaxed);
-            self.shared.closed.store(true, Ordering::Relaxed);
             self.shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+            *lock(&self.shared.writer) = None;
 
-            return Err(error);
+            log::debug!("picture write ended the session: {error}");
+
+            return Err(ConduitError::Backpressure);
         }
 
         self.shared.video_frames.fetch_add(1, Ordering::Relaxed);

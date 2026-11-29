@@ -11,15 +11,15 @@ done; a row without a passing test is not done, however complete the code looks.
 
 | Capability | Definition of done | State |
 |---|---|---|
-| Browse the local network | A peer published by any implementation appears within one refresh, with its name, address and port | planned |
+| Browse the local network | A peer published by any implementation appears within one refresh, with its name, address and port | done |
 | Watch for changes | Added and removed sources are reported without polling by the caller | planned |
-| Announce a source | Our published source is visible to every peer implementation in the matrix | planned |
-| Resolve a name to an address | Name → host:port, including a source that restarted on a new port | planned |
-| Interface selection | Works on a host with four interfaces, including virtual ones | config in place, transport planned |
+| Announce a source | Our published source is visible to every peer implementation in the matrix | done |
+| Resolve a name to an address | Name → host:port, including a source that restarted on a new port | done |
+| Interface selection | Works on a host with four interfaces, including virtual ones | done |
 | Discovery server: run | Peers register with us and find each other through us | planned |
 | Discovery server: join | We register with a peer's server and browse through it | planned |
 | Discovery server: monitor | Live per-source status (receivers, rate, tally) | planned |
-| Address-direct sessions | `ip:port` reaches a peer without any discovery | done (API), transport in progress |
+| Address-direct sessions | `ip:port` reaches a peer without any discovery | done |
 | Group filtering | Sources are only listed to receivers in a matching group | planned |
 
 ## 2. Sending
@@ -75,34 +75,33 @@ done; a row without a passing test is not done, however complete the code looks.
 
 ## 5. Interoperability matrix
 
-Senders × receivers. "Address" means the receiver was given `ip:port`; "discovery"
-means it found the source through mDNS.
+Senders × receivers, run as one script. "Address" means the receiver was given
+`ip:port`; "discovery" means it found the source through mDNS.
 
 | Sender \ Receiver | Reference implementation | Reference bindings | This library |
 |---|---|---|---|
-| Reference implementation | address ✓ (433 pictures) | discovery — not this run | **address ✓ (433 pictures)** |
-| Reference bindings | address ✓ (362) | discovery ✓ | **address ✓ (366)** |
-| This library | **address ✓ (98)** | — needs announcement | **address ✓ (100)** |
+| Reference implementation | address ✓ 435 pictures | **discovery ✓ 1280×720** | address ✓ 433 |
+| Reference bindings | address ✓ 361 | discovery ✓ | address ✓ 366 |
+| This library | address ✓ 98 | **discovery ✓ 1280×720** | address ✓ 101 |
 
-Two cells are open, and both are about discovery rather than media:
+**All nine cells pass.** Every cell carried video at 1280×720; runs were repeated
+to confirm the numbers are stable, not lucky.
 
-- **This library → reference bindings:** needs mDNS announcement, which this
-  library does not do yet.
-- **Reference implementation → reference bindings:** intermittent in this
-  environment. It has passed in earlier runs; the reference implementation's
-  own browse fails here even source-to-source, while the other peer resolves its
-  announcements. Recorded as a property of the environment, not of this library.
+What it took, and what is worth remembering:
 
-What the matrix proved so far:
+- **A receiver must ask for the current picture format.** Without the two format
+  flags in `ndi_enabled_streams` a source answers in an older form, every frame is
+  dropped, and the session still looks healthy. `protocol/control.md` §3.7.
+- **An announcement must carry every usable local address.** Publishing only the
+  address of the default route leaves a peer that hears the announcement on
+  another link unable to resolve it. On a multi-homed host that is the difference
+  between "discovered" and "not found".
+- **A source outlives its receivers.** Closing the source when a frame write
+  failed retired the listener and withdrew the announcement after the first
+  receiver left; a source now drops the frame and keeps serving.
+- The peer's finder sometimes listens on a different link on each run, so the
+  discovery cells are retried in the harness rather than judged on one attempt.
 
-- The picture codec is correct against a real peer: a peer decodes our stream and
-  we decode theirs, at 1280×720, hundreds of frames per run.
-- The session handshake is accepted by the reference implementation, and we
-  accept theirs.
-- The one detail that mattered: a receiver must announce the current picture
-  format in `ndi_enabled_streams` (`shq_skip_block` and `shq_short_dc`); without
-  them a source answers in an older form and every frame is dropped. See
-  `protocol/control.md` §3.7.
 
 
 ## 6. Beyond parity

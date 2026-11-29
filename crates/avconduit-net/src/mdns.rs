@@ -80,7 +80,10 @@ impl Mdns {
     }
 
     /// Announces a service.
-    pub fn announce(&self, spec: &ServiceSpec) -> Result<(), ConduitError> {
+    ///
+    /// Returns the full service name, which is what [`Mdns::withdraw`] and the
+    /// browser both key on.
+    pub fn announce(&self, spec: &ServiceSpec) -> Result<String, ConduitError> {
         let host = format!("{}.local.", local_hostname());
         let text: HashMap<String, String> = spec.txt.iter().cloned().collect();
         let addresses = spec
@@ -100,7 +103,11 @@ impl Mdns {
         )
         .map_err(transport_error)?;
 
-        self.daemon.register(info).map_err(transport_error)
+        let fullname = info.get_fullname().to_owned();
+
+        self.daemon.register(info).map_err(transport_error)?;
+
+        Ok(fullname)
     }
 
     /// Withdraws a service that was announced.
