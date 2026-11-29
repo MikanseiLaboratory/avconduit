@@ -38,6 +38,7 @@
 
 mod discovery;
 mod forward;
+mod queued;
 mod receiver;
 mod registry;
 mod sender;
@@ -56,6 +57,7 @@ pub use avconduit_core::{
 };
 pub use discovery::{Discovery, DiscoveryEvent};
 pub use forward::{Forwarded, forward_one};
+pub use queued::{Completion, QueuedSender, Submission};
 pub use receiver::Receiver;
 pub use sender::Sender;
 
