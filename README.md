@@ -30,6 +30,15 @@ let sender = Sender::create("Program", Kinds::video(), SenderConfig::default())?
 sender.send_video(frame)?;
 ```
 
+## What a source carries
+
+| Piece | How it travels |
+|---|---|
+| Pictures | Encoded by the transport, or handed over already encoded by the caller |
+| Audio | Block-scaled 16-bit on the wire, float or 16-bit at the API, one connection with the picture |
+| Metadata | A document per publish, delivered to the receiver's loop |
+| Tally | Combined across every receiver and pushed back to all of them |
+| Capabilities | The source says what it can do; the receiver's caller can read it |
 ## Design
 
 - **One facade.** Applications depend on `avconduit` only. The transports live
@@ -89,17 +98,17 @@ exactly what stands in the way and what is already in place.
 | Area | State |
 |---|---|
 | Public API, frames, statistics, configuration | done |
-| Colour conversion (RGBA ↔ 10-bit 4:2:2) with tests | done |
-| Vector path detection, bounded queues, sockets, discovery wrapper | done |
-| Async wrappers (`tokio` feature) with wakeup and blocking fallback | done |
+| Colour conversion, 8-bit planar and 10-bit 4:2:2, with tests | done; the vector path is byte-identical to the scalar one |
+| Session: discovery, connect, video, audio, metadata, tally, capabilities, reconnection | done |
+| Several receivers at once, up to 64 sessions and 16 per address | done |
+| Compressed pictures both ways, and relaying them without decoding | done |
+| Queued sending that confirms when a frame reaches the wire | done |
 | `no_std` core (`avconduit-core`, no default features) | done |
-| Local-network video transport | interface in place, wire format next |
-| Audio-network transport | interface in place, wire format next |
-| Clock synchronisation | interface in place |
+| Compatibility against the reference bindings, both directions, picture and audio | verified on hardware |
+| Audio-network transport | interface only |
+| Clock synchronisation | interface only |
 
-The examples compile and run today; until a transport lands they report which
-operation is not yet available rather than failing obscurely.
-
+The examples compile and run today.
 ## Building
 
 Rust 1.97 or newer. Nothing outside the standard library is needed on Windows;
@@ -139,7 +148,7 @@ requires live in a `wire` module and are exempt.
 | see [`fuzz/README.md`](fuzz/README.md) | Coverage-guided fuzzing of the network-facing parsers (Linux, in CI) |
 
 The `interop` package is a separate workspace on purpose: it needs a proprietary
-runtime to build, while the library's own suite must build anywhere. Its two tests
+runtime to build, while the library's own suite must build anywhere. Its three tests
 skip themselves when the runtime is missing, so a machine without it reports a skip
 rather than a pass that proves nothing.
 
