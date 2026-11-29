@@ -12,7 +12,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Capability | Definition of done | State |
 |---|---|---|
 | Browse the local network | A peer published by any implementation appears within one refresh, with its name, address and port | done |
-| Watch for changes | Added and removed sources are reported without polling by the caller | planned |
+| Watch for changes | Added and removed sources are reported without polling by the caller | done (`Discovery::subscribe`, checked through a registry where the order is the test's) |
 | Announce a source | Our published source is visible to every peer implementation in the matrix | done |
 | Resolve a name to an address | Name → host:port, including a source that restarted on a new port | done |
 | Interface selection | Works on a host with four interfaces, including virtual ones | done |
@@ -87,7 +87,7 @@ everything else here.
 | Compressed picture, receive | An access unit arrives without being decoded, with geometry and codec | done |
 | Compressed audio, send/receive | AAC access units passed through the same way | planned |
 | Caller-provided receive buffers | The caller lends buffers and the transport decodes into them, with no allocation per frame | planned |
-| Dynamic quality control | A receiver changes its requested quality mid-session and the source follows | planned |
+| Dynamic quality control | A receiver changes its requested quality mid-session and the source follows | done (the receiver asks with a control message; the source switches mid-session, serves the lowest quality any session asked for, and returns to the full stream when the reduced session leaves; `session::tests::a_receiver_asks_for_the_reduced_stream_and_gets_it`, `session::tests::two_receivers_share_the_lowest_requested_stream`) |
 | Queued send with completion | A submission is acknowledged when its bytes reached the wire | done |
 | Passthrough | A received compressed stream is re-sent without decoding or re-encoding | done |
 | Audio/video sync | The caller receives audio and video paired on one clock, with a bounded queue | done (`SyncedReceiver` in the facade: pictures and blocks carry the source's 100 ns timestamp, audio is paired by that clock, and the buffer reports delivered pairs and dropped media; `tests/sync.rs`) |

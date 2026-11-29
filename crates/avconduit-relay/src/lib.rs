@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use avconduit_core::{
     AudioFrame, BackendFactory, ConduitError, EncodedFrame, Kinds, MediaSink, MediaSource,
-    Metadata, ReceiverConfig, SenderConfig, SourceBrowser, SourceId, Statistics, Transport,
-    VideoFrame,
+    Metadata, ReceiverConfig, SenderConfig, SourceBrowser, SourceId, Statistics, StreamQuality,
+    Transport, VideoFrame,
 };
 
 /// The local-network video transport.
@@ -136,6 +136,10 @@ impl MediaSink for Announced {
 
     fn port(&self) -> Option<u16> {
         self.sender.port()
+    }
+
+    fn stream_quality(&self) -> StreamQuality {
+        self.sender.stream_quality()
     }
 
     fn shutdown(&self) {

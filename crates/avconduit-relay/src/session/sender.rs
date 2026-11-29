@@ -21,6 +21,13 @@
 //! fails instead of blocking the caller. A write that fails retires only the
 //! session it was written to: a source outlives its receivers and the other
 //! receivers never notice (§4.4).
+//!
+//! A receiver can change the stream it gets while the session is open: the quality
+//! request element of `control.md` §3.7 arrives on this same connection and updates
+//! that session's choice. Because one encode serves every session, the source encodes
+//! the lowest quality any active session asked for — one [`StreamQuality::Reduced`]
+//! request gives every receiver the reduced picture until that session leaves — and
+//! [`Sender::stream_quality`] reports the choice. See [`StreamQuality`] for the policy.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -30,8 +37,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioFrame, Codec, ConduitError, EncodedFrame, MediaSink, Metadata, Statistics, StreamStats,
-    VideoFrame,
+    AudioFrame, Codec, ConduitError, EncodedFrame, MediaSink, Metadata, Statistics, StreamQuality,
+    StreamStats, VideoFrame,
 };
 
 use super::audio;
@@ -71,9 +78,6 @@ const FPS_DENOMINATOR: u32 = 1001;
 
 /// The timecode advance per picture in 100 ns units, matching the rate above.
 const TIMECODE_STEP: i64 = 333_333;
-
-/// The full-quality bit of the extension header's `stream` field (`video.md` §3.2).
-const FULL_QUALITY_STREAM: u32 = 1;
 
 /// A source that a caller publishes to, as a [`MediaSink`].
 pub struct Sender {
@@ -136,6 +140,10 @@ struct Shared {
 
     /// Audio blocks refused because no session had a path or every write failed.
     audio_dropped: AtomicU64,
+
+    /// Keyframe requests accepted. The session's encoder is intra-only, so every
+    /// picture already is a keyframe and each request is satisfied by the next one.
+    keyframe_requests: AtomicU64,
 }
 
 /// One accepted connection and the state that belongs to it alone.
@@ -151,6 +159,16 @@ struct Session {
 
     /// The tally this receiver last asked for.
     tally: Mutex<Tally>,
+
+    /// The stream this receiver last asked for (`control.md` §3.7).
+    quality: Mutex<StreamQuality>,
+}
+
+impl Session {
+    /// The stream this session last asked for.
+    fn quality(&self) -> StreamQuality {
+        *lock(&self.quality)
+    }
 }
 
 /// One receiver's tally state (`control.md` §3.7).
@@ -182,6 +200,7 @@ impl Session {
             writer: Mutex::new(None),
             active: AtomicBool::new(false),
             tally: Mutex::new(Tally::default()),
+            quality: Mutex::new(StreamQuality::Full),
         }
     }
 }
@@ -237,6 +256,7 @@ impl Sender {
             audio_frames: AtomicU64::new(0),
             audio_bytes: AtomicU64::new(0),
             audio_dropped: AtomicU64::new(0),
+            keyframe_requests: AtomicU64::new(0),
         });
 
         let session_shared = Arc::clone(&shared);
@@ -263,6 +283,25 @@ impl Sender {
     /// while any one of them can take media (§4.3, step 6).
     pub fn is_active(&self) -> bool {
         self.shared.is_active()
+    }
+
+    /// The stream the source is encoding right now.
+    ///
+    /// A source serves the lowest quality any of its receivers asked for, because one
+    /// encode serves every session. This returns [`StreamQuality::Full`] when no
+    /// receiver asked for the reduced stream, including once the one that did has
+    /// left.
+    pub fn stream_quality(&self) -> StreamQuality {
+        self.shared.stream_quality()
+    }
+
+    /// How many keyframe requests the source has accepted.
+    ///
+    /// The encoder is intra-only (`video.md` §2.1), so every picture already is a
+    /// keyframe: the source accepts a request and leaves the next picture to satisfy
+    /// it, which is why the count, not any extra work, is what this reports.
+    pub fn keyframe_requests(&self) -> u64 {
+        self.shared.keyframe_requests.load(Ordering::Relaxed)
     }
 
     /// The number of sessions that have built the inline media path.
@@ -339,6 +378,20 @@ impl Shared {
         lock(&self.sessions)
             .iter()
             .any(|session| session.active.load(Ordering::Relaxed))
+    }
+
+    /// The stream the source is encoding right now.
+    ///
+    /// One encode serves every session, so this is the lowest quality any session with
+    /// a media path asked for: [`StreamQuality::Reduced`] as soon as one of them did,
+    /// and [`StreamQuality::Full`] when none has, including after the reduced session
+    /// left.
+    fn stream_quality(&self) -> StreamQuality {
+        self.active_sessions()
+            .iter()
+            .map(|session| session.quality())
+            .min()
+            .unwrap_or(StreamQuality::Full)
     }
 
     /// The OR of every session's tally (`control.md` §3.7).
@@ -476,10 +529,17 @@ impl MediaSink for Sender {
         }
 
         // One encoding for every receiver: the picture is not re-encoded per
-        // session, only its bytes are written more than once.
-        let encoded = self.shared.encoder.encode(frame)?;
+        // session, only its bytes are written more than once. Because there is one
+        // picture for all of them, it carries the lowest quality any of them asked
+        // for (`control.md` §3.7's quality request, `video.md` §3.2's `stream`).
+        let quality = sessions
+            .iter()
+            .map(|session| session.quality())
+            .min()
+            .unwrap_or(StreamQuality::Full);
+        let encoded = self.shared.encoder.encode_stream(frame, quality)?;
         let index = self.shared.frame_index.fetch_add(1, Ordering::Relaxed);
-        let header = picture_header(frame, &encoded, index);
+        let header = picture_header(frame, &encoded, index, quality);
         let mut written = 0u64;
 
         for session in sessions {
@@ -561,7 +621,9 @@ impl MediaSink for Sender {
                 frame.width as f32 / frame.height as f32
             },
             field: Field::Progressive,
-            stream: FULL_QUALITY_STREAM,
+            // The caller encoded these bytes; the transport cannot halve or re-encode
+            // them, so a compressed picture is always offered as the full stream.
+            stream: StreamQuality::Full.stream_code(),
             timecode: i64::try_from(index)
                 .unwrap_or(i64::MAX)
                 .saturating_mul(TIMECODE_STEP),
@@ -708,6 +770,10 @@ impl MediaSink for Sender {
 
     fn port(&self) -> Option<u16> {
         Some(self.local_addr().port())
+    }
+
+    fn stream_quality(&self) -> StreamQuality {
+        self.shared.stream_quality()
     }
 
     fn shutdown(&self) {
@@ -962,6 +1028,33 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
 
                     true
                 }
+                names::VIDEO_REQUEST => {
+                    // §3.7 gives the quality request and the keyframe request the
+                    // same element; a keyframe request carries no `quality`.
+                    if let Some(value) = element.attribute(names::QUALITY) {
+                        match StreamQuality::from_wire(value) {
+                            Some(quality) => {
+                                *lock(&session.quality) = quality;
+                                log::debug!("receiver asked for the {quality} stream");
+                            }
+                            None => {
+                                log::warn!("ignoring a quality request for {value:?}");
+                            }
+                        }
+                    } else if element.flag(names::REQUEST_KEYFRAME) == Some(true) {
+                        // Every picture this encoder writes is intra-only
+                        // (`video.md` §2.1), so every picture already is a keyframe:
+                        // the request is satisfied by the next picture, and it is
+                        // recorded as accepted rather than by re-encoding anything.
+                        shared.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        log::warn!(
+                            "ignoring a video request with neither a quality nor a keyframe"
+                        );
+                    }
+
+                    true
+                }
                 names::TALLY => {
                     let on_program = element.flag(names::ON_PROGRAM).unwrap_or(false);
                     let on_preview = element.flag(names::ON_PREVIEW).unwrap_or(false);
@@ -1034,14 +1127,24 @@ fn send_tally_echo(shared: &Shared, on_program: bool, on_preview: bool) {
 }
 
 /// Builds the extension header for one encoded picture.
-// UNVERIFIED: the frame rate, aspect, field, stream, timecode and timestamp are
-// local choices; video.md §3.2 gives examples, not sender policy.
-fn picture_header(frame: &VideoFrame, encoded: &EncodedPicture, index: u64) -> PictureHeader {
-    let height = frame.height();
-    let display_aspect = if height == 0 {
+// UNVERIFIED: the frame rate, aspect, field, timecode and timestamp are local
+// choices; video.md §3.2 gives examples, not sender policy. The size and the `stream`
+// field follow the quality the source chose, which `control.md` §3.7 lets a receiver
+// ask for.
+fn picture_header(
+    frame: &VideoFrame,
+    encoded: &EncodedPicture,
+    index: u64,
+    quality: StreamQuality,
+) -> PictureHeader {
+    // The reduced stream is exactly half the caller's frame; the same rule the
+    // encoder uses to build its pixels, so the header cannot describe a size the
+    // payload does not have.
+    let (width, height) = quality.size_for(frame.width(), frame.height());
+    let display_aspect = if frame.height() == 0 {
         0.0
     } else {
-        frame.width() as f32 / height as f32
+        frame.width() as f32 / frame.height() as f32
     };
     let timecode = i64::try_from(index)
         .unwrap_or(i64::MAX)
@@ -1049,13 +1152,13 @@ fn picture_header(frame: &VideoFrame, encoded: &EncodedPicture, index: u64) -> P
 
     PictureHeader {
         layout: encoded.layout,
-        width: frame.width(),
+        width,
         height,
         fps_numerator: FPS_NUMERATOR,
         fps_denominator: FPS_DENOMINATOR,
         display_aspect,
         field: Field::Progressive,
-        stream: FULL_QUALITY_STREAM,
+        stream: quality.stream_code(),
         timecode,
         // A receiver lines sources up by this, and an all-zero timestamp reads as
         // epoch-old media. The reference source sends the frame's own timestamp here.

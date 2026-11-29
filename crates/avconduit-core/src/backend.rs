@@ -17,6 +17,7 @@ use crate::event::Event;
 use crate::frame::{AudioFrame, EncodedFrame, VideoFrame};
 use crate::kinds::Kinds;
 use crate::metadata::Metadata;
+use crate::quality::StreamQuality;
 use crate::source::{Capabilities, PeerInfo, SourceId};
 use crate::stats::Statistics;
 
@@ -137,6 +138,16 @@ pub trait MediaSink: Send + Sync {
         None
     }
 
+    /// The stream the source is encoding right now.
+    ///
+    /// A transport that can follow a receiver's quality request reports its current
+    /// choice here, so an operator or a test can see it without guessing from the
+    /// pictures. The default is [`StreamQuality::Full`], which is also what a
+    /// transport that does not change quality always serves.
+    fn stream_quality(&self) -> StreamQuality {
+        StreamQuality::Full
+    }
+
     /// Whether this transport calls back through a [`Notifier`] once a full send
     /// queue has room again.
     fn supports_notifier(&self) -> bool {
@@ -169,6 +180,36 @@ pub trait MediaSource: Send + Sync {
 
     /// The counters for this source.
     fn statistics(&self) -> Statistics;
+
+    /// Asks the running source for the full or the reduced stream (`control.md` §3.7).
+    ///
+    /// This is the mid-session form of the request: the transport writes a fresh
+    /// request document on the control connection, leaving the media path alone.
+    ///
+    /// A transport that cannot change quality reports
+    /// [`ConduitError::Unsupported`].
+    fn request_quality(&self, quality: StreamQuality) -> Result<(), ConduitError> {
+        let _ = quality;
+
+        Err(ConduitError::Unsupported("dynamic quality control"))
+    }
+
+    /// The quality this receiver last asked for.
+    ///
+    /// [`StreamQuality::Full`] until the caller asks for something else, and for a
+    /// transport that does not support quality requests.
+    fn requested_quality(&self) -> StreamQuality {
+        StreamQuality::Full
+    }
+
+    /// Asks the running source for a keyframe (`control.md` §3.7).
+    ///
+    /// A source whose encoder is intra-only already satisfies this: every picture is a
+    /// keyframe, so accepting the request is the whole of the work. A transport that
+    /// cannot pass the request on reports [`ConduitError::Unsupported`].
+    fn request_keyframe(&self) -> Result<(), ConduitError> {
+        Err(ConduitError::Unsupported("keyframe requests"))
+    }
 
     /// What the source has told us about itself on this connection, once it has.
     fn peer_info(&self) -> Option<PeerInfo> {

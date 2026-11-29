@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 use async_channel::Receiver as EventStream;
 use avconduit_core::{
     AudioFrame, ConduitError, DiscoveryConfig, Event, Kinds, MediaSink, MediaSource, Metadata,
-    Notifier, ReceiverConfig, SenderConfig, SourceId, SourceInfo, Statistics, Transport,
-    VideoFrame,
+    Notifier, ReceiverConfig, SenderConfig, SourceId, SourceInfo, Statistics, StreamQuality,
+    Transport, VideoFrame,
 };
 use futures_timer::Delay;
 
@@ -342,6 +342,11 @@ impl AsyncSender {
         self.inner.statistics()
     }
 
+    /// The stream the source is encoding right now.
+    pub fn stream_quality(&self) -> StreamQuality {
+        self.inner.stream_quality()
+    }
+
     /// Ends the session now rather than when the value is dropped.
     pub fn close(&self) {
         self.inner.close();
@@ -471,6 +476,31 @@ impl AsyncReceiver {
     /// Returns [`ConduitError::Unsupported`] when the transport has no tally.
     pub fn set_tally(&self, on: bool) -> Result<(), ConduitError> {
         self.inner.set_tally(on)
+    }
+
+    /// Asks the running source for the full or the reduced stream, mid-session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when the transport cannot change quality,
+    /// and the transport's own error when the request cannot be written.
+    pub fn request_quality(&self, quality: StreamQuality) -> Result<(), ConduitError> {
+        self.inner.request_quality(quality)
+    }
+
+    /// The quality this receiver last asked for.
+    pub fn requested_quality(&self) -> StreamQuality {
+        self.inner.requested_quality()
+    }
+
+    /// Asks the running source for a keyframe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when the transport cannot pass the
+    /// request on.
+    pub fn request_keyframe(&self) -> Result<(), ConduitError> {
+        self.inner.request_keyframe()
     }
 
     /// Ends the session now rather than when the value is dropped.

@@ -7,6 +7,12 @@
 //! frame is handed to the codec and, when it is one of the five intra layouts,
 //! arrives at the caller as [`Event::Video`].
 //!
+//! A receiver can also change the stream the source sends without restarting the
+//! session: [`Receiver::request_quality`] writes the quality request element of §3.7 on
+//! the same control connection, and the source follows with its next picture. The
+//! choice is held in the session, exposed by [`Receiver::requested_quality`], and asked
+//! for again by the opening sequence after a reconnect.
+//!
 //! End of stream exactly at a frame boundary is the clean end of §4.4 and becomes
 //! [`Event::State`] with [`State::Disconnected`]; end of stream inside a frame and
 //! any oversized header ends the session the same way, having been logged. When the
@@ -25,7 +31,7 @@ use std::time::{Duration, Instant};
 use avconduit_core::{
     Codec, ColorMatrix, ColorRange, ConduitError, EncodedFrame, Event, Kinds, MediaSource,
     Metadata, PeerInfo, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy,
-    State, Statistics, StreamStats, VideoFrame, planes_to_rgba8,
+    State, Statistics, StreamQuality, StreamStats, VideoFrame, planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
@@ -53,9 +59,6 @@ const EVENT_QUEUE: usize = 8;
 // UNVERIFIED: §3.7 gives the shape of a name, not its value.
 const RECEIVER_NAME: &str = "AVCONDUIT (receiver)";
 
-/// The quality this receiver asks for (`control.md` §3.7).
-const REQUESTED_QUALITY: xml::Quality = xml::Quality::High;
-
 /// A source the caller reads from, as a [`MediaSource`].
 pub struct Receiver {
     /// Session state shared with the reading thread.
@@ -79,6 +82,17 @@ struct Shared {
 
     /// What the peer has told us about itself.
     peer: Mutex<Peer>,
+
+    /// The stream this receiver last asked the source for (`control.md` §3.7).
+    ///
+    /// Held here rather than in the reading thread so that it survives a reconnect:
+    /// the opening sequence of a new session asks for it again.
+    requested_quality: Mutex<StreamQuality>,
+
+    /// The header of the most recent picture, for the tests that check what the source
+    /// put on the wire. Not kept in a build that has no tests to read it.
+    #[cfg(test)]
+    last_header: Mutex<Option<PictureHeader>>,
 
     /// Decoded pictures delivered.
     video_frames: AtomicU64,
@@ -143,6 +157,9 @@ impl Receiver {
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
             peer: Mutex::new(Peer::default()),
+            requested_quality: Mutex::new(StreamQuality::Full),
+            #[cfg(test)]
+            last_header: Mutex::new(None),
             video_frames: AtomicU64::new(0),
             video_bytes: AtomicU64::new(0),
             video_dropped: AtomicU64::new(0),
@@ -185,6 +202,68 @@ impl Receiver {
         (peer.on_program, peer.on_preview)
     }
 
+    /// Asks the running source for the full or the reduced stream (`control.md` §3.7).
+    ///
+    /// The request is one fresh text frame on the control connection, so the media path
+    /// is untouched: pictures already in flight keep arriving. The request is
+    /// remembered even if the write fails, so a session that reconnects asks for the
+    /// same quality again when it rejoins (§4.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Disconnected`] when the session has been closed, and
+    /// the transport's own error when the request cannot be written.
+    pub fn request_quality(&self, quality: StreamQuality) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        *lock(&self.shared.requested_quality) = quality;
+
+        let document = xml::video(xml::Quality::from_stream(quality));
+        let mut writer = lock(&self.shared.writer);
+        let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
+
+        connection.write_text(Kind::Control, &document)
+    }
+
+    /// The quality this receiver last asked for.
+    ///
+    /// [`StreamQuality::Full`] until the caller asks for something else; the value
+    /// survives a reconnect because it is what the opening sequence asks for.
+    pub fn requested_quality(&self) -> StreamQuality {
+        *lock(&self.shared.requested_quality)
+    }
+
+    /// Asks the running source for a keyframe (`control.md` §3.7).
+    ///
+    /// This encoder is intra-only (`video.md` §2.1), so every picture already is a
+    /// keyframe: the source accepts the request and the next picture satisfies it.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Receiver::request_quality`].
+    pub fn request_keyframe(&self) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        let document = xml::keyframe();
+        let mut writer = lock(&self.shared.writer);
+        let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
+
+        connection.write_text(Kind::Control, &document)
+    }
+
+    /// The header of the most recent picture the source sent.
+    ///
+    /// Tests use this to read the wire header (`video.md` §3.2) rather than infer its
+    /// fields from the decoded picture.
+    #[cfg(test)]
+    pub(crate) fn last_picture_header(&self) -> Option<PictureHeader> {
+        lock(&self.shared.last_header).clone()
+    }
+
     /// Ends the session and waits for the reading thread.
     ///
     /// Idempotent; also called when the value is dropped.
@@ -218,6 +297,18 @@ impl MediaSource for Receiver {
         let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
 
         connection.write_text(Kind::Control, &document)
+    }
+
+    fn request_quality(&self, quality: StreamQuality) -> Result<(), ConduitError> {
+        Receiver::request_quality(self, quality)
+    }
+
+    fn requested_quality(&self) -> StreamQuality {
+        Receiver::requested_quality(self)
+    }
+
+    fn request_keyframe(&self) -> Result<(), ConduitError> {
+        Receiver::request_keyframe(self)
     }
 
     fn peer_info(&self) -> Option<PeerInfo> {
@@ -328,7 +419,16 @@ fn open_session(
 
     connection.write_text(Kind::Control, &xml::version())?;
     connection.write_text(Kind::Control, &xml::identify(RECEIVER_NAME))?;
-    connection.write_text(Kind::Control, &xml::video(REQUESTED_QUALITY))?;
+
+    // A reconnect asks for the quality the caller last chose, not for the initial one:
+    // the session is resumed, not restarted, so the source follows the same choice it
+    // was following before the break.
+    let quality = *lock(&shared.requested_quality);
+
+    connection.write_text(
+        Kind::Control,
+        &xml::video(xml::Quality::from_stream(quality)),
+    )?;
     connection.write_text(
         Kind::Control,
         // §3.7: with no transport attribute this selects the inline carrier, the only
@@ -644,6 +744,11 @@ fn handle_picture(frame: Frame, shared: &Shared) {
             return;
         }
     };
+
+    #[cfg(test)]
+    {
+        *lock(&shared.last_header) = Some(header.clone());
+    }
 
     if header.layout.is_decoded_picture() {
         let picture = match codec::decode(

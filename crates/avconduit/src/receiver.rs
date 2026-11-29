@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use avconduit_core::Notifier;
 use avconduit_core::{
     AudioFrame, ConduitError, Event, MediaSource, PeerInfo, ReceiverConfig, SourceId, Statistics,
-    Transport, VideoFrame,
+    StreamQuality, Transport, VideoFrame,
 };
 
 /// How many events may be held back while the caller asks for a specific kind.
@@ -92,6 +92,43 @@ impl Receiver {
     /// Returns [`ConduitError::Unsupported`] when the transport has no tally.
     pub fn set_tally(&self, on: bool) -> Result<(), ConduitError> {
         self.source.set_tally(on)
+    }
+
+    /// Asks the running source for the full or the reduced stream, mid-session.
+    ///
+    /// The request is a control message, so the media path carries on: pictures already
+    /// in flight keep arriving, and the source's next picture follows the new choice.
+    /// The receiver remembers the request, exposes it through
+    /// [`Receiver::requested_quality`], and asks for the same quality again if the
+    /// session reconnects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when the transport cannot change quality,
+    /// and the transport's own error when the request cannot be written.
+    pub fn request_quality(&self, quality: StreamQuality) -> Result<(), ConduitError> {
+        self.source.request_quality(quality)
+    }
+
+    /// The quality this receiver last asked for.
+    ///
+    /// [`StreamQuality::Full`] until [`Receiver::request_quality`] asks for something
+    /// else, and for a transport that does not support quality requests.
+    pub fn requested_quality(&self) -> StreamQuality {
+        self.source.requested_quality()
+    }
+
+    /// Asks the running source for a keyframe.
+    ///
+    /// A source whose encoder is intra-only already satisfies this; the request is
+    /// accepted and the next picture is the keyframe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when the transport cannot pass the request
+    /// on.
+    pub fn request_keyframe(&self) -> Result<(), ConduitError> {
+        self.source.request_keyframe()
     }
 
     /// Ends the session now rather than when the value is dropped.

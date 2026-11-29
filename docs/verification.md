@@ -31,7 +31,14 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | One receiver leaving does not stop the others | `session::tests::a_source_keeps_serving_after_one_receiver_leaves` |
 | Tally is combined and echoed to every receiver | `session::tests::tally_is_the_or_across_receivers_and_echoed_to_all` |
 | A receiver rejoins a source that comes back | `session::tests::a_receiver_reconnects_when_the_source_returns` |
+| A receiver switches to the reduced stream mid-session and back | `session::tests::a_receiver_asks_for_the_reduced_stream_and_gets_it` |
+| The reduced stream is half the caller's size, carries header `stream` zero, and is encoded at a lower quality | `session::tests::a_receiver_asks_for_the_reduced_stream_and_gets_it`, `session::encoder::tests::a_reduced_picture_is_half_the_size_at_a_lower_quality` |
+| The lowest quality any session asked for wins, and the full stream returns when that session leaves | `session::tests::two_receivers_share_the_lowest_requested_stream` |
+| A keyframe request is accepted and changes nothing | `session::tests::a_keyframe_request_is_accepted_and_changes_nothing` |
+| The facade exposes the quality request and the reduced size reaches the caller | `tests/facade.rs::a_receiver_can_ask_for_the_reduced_stream_over_the_facade` |
+| The quality a receiver asked for survives a reconnect | `session::tests::the_requested_quality_survives_a_reconnect` |
 | A clean end is reported as such | `session::tests::a_closed_source_is_reported_as_a_clean_end` |
+| A subscriber is told when a source appears and leaves | `tests/monitor.rs::a_subscriber_is_told_when_a_source_appears_and_leaves` |
 | The vector colour path is the scalar path | `color::planar_tests::the_vector_path_matches_the_scalar_path` |
 | Arbitrary bytes never panic a parser | `properties` in the transport and core crates, and `fuzz_corpus` |
 | Audio converts between float and 16-bit without wrapping | `frame::tests::audio_*` |

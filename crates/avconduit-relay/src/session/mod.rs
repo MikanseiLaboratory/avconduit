@@ -62,11 +62,19 @@
 //! - **Only the inline carrier exists.** The multi-TCP, UDP unicast, multicast and
 //!   link carriers of `transport.md` are not built; media always shares the control
 //!   connection.
-//! - **The encoding policy is a local choice.** [`encoder::ShqEncoder`] encodes
-//!   every picture as SHQ2 at quality 98, the layout and quality of the examples in
-//!   `video.md` §3.4 and §3.5. The documents leave the encoder's syntax choices and
-//!   its quantiser free (§7), and a real source will want rate control. The
+//! - **The encoding policy is a local choice.** [`encoder::ShqEncoder`] encodes the
+//!   full stream as SHQ2 at quality 98, the layout and quality of the examples in
+//!   `video.md` §3.4 and §3.5, and the reduced stream at quality 70 with both sides
+//!   halved by a 2 × 2 box average. The documents leave the encoder's syntax choices
+//!   and its quantiser free (§7), and a real source will want rate control. The
 //!   [`encoder::PictureEncoder`] trait is the seam for a policy-aware encoder.
+//! - **A source follows the lowest quality its receivers ask for.** A receiver asks
+//!   with the quality request element of `control.md` §3.7, which
+//!   [`receiver::Receiver::request_quality`] writes mid-session on the control
+//!   connection. One encode serves every session, so the source picks the lowest
+//!   quality any active session asked for and writes that one picture to all of them;
+//!   when the session that asked for the reduced stream leaves, the source returns to
+//!   the full stream. [`sender::Sender::stream_quality`] reports the current choice.
 //! - **A sender's metadata is a kind-3 document.** [`MediaSink::set_metadata`](avconduit_core::MediaSink::set_metadata) writes
 //!   the caller's text as a kind-3 text frame to every session, and a receiver hands a
 //!   kind-3 document to the caller as [`Event::Metadata`](avconduit_core::Event) unless
@@ -82,10 +90,12 @@
 //!   `keyframe: true`. `AV01` and `IDNR` payloads are not representable in
 //!   [`Event`](avconduit_core::Event) and are skipped with a log message.
 //! - **Media header fields are sender-side choices.** The frame rate is written as
-//!   30000/1001, the aspect ratio as width/height, `field` is progressive, `stream`
-//!   is 1 (full quality), the timecode advances by 333 333 units of 100 ns per
-//!   picture and the timestamp is 0. The documents give examples, not policy
-//!   (§3.2), and the real encoder may override all of these.
+//!   30000/1001, the aspect ratio as width/height, `field` is progressive, the
+//!   timecode advances by 333 333 units of 100 ns per picture and the timestamp is the
+//!   source's wall clock. The size and the `stream` field follow the quality the
+//!   source is encoding: the caller's size and `stream` 1 for the full stream, half
+//!   each side and `stream` 0 for the reduced one. The documents give examples, not
+//!   policy (§3.2), and the real encoder may override all of these.
 //! - **The source's first-frame deadline runs while no frame has started.** §4.3
 //!   says a peer that sends nothing for ten seconds is dropped. This reads that as
 //!   "starts no frame within ten seconds"; a frame that has started is allowed to

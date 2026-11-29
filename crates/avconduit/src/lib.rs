@@ -53,8 +53,8 @@ pub use asynchronous::{AsyncDiscovery, AsyncReceiver, AsyncSender};
 pub use avconduit_core::{
     AudioFrame, Capabilities, Codec, ColorMatrix, ColorRange, ConduitError, DiscoveryConfig,
     EncodedFrame, Event, Frame, Kinds, Metadata, PixelFormat, ReceiverConfig, ReconnectPolicy,
-    SampleFormat, SenderConfig, SimdCaps, SourceId, SourceInfo, State, Statistics, StreamStats,
-    Transport, VideoFrame, simd_capabilities,
+    SampleFormat, SenderConfig, SimdCaps, SourceId, SourceInfo, State, Statistics, StreamQuality,
+    StreamStats, Transport, VideoFrame, simd_capabilities,
 };
 pub use discovery::{Discovery, DiscoveryEvent};
 

@@ -80,6 +80,15 @@ pub const QUALITY: &str = "quality";
 /// Attribute always written as `0` in a quality request ([`VIDEO_REQUEST`]).
 pub const QUALITY_TIMESTAMP: &str = "quality_timestamp";
 
+/// The `quality` value asking for the full-resolution stream ([`VIDEO_REQUEST`]).
+pub const QUALITY_HIGH: &str = "high";
+
+/// The `quality` value asking for the reduced stream ([`VIDEO_REQUEST`]).
+pub const QUALITY_LOW: &str = "low";
+
+/// Attribute asking for a keyframe ([`VIDEO_REQUEST`]).
+pub const REQUEST_KEYFRAME: &str = "request_keyframe";
+
 /// Attribute asking for the current picture format ([`ENABLED_STREAMS`]).
 pub const SKIP_BLOCK: &str = "shq_skip_block";
 
@@ -215,6 +224,9 @@ mod tests {
             (PLATFORM, "platform"),
             (QUALITY, "quality"),
             (QUALITY_TIMESTAMP, "quality_timestamp"),
+            (QUALITY_HIGH, "high"),
+            (QUALITY_LOW, "low"),
+            (REQUEST_KEYFRAME, "request_keyframe"),
             (SKIP_BLOCK, "shq_skip_block"),
             (SHORT_DC, "shq_short_dc"),
             (ON_PROGRAM, "on_program"),

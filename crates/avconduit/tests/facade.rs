@@ -1,8 +1,12 @@
 //! What the facade promises regardless of which transports are built in.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use avconduit::{
-    AudioFrame, ConduitError, Discovery, DiscoveryConfig, Kinds, ReceiverConfig, SampleFormat,
-    Sender, SenderConfig, Transport, available_transports,
+    AudioFrame, ConduitError, Discovery, DiscoveryConfig, Kinds, PixelFormat, Receiver,
+    ReceiverConfig, ReconnectPolicy, SampleFormat, Sender, SenderConfig, StreamQuality, Transport,
+    VideoFrame, available_transports,
 };
 
 #[test]
@@ -136,6 +140,133 @@ fn a_server_source_is_listed_with_name_port_and_groups() {
 
     assert_eq!(listed[0].port(), 5961);
     assert_eq!(listed[0].groups(), ["public", "green"]);
+}
+
+/// A loopback source and receiver over the facade, for the tests that need media.
+#[cfg(feature = "relay")]
+fn loopback_source() -> (Sender, Receiver) {
+    let sender = Sender::create("Quality Source", Kinds::video(), SenderConfig::default())
+        .expect("a video source");
+    let port = sender.port().expect("the source listens");
+    let receiver = Receiver::open_at(
+        &format!("127.0.0.1:{port}"),
+        ReceiverConfig {
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver");
+
+    (sender, receiver)
+}
+
+/// A mid-grey RGBA picture.
+#[cfg(feature = "relay")]
+fn grey(width: u32, height: u32) -> VideoFrame {
+    let pixels = vec![128u8; (width as usize) * (height as usize) * 4];
+
+    VideoFrame::new(
+        PixelFormat::Rgba8,
+        width,
+        height,
+        Arc::from(pixels.into_boxed_slice()),
+    )
+    .expect("a well formed frame")
+}
+
+/// Offers pictures until one of the expected size reaches the receiver.
+///
+/// Pictures from before a quality change may still be queued, so this reads until the
+/// size that belongs to the stream under test arrives rather than trusting the first
+/// one. Offering the frame repeatedly is what waits out the moment before the receiver
+/// has built its media path.
+#[cfg(feature = "relay")]
+fn round_trip(
+    sender: &Sender,
+    receiver: &Receiver,
+    frame: &VideoFrame,
+    expected: (u32, u32),
+) -> VideoFrame {
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the receiver never delivered a {expected:?} picture"
+        );
+
+        match sender.send_video(frame.clone()) {
+            Ok(()) | Err(ConduitError::Backpressure) => {}
+            Err(error) => panic!("the source could not send a picture: {error}"),
+        }
+
+        let poll = Instant::now() + Duration::from_millis(50);
+
+        while Instant::now() < poll {
+            let Some(picture) = receiver.recv_video(Duration::from_millis(10)) else {
+                continue;
+            };
+
+            if (picture.width(), picture.height()) == expected {
+                return picture;
+            }
+        }
+    }
+}
+
+/// The facade exposes the quality request, the source follows it, and the pictures come
+/// back at the reduced size (`control.md` §3.7).
+#[cfg(feature = "relay")]
+#[test]
+fn a_receiver_can_ask_for_the_reduced_stream_over_the_facade() {
+    let (sender, receiver) = loopback_source();
+
+    let full = round_trip(&sender, &receiver, &grey(64, 16), (64, 16));
+
+    assert_eq!(full.width(), 64);
+    assert_eq!(sender.stream_quality(), StreamQuality::Full);
+    assert_eq!(receiver.requested_quality(), StreamQuality::Full);
+
+    receiver
+        .request_quality(StreamQuality::Reduced)
+        .expect("ask the source for the reduced stream");
+
+    assert_eq!(receiver.requested_quality(), StreamQuality::Reduced);
+
+    // The request travels on the control connection; wait until the source has taken
+    // it up before offering the picture whose size is under test.
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    while sender.stream_quality() != StreamQuality::Reduced {
+        assert!(
+            Instant::now() < deadline,
+            "the source did not switch to the reduced stream"
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let reduced = round_trip(&sender, &receiver, &grey(64, 16), (32, 8));
+
+    assert_eq!(reduced.width(), 32);
+
+    // And the full stream comes back on request.
+    receiver
+        .request_quality(StreamQuality::Full)
+        .expect("ask the source for the full stream");
+
+    while sender.stream_quality() != StreamQuality::Full {
+        assert!(
+            Instant::now() < deadline,
+            "the source did not return to the full stream"
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let restored = round_trip(&sender, &receiver, &grey(64, 16), (64, 16));
+
+    assert_eq!(restored.height(), 16);
 }
 
 #[cfg(feature = "relay")]

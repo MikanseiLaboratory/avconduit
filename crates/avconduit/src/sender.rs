@@ -6,7 +6,7 @@ use std::sync::Arc;
 use avconduit_core::Notifier;
 use avconduit_core::{
     AudioFrame, ConduitError, EncodedFrame, Kinds, MediaSink, Metadata, SenderConfig, Statistics,
-    Transport, VideoFrame,
+    StreamQuality, Transport, VideoFrame,
 };
 
 /// Publishes one named source.
@@ -145,6 +145,17 @@ impl Sender {
     /// The counters for this source.
     pub fn statistics(&self) -> Statistics {
         self.sink.statistics()
+    }
+
+    /// The stream the source is encoding right now.
+    ///
+    /// A source with several receivers serves the lowest quality any of them asked
+    /// for, because one encode serves every session; it returns to
+    /// [`StreamQuality::Full`] when the last receiver that asked for the reduced stream
+    /// leaves. A transport that cannot change quality always reports
+    /// [`StreamQuality::Full`].
+    pub fn stream_quality(&self) -> StreamQuality {
+        self.sink.stream_quality()
     }
 
     /// The local port a receiver can connect to, when the transport listens.

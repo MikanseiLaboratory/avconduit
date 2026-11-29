@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     AudioFrame, Codec, ConduitError, EncodedFrame, Event, MediaSink, MediaSource, Metadata,
-    PixelFormat, ReceiverConfig, ReconnectPolicy, SampleFormat, State, VideoFrame,
+    PixelFormat, ReceiverConfig, ReconnectPolicy, SampleFormat, State, StreamQuality, VideoFrame,
 };
 
 use super::receiver::Receiver;
@@ -73,6 +73,31 @@ fn wait_for_sessions(sender: &Sender, count: usize) {
         assert!(
             Instant::now() < deadline,
             "{active} receivers built the media path, expected {count}"
+        );
+
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Waits until the source has taken up `expected` as the stream it encodes.
+///
+/// A quality request travels on the control connection while the media path keeps
+/// running, so a test that offers the next picture immediately can beat the source's
+/// reading thread to it. Waiting on the source's own choice is the documented state to
+/// synchronise with.
+fn wait_for_source_quality(sender: &Sender, expected: StreamQuality) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let quality = sender.stream_quality();
+
+        if quality == expected {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the source is encoding {quality}, expected {expected}"
         );
 
         std::thread::sleep(POLL);
@@ -848,4 +873,217 @@ fn loopback_carries_a_compressed_picture() {
     assert_eq!(frame.codec, Codec::H264);
     assert_eq!((frame.width, frame.height), (640, 360));
     assert_eq!(frame.data.as_ref(), bytes.as_ref());
+}
+
+/// A receiver asks for the reduced stream mid-session, the next pictures are half the
+/// size with header `stream` zero, and asking for the full stream restores the size
+/// (`control.md` §3.7, `video.md` §3.2).
+#[test]
+fn a_receiver_asks_for_the_reduced_stream_and_gets_it() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    // The stream starts full: the caller's size and header `stream` one.
+    send_picture(&sender, &mid_grey(64, 16));
+
+    let full = next_picture(&receiver);
+
+    assert_eq!((full.width(), full.height()), (64, 16));
+
+    let header = receiver
+        .last_picture_header()
+        .expect("the source sent a picture header");
+
+    assert_eq!(header.stream, 1);
+    assert_eq!((header.width, header.height), (64, 16));
+    assert_eq!(sender.stream_quality(), StreamQuality::Full);
+    assert_eq!(receiver.requested_quality(), StreamQuality::Full);
+
+    // The request is one control document; the media path is not disturbed.
+    receiver
+        .request_quality(StreamQuality::Reduced)
+        .expect("ask for the reduced stream");
+
+    assert_eq!(receiver.requested_quality(), StreamQuality::Reduced);
+    wait_for_source_quality(&sender, StreamQuality::Reduced);
+
+    send_picture(&sender, &mid_grey(64, 16));
+
+    let reduced = next_picture(&receiver);
+
+    assert_eq!((reduced.width(), reduced.height()), (32, 8));
+
+    let header = receiver
+        .last_picture_header()
+        .expect("the source sent a picture header");
+
+    assert_eq!(header.stream, 0, "the reduced stream is header stream zero");
+    assert_eq!((header.width, header.height), (32, 8));
+
+    // Asking for the full stream again restores the original size and stream code.
+    receiver
+        .request_quality(StreamQuality::Full)
+        .expect("ask for the full stream");
+    wait_for_source_quality(&sender, StreamQuality::Full);
+
+    send_picture(&sender, &mid_grey(64, 16));
+
+    let restored = next_picture(&receiver);
+
+    assert_eq!((restored.width(), restored.height()), (64, 16));
+
+    let header = receiver
+        .last_picture_header()
+        .expect("the source sent a picture header");
+
+    assert_eq!(header.stream, 1);
+    assert_eq!((header.width, header.height), (64, 16));
+}
+
+/// One encode serves every session, so the lowest request wins: while the receiver that
+/// asked for the reduced stream is open both receivers get the reduced stream, and the
+/// full stream returns when that session leaves.
+#[test]
+fn two_receivers_share_the_lowest_requested_stream() {
+    let (sender, target) = source();
+    let full = Receiver::connect_with(&target, &no_reconnect()).expect("connect the full receiver");
+    let reduced =
+        Receiver::connect_with(&target, &no_reconnect()).expect("connect the reduced receiver");
+
+    wait_for_sessions(&sender, 2);
+
+    send_picture(&sender, &mid_grey(64, 16));
+
+    assert_eq!(next_picture(&full).width(), 64);
+    assert_eq!(next_picture(&reduced).width(), 64);
+
+    // Only one of the two asks for the reduced stream.
+    reduced
+        .request_quality(StreamQuality::Reduced)
+        .expect("ask for the reduced stream");
+    wait_for_source_quality(&sender, StreamQuality::Reduced);
+
+    send_picture(&sender, &mid_grey(64, 16));
+
+    let full_picture = next_picture(&full);
+    let reduced_picture = next_picture(&reduced);
+
+    // Both sessions receive the one reduced picture: 32 x 8, header stream zero.
+    assert_eq!((full_picture.width(), full_picture.height()), (32, 8));
+    assert_eq!((reduced_picture.width(), reduced_picture.height()), (32, 8));
+    assert_eq!(reduced.last_picture_header().expect("a header").stream, 0);
+
+    // The reduced session leaves, and the source returns to the full stream for the
+    // session that stayed.
+    reduced.close();
+    wait_for_sessions(&sender, 1);
+    wait_for_source_quality(&sender, StreamQuality::Full);
+
+    send_picture(&sender, &mid_grey(64, 16));
+
+    let restored = next_picture(&full);
+
+    assert_eq!((restored.width(), restored.height()), (64, 16));
+    assert_eq!(full.last_picture_header().expect("a header").stream, 1);
+}
+
+/// A keyframe request is accepted and changes nothing: every picture this encoder
+/// writes is intra-only, so the next picture already satisfies it.
+#[test]
+fn a_keyframe_request_is_accepted_and_changes_nothing() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    send_picture(&sender, &mid_grey(64, 16));
+    assert_eq!(next_picture(&receiver).width(), 64);
+    assert_eq!(sender.keyframe_requests(), 0);
+
+    receiver.request_keyframe().expect("ask for a keyframe");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while sender.keyframe_requests() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the source never accepted the keyframe request"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    // The request did not move the stream or the receiver's remembered quality.
+    assert_eq!(sender.stream_quality(), StreamQuality::Full);
+    assert_eq!(receiver.requested_quality(), StreamQuality::Full);
+
+    send_picture(&sender, &mid_grey(64, 16));
+
+    let picture = next_picture(&receiver);
+
+    assert_eq!((picture.width(), picture.height()), (64, 16));
+    assert_eq!(receiver.last_picture_header().expect("a header").stream, 1);
+    assert_eq!(sender.keyframe_requests(), 1);
+}
+
+/// The quality a receiver asked for survives a reconnect: the opening sequence of the
+/// new session asks for it again (`control.md` §4.4).
+#[test]
+fn the_requested_quality_survives_a_reconnect() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let address = sender.local_addr().to_string();
+    let receiver = Receiver::connect_with(
+        &address,
+        &ReceiverConfig {
+            reconnect: ReconnectPolicy::Always {
+                min: Duration::from_millis(50),
+                max: Duration::from_millis(200),
+            },
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    receiver
+        .request_quality(StreamQuality::Reduced)
+        .expect("ask for the reduced stream");
+    wait_for_source_quality(&sender, StreamQuality::Reduced);
+
+    drop(sender);
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut reconnecting = false;
+
+    while !reconnecting {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never reported a reconnect attempt"
+        );
+
+        match receiver.recv(remaining.min(POLL)) {
+            Some(Event::State(State::Reconnecting { .. })) => reconnecting = true,
+            Some(_) => {}
+            None => panic!("the receiver ended without trying to reconnect"),
+        }
+    }
+
+    // The same address again. Its opening sequence asks for the reduced stream because
+    // the receiver remembered the request.
+    let sender = Sender::bind(address.as_str()).expect("rebind the source");
+
+    wait_for_sessions(&sender, 1);
+    wait_for_source_quality(&sender, StreamQuality::Reduced);
+
+    send_picture(&sender, &mid_grey(64, 16));
+
+    let picture = next_picture(&receiver);
+
+    assert_eq!((picture.width(), picture.height()), (32, 8));
+    assert_eq!(receiver.requested_quality(), StreamQuality::Reduced);
 }

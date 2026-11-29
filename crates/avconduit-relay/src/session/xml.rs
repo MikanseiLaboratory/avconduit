@@ -13,7 +13,7 @@
 //! root with children is still accepted and its attributes are still readable,
 //! which is what a multicast announcement needs.
 
-use avconduit_core::ConduitError;
+use avconduit_core::{ConduitError, StreamQuality};
 
 use crate::wire::names;
 
@@ -45,8 +45,16 @@ impl Quality {
     /// The attribute value on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::High => "high",
-            Self::Low => "low",
+            Self::High => names::QUALITY_HIGH,
+            Self::Low => names::QUALITY_LOW,
+        }
+    }
+
+    /// The request form of one of the streams a source can encode.
+    pub const fn from_stream(quality: StreamQuality) -> Self {
+        match quality {
+            StreamQuality::Full => Self::High,
+            StreamQuality::Reduced => Self::Low,
         }
     }
 }
@@ -85,6 +93,16 @@ pub fn video(quality: Quality) -> String {
             (names::QUALITY_TIMESTAMP, "0"),
         ],
     )
+}
+
+/// The keyframe request a receiver sends to a source (§3.7).
+///
+/// It is the quality request element with `request_keyframe` and no `quality`
+/// attribute. The encoder this layer ships is intra-only (`video.md` §2.1), so every
+/// picture already is one and the request asks for no extra work.
+#[must_use]
+pub fn keyframe() -> String {
+    element(names::VIDEO_REQUEST, &[(names::REQUEST_KEYFRAME, "true")])
 }
 
 /// Which media a receiver wants, with no transport attributes (§3.7).
@@ -510,6 +528,14 @@ mod tests {
     }
 
     #[test]
+    fn a_keyframe_request_has_the_documented_bytes() {
+        assert_eq!(
+            keyframe(),
+            documented_bytes(names::VIDEO_REQUEST, &[(names::REQUEST_KEYFRAME, "true")])
+        );
+    }
+
+    #[test]
     fn enabled_streams_has_the_documented_bytes() {
         assert_eq!(
             enabled_streams(true, true, true),
@@ -574,6 +600,7 @@ mod tests {
             version(),
             identify("HOST (receiver)"),
             video(Quality::High),
+            keyframe(),
             enabled_streams(true, false, true),
             tally(true, false),
             tally_echo(false, true),

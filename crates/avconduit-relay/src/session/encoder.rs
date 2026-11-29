@@ -11,8 +11,9 @@
 //! is the layout and quality of the worked examples in `video.md` §3.4 and §3.5.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use avconduit_core::{ConduitError, PixelFormat, VideoFrame};
+use avconduit_core::{ConduitError, PixelFormat, StreamQuality, VideoFrame};
 
 use crate::wire::Layout;
 
@@ -29,6 +30,15 @@ pub const ENCODED_LAYOUT: Layout = Layout::Shq2;
 // UNVERIFIED: rate control and quality policy are encoder policy (§7.2), not fixed
 // by the documents.
 pub const ENCODED_QUALITY: u8 = 98;
+
+/// The quality the reduced stream encodes at.
+///
+/// The reduced stream is a proxy: half the width and half the height of the caller's
+/// frame, and a lower quantiser quality than [`ENCODED_QUALITY`], so it costs both
+/// fewer pixels and fewer bits per pixel. `video.md` §9.3 measures Q70 at about 32 dB,
+/// well below the Q98 full stream, which is the direction a proxy wants.
+// UNVERIFIED: the exact value is encoder policy (§7.2), not fixed by the documents.
+pub const REDUCED_QUALITY: u8 = 70;
 
 /// One coded picture: the layout for the extension header and the payload bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,14 +62,115 @@ pub trait PictureEncoder: Send + Sync {
     /// be encoded, and [`ConduitError::Unsupported`] when the implementation does not
     /// handle that shape.
     fn encode(&self, frame: &VideoFrame) -> Result<EncodedPicture, ConduitError>;
+
+    /// Encodes one frame as the full or the reduced stream (`control.md` §3.7).
+    ///
+    /// The default implementation halves the geometry for
+    /// [`StreamQuality::Reduced`] with a 2 × 2 box average and then calls [`encode`],
+    /// so a substituted encoder still follows a receiver's request at least in size.
+    /// It handles RGBA frames only. An implementation with a quality knob of its own
+    /// should override this so that the reduced stream is also encoded at a lower
+    /// quality than the full one, which is what [`ShqEncoder`] does.
+    ///
+    /// [`encode`]: PictureEncoder::encode
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`encode`](PictureEncoder::encode), plus
+    /// [`ConduitError::Invalid`] when a frame smaller than 2 × 2 has no reduced form.
+    fn encode_stream(
+        &self,
+        frame: &VideoFrame,
+        quality: StreamQuality,
+    ) -> Result<EncodedPicture, ConduitError> {
+        match quality {
+            StreamQuality::Full => self.encode(frame),
+            StreamQuality::Reduced => {
+                let (width, height, rgba) = reduced_rgba(frame)?;
+                let reduced = VideoFrame::new(
+                    PixelFormat::Rgba8,
+                    width,
+                    height,
+                    Arc::from(rgba.into_boxed_slice()),
+                )?;
+
+                self.encode(&reduced)
+            }
+        }
+    }
+}
+
+/// Averages each 2 × 2 block of an RGBA frame into one pixel, halving both sides.
+///
+/// This is the size half of the reduced stream: `width / 2` × `height / 2` pixels, each
+/// the rounded average of the four source pixels at its position. A trailing row or
+/// column is outside the reduced picture when a dimension is odd.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Unsupported`] for a frame that is not RGBA, and
+/// [`ConduitError::Invalid`] when the reduced size would be zero.
+fn reduced_rgba(frame: &VideoFrame) -> Result<(u32, u32, Vec<u8>), ConduitError> {
+    if frame.format() != PixelFormat::Rgba8 {
+        return Err(ConduitError::Unsupported("non-RGBA frames"));
+    }
+
+    let (width, height) = StreamQuality::Reduced.size_for(frame.width(), frame.height());
+
+    if width == 0 || height == 0 {
+        return Err(ConduitError::Invalid(
+            "a frame smaller than 2 × 2 has no reduced form",
+        ));
+    }
+
+    let mut reduced = vec![0u8; width as usize * height as usize * 4];
+
+    for y in 0..height {
+        let top = frame.row(2 * y);
+        let bottom = frame.row(2 * y + 1);
+
+        for x in 0..width {
+            let left = 2 * x as usize * 4;
+            let out = (y as usize * width as usize + x as usize) * 4;
+
+            for channel in 0..4 {
+                let sum = u16::from(top[left + channel])
+                    + u16::from(top[left + 4 + channel])
+                    + u16::from(bottom[left + channel])
+                    + u16::from(bottom[left + 4 + channel]);
+
+                // Round the average of four samples to the nearest value.
+                reduced[out + channel] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+
+    Ok((width, height, reduced))
 }
 
 /// Encodes RGBA frames with the intra codec's own `codec::encode`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShqEncoder;
 
-impl PictureEncoder for ShqEncoder {
-    fn encode(&self, frame: &VideoFrame) -> Result<EncodedPicture, ConduitError> {
+impl ShqEncoder {
+    /// Encodes tightly packed RGBA pixels as one SHQ2 picture at `quality`.
+    fn encode_rgba(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        quality: u8,
+    ) -> Result<EncodedPicture, ConduitError> {
+        let picture = crate::codec::encode::picture_from_rgba(width, height, ENCODED_LAYOUT, rgba)?;
+        let payload = crate::codec::encode::encode(&picture, quality)?;
+
+        Ok(EncodedPicture {
+            layout: ENCODED_LAYOUT,
+            payload,
+        })
+    }
+
+    /// Reads a caller's frame as tightly packed RGBA, copying padded rows once.
+    fn tight_rgba<'a>(frame: &'a VideoFrame) -> Result<Cow<'a, [u8]>, ConduitError> {
         if frame.format() != PixelFormat::Rgba8 {
             return Err(ConduitError::Unsupported("non-RGBA frames"));
         }
@@ -70,10 +181,10 @@ impl PictureEncoder for ShqEncoder {
             .checked_mul(4)
             .ok_or(ConduitError::Invalid("picture row size overflows"))?;
 
-        // The codec reads tightly packed rows. A frame whose rows are padded is
-        // copied once; a `VideoFrame::new` frame is already tight and is borrowed.
-        let rgba: Cow<'_, [u8]> = if frame.stride() == row_bytes {
-            Cow::Borrowed(frame.data().as_ref())
+        // A `VideoFrame::new` frame is already tight and is borrowed; one whose rows
+        // are padded is copied once.
+        if frame.stride() == row_bytes {
+            Ok(Cow::Borrowed(frame.data().as_ref()))
         } else {
             let mut tight = Vec::with_capacity(row_bytes.saturating_mul(height as usize));
 
@@ -81,17 +192,36 @@ impl PictureEncoder for ShqEncoder {
                 tight.extend_from_slice(frame.row(row));
             }
 
-            Cow::Owned(tight)
-        };
+            Ok(Cow::Owned(tight))
+        }
+    }
+}
 
-        let picture =
-            crate::codec::encode::picture_from_rgba(width, height, ENCODED_LAYOUT, rgba.as_ref())?;
-        let payload = crate::codec::encode::encode(&picture, ENCODED_QUALITY)?;
+impl PictureEncoder for ShqEncoder {
+    fn encode(&self, frame: &VideoFrame) -> Result<EncodedPicture, ConduitError> {
+        let width = frame.width();
+        let height = frame.height();
+        let rgba = Self::tight_rgba(frame)?;
 
-        Ok(EncodedPicture {
-            layout: ENCODED_LAYOUT,
-            payload,
-        })
+        Self::encode_rgba(width, height, rgba.as_ref(), ENCODED_QUALITY)
+    }
+
+    fn encode_stream(
+        &self,
+        frame: &VideoFrame,
+        quality: StreamQuality,
+    ) -> Result<EncodedPicture, ConduitError> {
+        match quality {
+            StreamQuality::Full => self.encode(frame),
+            StreamQuality::Reduced => {
+                // The reduced stream is both smaller and coarser: a 2 × 2 box
+                // average halves each side, and REDUCED_QUALITY spends fewer bits on
+                // the result than the full stream's ENCODED_QUALITY.
+                let (width, height, rgba) = reduced_rgba(frame)?;
+
+                Self::encode_rgba(width, height, &rgba, REDUCED_QUALITY)
+            }
+        }
     }
 }
 
@@ -158,6 +288,59 @@ mod tests {
             ShqEncoder.encode(&tight).expect("tight"),
             ShqEncoder.encode(&padded).expect("padded")
         );
+    }
+
+    #[test]
+    fn a_reduced_picture_is_half_the_size_at_a_lower_quality() {
+        let full = ShqEncoder
+            .encode_stream(&grey(64, 16), StreamQuality::Full)
+            .expect("encode full");
+        let reduced = ShqEncoder
+            .encode_stream(&grey(64, 16), StreamQuality::Reduced)
+            .expect("encode reduced");
+
+        // The first payload byte is 100 + Q (video.md §3.3).
+        assert_eq!(full.payload[0], 100 + ENCODED_QUALITY);
+        assert_eq!(reduced.payload[0], 100 + REDUCED_QUALITY);
+        assert!(
+            reduced.payload[0] < full.payload[0],
+            "the reduced stream must spend fewer bits on the quantiser than the full one"
+        );
+
+        let picture =
+            crate::codec::decode(&reduced.payload, reduced.layout, 32, 8, Field::Progressive)
+                .expect("decode");
+
+        assert_eq!(picture.width, 32);
+        assert_eq!(picture.height, 8);
+    }
+
+    #[test]
+    fn a_2x2_box_average_halves_each_side() {
+        let pixels: Arc<[u8]> = Arc::from(
+            [
+                10u8, 20, 30, 255, 30, 40, 50, 255, 50, 60, 70, 255, 70, 80, 90, 255,
+            ]
+            .into_iter()
+            .collect::<Vec<u8>>()
+            .into_boxed_slice(),
+        );
+        let frame = VideoFrame::new(PixelFormat::Rgba8, 2, 2, pixels).expect("frame");
+
+        let (width, height, rgba) = reduced_rgba(&frame).expect("reduce");
+
+        assert_eq!((width, height), (1, 1));
+        assert_eq!(rgba, [40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn a_frame_without_a_reduced_form_is_refused() {
+        let frame = grey(1, 4);
+
+        assert!(matches!(
+            ShqEncoder.encode_stream(&frame, StreamQuality::Reduced),
+            Err(ConduitError::Invalid(_))
+        ));
     }
 
     #[test]
