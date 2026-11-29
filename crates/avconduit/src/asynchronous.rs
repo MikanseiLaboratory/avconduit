@@ -3,13 +3,16 @@
 //! The wrappers are thin. They hold the same [`crate::Sender`],
 //! [`crate::Receiver`] and [`crate::Discovery`] the blocking API uses, and turn
 //! "wait for something" into a future. Nothing here changes how a transport
-//! behaves, so both styles share one code path and cannot drift apart.
+//! behaves, so both styles share one code path and cannot drift apart, and
+//! nothing here names a runtime: the same types run on `tokio`, `async-std`,
+//! `smol` or any other executor that polls `std` futures.
 //!
-//! Waking up is arranged without the transports knowing about the runtime: a
-//! transport that reports [`avconduit_core::MediaSource::supports_notifier`] calls
-//! the [`Notifier`] it was given, and the wrapper turns that into a task wake. A
+//! Waking up works without the transports knowing about the executor: a
+//! transport that reports [`avconduit_core::MediaSource::supports_notifier`]
+//! calls the [`Notifier`] it was given, and the wrapper turns that call into a
+//! task wake through the [`Waker`] it parked for exactly that purpose. A
 //! transport that does not report it falls back to running the blocking call on
-//! `tokio`'s blocking pool, which is slower but never wrong.
+//! a thread of its own, which is slower but never wrong.
 //!
 //! ```
 //! use avconduit::{AsyncDiscovery, AsyncReceiver, AsyncSender, DiscoveryConfig, Kinds, ReceiverConfig, SenderConfig};
@@ -30,16 +33,19 @@
 //! # }
 //! ```
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
+use async_channel::Receiver as EventStream;
 use avconduit_core::{
     AudioFrame, ConduitError, DiscoveryConfig, Event, Kinds, MediaSink, MediaSource, Metadata,
     Notifier, ReceiverConfig, SenderConfig, SourceId, SourceInfo, Statistics, Transport,
     VideoFrame,
 };
-use tokio::sync::Notify;
-use tokio::time::Instant;
+use futures_timer::Delay;
 
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::receiver::Receiver;
@@ -55,34 +61,171 @@ const BACKPRESSURE_BUDGET: Duration = Duration::from_secs(5);
 /// spin a core, short enough to stay well under a frame interval.
 const FALLBACK_POLL: Duration = Duration::from_micros(250);
 
-/// Turns "notify me" into "wake the task waiting here".
-struct Wakeup(Arc<Notify>);
+/// A transport's "look again", turned into a task wake.
+///
+/// The notification flag and the parked wakers live under one lock, so a
+/// transport cannot deliver a notification in the gap between the waiter's
+/// "is there anything?" check and its park: either the waiter sees the flag on
+/// its next poll and checks again, or it registered a waker first and the
+/// transport wakes it. No side spins.
+struct Wake {
+    state: Mutex<WakeState>,
+}
 
-impl Notifier for Wakeup {
-    fn notify(&self) {
-        // `notify_one` leaves a permit behind when nobody is waiting, so a
-        // wakeup that lands between a check and a wait is not lost.
-        self.0.notify_one();
+/// What [`Wake`] knows at any moment.
+#[derive(Default)]
+struct WakeState {
+    /// A notification that arrived while no task was parked.
+    notified: bool,
+    /// The tasks parked on this wakeup, one waker per task.
+    waiters: Vec<Waker>,
+}
+
+impl Wake {
+    /// Builds a wakeup with nothing parked and nothing pending.
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WakeState::default()),
+        }
+    }
+
+    /// Records a notification and wakes every parked task.
+    fn signal(&self) {
+        // Wake after releasing the lock: a waker belongs to the executor, and
+        // some executors do a little work inside `wake`.
+        let waiters: Vec<Waker> = {
+            let mut state = lock(&self.state);
+            state.notified = true;
+            std::mem::take(&mut state.waiters)
+        };
+
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    /// Returns a future that completes on the next notification.
+    ///
+    /// A notification that arrived before the future was polled completes it on
+    /// the first poll, which is what lets the caller check its queue and then
+    /// wait without racing the transport.
+    fn wait(&self) -> Wait<'_> {
+        Wait {
+            wake: self,
+            registered: None,
+        }
     }
 }
 
+impl Notifier for Wake {
+    fn notify(&self) {
+        self.signal();
+    }
+}
+
+/// The future returned by [`Wake::wait`].
+struct Wait<'a> {
+    wake: &'a Wake,
+    /// The waker this future has in [`WakeState::waiters`], so dropping the
+    /// future can take it back out instead of leaving a stale entry behind.
+    registered: Option<Waker>,
+}
+
+impl Future for Wait<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let mut state = lock(&this.wake.state);
+
+        if state.notified {
+            state.notified = false;
+            this.registered = None;
+
+            return Poll::Ready(());
+        }
+
+        // An executor may hand out a fresh waker on a later poll; replace the
+        // one this future registered instead of accumulating entries.
+        if let Some(previous) = this.registered.take() {
+            state.waiters.retain(|waker| !waker.will_wake(&previous));
+        }
+
+        state.waiters.push(cx.waker().clone());
+        this.registered = Some(cx.waker().clone());
+
+        Poll::Pending
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let Some(previous) = self.registered.take() else {
+            return;
+        };
+
+        lock(&self.wake.state)
+            .waiters
+            .retain(|waker| !waker.will_wake(&previous));
+    }
+}
+
+/// Runs `work` until it finishes or `limit` elapses.
+///
+/// The clock is the executor-agnostic one from `futures-timer`, which sleeps on
+/// a thread it owns; nothing here polls the clock or the future in a loop.
+async fn within<F>(limit: Duration, work: F) -> Option<F::Output>
+where
+    F: Future,
+{
+    let mut work = pin!(work);
+    let mut timer = pin!(Delay::new(limit));
+
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// Runs a synchronous call on a thread of its own and hands back its result.
+///
+/// The executor is never blocked. The cost is one thread, which is why this is
+/// used for session setup and sweeps rather than the media path. If the thread
+/// panics, its sender disappears and the waiting side reports
+/// [`ConduitError::Transport`] instead of hanging.
 async fn blocking<T, F>(work: F) -> Result<T, ConduitError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ConduitError> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(result) => result,
-        Err(error) => Err(ConduitError::Transport(format!(
-            "blocking task failed: {error}"
-        ))),
-    }
+    let (sender, receiver) = async_channel::bounded(1);
+
+    std::thread::Builder::new()
+        .name("avconduit-blocking".to_owned())
+        .spawn(move || {
+            // The caller may already have dropped the future; there is nobody
+            // left to report to.
+            let _ = sender.send_blocking(work());
+        })
+        .map_err(ConduitError::Io)?;
+
+    receiver
+        .recv()
+        .await
+        .map_err(|_| ConduitError::Transport("blocking task failed".to_owned()))?
 }
 
 /// Watches sources from an async task.
 pub struct AsyncDiscovery {
     inner: Arc<Discovery>,
-    events: tokio::sync::mpsc::Receiver<DiscoveryEvent>,
+    events: EventStream<DiscoveryEvent>,
 }
 
 impl AsyncDiscovery {
@@ -94,13 +237,13 @@ impl AsyncDiscovery {
     pub async fn new(config: DiscoveryConfig) -> Result<Self, ConduitError> {
         let discovery = blocking(move || Discovery::new(config)).await?;
         let subscription = discovery.subscribe();
-        let (sender, events) = tokio::sync::mpsc::channel(64);
+        let (sender, events) = async_channel::bounded(64);
 
         std::thread::Builder::new()
             .name("avconduit-discovery-events".to_owned())
             .spawn(move || {
                 while let Ok(event) = subscription.recv() {
-                    if sender.blocking_send(event).is_err() {
+                    if sender.send_blocking(event).is_err() {
                         break;
                     }
                 }
@@ -143,14 +286,14 @@ impl AsyncDiscovery {
     ///
     /// Ends when the discovery is dropped.
     pub async fn next_event(&mut self) -> Option<DiscoveryEvent> {
-        self.events.recv().await
+        self.events.recv().await.ok()
     }
 }
 
 /// Publishes a named source from an async task.
 pub struct AsyncSender {
     inner: Arc<Sender>,
-    wake: Option<Arc<Notify>>,
+    wake: Option<Arc<Wake>>,
 }
 
 impl AsyncSender {
@@ -237,12 +380,12 @@ impl AsyncSender {
     }
 
     fn wrap(inner: Sender) -> Self {
-        let notify = Arc::new(Notify::new());
-        let installed = inner.set_notifier(Arc::new(Wakeup(Arc::clone(&notify))));
+        let wake = Arc::new(Wake::new());
+        let installed = inner.set_notifier(Arc::clone(&wake) as Arc<dyn Notifier>);
 
         Self {
             inner: Arc::new(inner),
-            wake: installed.then_some(notify),
+            wake: installed.then_some(wake),
         }
     }
 
@@ -250,12 +393,12 @@ impl AsyncSender {
         &self,
         mut attempt: impl FnMut() -> Result<(), ConduitError>,
     ) -> Result<(), ConduitError> {
-        let deadline = Instant::now() + BACKPRESSURE_BUDGET;
+        let started = Instant::now();
 
         loop {
             match attempt() {
                 Err(ConduitError::Backpressure) => {
-                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    let Some(remaining) = BACKPRESSURE_BUDGET.checked_sub(started.elapsed()) else {
                         return Err(ConduitError::Backpressure);
                     };
 
@@ -268,10 +411,10 @@ impl AsyncSender {
 
     async fn wait_for_room(&self, remaining: Duration) {
         match &self.wake {
-            Some(notify) => {
-                let _ = tokio::time::timeout(remaining, notify.notified()).await;
+            Some(wake) => {
+                let _ = within(remaining, wake.wait()).await;
             }
-            None => tokio::time::sleep(FALLBACK_POLL).await,
+            None => Delay::new(FALLBACK_POLL).await,
         }
     }
 }
@@ -283,7 +426,7 @@ impl AsyncSender {
 /// never discards audio.
 pub struct AsyncReceiver {
     inner: Arc<Receiver>,
-    wake: Option<Arc<Notify>>,
+    wake: Option<Arc<Wake>>,
 }
 
 impl AsyncReceiver {
@@ -367,38 +510,38 @@ impl AsyncReceiver {
     }
 
     fn wrap(inner: Receiver) -> Self {
-        let notify = Arc::new(Notify::new());
-        let installed = inner.set_notifier(Arc::new(Wakeup(Arc::clone(&notify))));
+        let wake = Arc::new(Wake::new());
+        let installed = inner.set_notifier(Arc::clone(&wake) as Arc<dyn Notifier>);
 
         Self {
             inner: Arc::new(inner),
-            wake: installed.then_some(notify),
+            wake: installed.then_some(wake),
         }
     }
 
-    async fn wait_any(&self, timeout: Duration) -> Option<Event> {
+    async fn wait_any(&self, limit: Duration) -> Option<Event> {
         if let Some(event) = self.inner.source_try_recv() {
             return Some(event);
         }
 
         match &self.wake {
-            Some(notify) => {
+            Some(wake) => {
                 let arrived = async {
                     loop {
                         if let Some(event) = self.inner.source_try_recv() {
                             return Some(event);
                         }
 
-                        notify.notified().await;
+                        wake.wait().await;
                     }
                 };
 
-                tokio::time::timeout(timeout, arrived).await.ok().flatten()
+                within(limit, arrived).await.flatten()
             }
             None => {
                 let inner = Arc::clone(&self.inner);
 
-                tokio::task::spawn_blocking(move || inner.source_recv(timeout))
+                blocking(move || Ok(inner.source_recv(limit)))
                     .await
                     .ok()
                     .flatten()
@@ -407,7 +550,7 @@ impl AsyncReceiver {
     }
 
     async fn find<T>(&self, timeout: Duration, pick: impl Fn(&Event) -> Option<T>) -> Option<T> {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
 
         loop {
             let mut leftover = Vec::new();
@@ -431,7 +574,7 @@ impl AsyncReceiver {
                 return Some(value);
             }
 
-            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let remaining = timeout.checked_sub(started.elapsed())?;
 
             match self.wait_any(remaining).await {
                 Some(event) => match pick(&event) {
@@ -442,4 +585,10 @@ impl AsyncReceiver {
             }
         }
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

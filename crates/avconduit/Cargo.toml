@@ -12,16 +12,32 @@ avconduit-core.workspace = true
 avconduit-relay = { workspace = true, optional = true }
 avconduit-endpoint = { workspace = true, optional = true }
 log.workspace = true
+
+# Executor-agnostic machinery: a channel for the discovery stream, a shared
+# timer thread for timeouts, and none of them assume a particular runtime's
+# reactor or scheduler.
+async-channel = { version = "2", optional = true }
+futures-timer = { version = "3", optional = true }
+
+# The runtime crates themselves are only needed by the examples and tests; the
+# implementation below is written against `std` and its future traits alone. They
+# stay optional so a build that wants none of them does not pay for one.
 tokio = { workspace = true, optional = true }
+async-std = { version = "1", optional = true, features = ["attributes"] }
+smol = { version = "2", optional = true }
 
 [dev-dependencies]
+futures-timer = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [features]
 default = ["relay", "endpoint"]
 relay = ["dep:avconduit-relay"]
 endpoint = ["dep:avconduit-endpoint"]
-tokio = ["dep:tokio"]
+async = ["dep:async-channel", "dep:futures-timer"]
+tokio = ["async", "dep:tokio"]
+async-std = ["async", "dep:async-std"]
+smol = ["async", "dep:smol"]
 
 [[example]]
 name = "async_receive"

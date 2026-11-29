@@ -61,7 +61,7 @@ blocking loop and an async task.
 | Build | What you get |
 |---|---|
 | default (`std`) | `Discovery`, `Sender`, `Receiver` — own threads, never blocking the caller |
-| `tokio` feature | `AsyncDiscovery`, `AsyncSender`, `AsyncReceiver` — the same objects behind futures |
+| `async` feature (`tokio`, `async-std` or `smol` for a runtime) | `AsyncDiscovery`, `AsyncSender`, `AsyncReceiver` — the same objects behind futures, on any executor |
 | `avconduit-core` with `--no-default-features` | `no_std` + `alloc` types, for an embedded host to build on |
 
 ```rust
@@ -78,7 +78,9 @@ let frame = receiver.recv_video(Duration::from_millis(500)).await;
 The async wrappers do not poll. A transport that can wake a waiter says so, the
 wrapper hands it a `Notifier`, and the transport calls it from its own thread the
 moment an event is ready — so a receiver parked on a quiet source costs nothing.
-A transport that cannot is handled by `tokio`'s blocking pool instead. Bare-metal
+A transport that cannot is handled by running the blocking call on a thread of its
+own instead. The wrappers name no executor, so the same types run on `tokio`,
+`async-std`, `smol` or anything else that polls `std` futures. Bare-metal
 (`embassy`) is not supported today; [`docs/async.md`](docs/async.md) states
 exactly what stands in the way and what is already in place.
 

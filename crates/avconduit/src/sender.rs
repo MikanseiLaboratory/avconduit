@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-#[cfg(feature = "tokio")]
+#[cfg(feature = "async")]
 use avconduit_core::Notifier;
 use avconduit_core::{
     AudioFrame, ConduitError, EncodedFrame, Kinds, MediaSink, Metadata, SenderConfig, Statistics,
@@ -72,7 +72,7 @@ impl Sender {
     }
 
     /// Registers the wakeup a transport calls when a full send queue has room.
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "async")]
     pub(crate) fn set_notifier(&self, notifier: Arc<dyn Notifier>) -> bool {
         if self.sink.supports_notifier() {
             self.sink.set_notifier(notifier);

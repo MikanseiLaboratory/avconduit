@@ -10,7 +10,7 @@ cannot fork between them.
 |---|---|---|
 | `avconduit-core` | none | `no_std` + an allocator; no thread, no socket, no clock |
 | `avconduit-net`, `avconduit-relay`, `avconduit-endpoint` | `std` | threads and blocking sockets |
-| `avconduit` | `std` | plus, with the `tokio` feature, task wakeups |
+| `avconduit` | `std` | plus, with the `async` feature, task wakeups on any executor |
 
 ### Blocking (`std`)
 
@@ -18,11 +18,26 @@ The default. Every transport runs its own threads; `recv` waits with a timeout,
 `sends` never block the caller. This is the shape the design was drawn for, and
 it is what the transports implement.
 
-### `tokio`
+### Any executor: `async`, `tokio`, `async-std`, `smol`
+
+The wrappers are written against `std::future` and `std::task::Waker`, not
+against a particular runtime. The same `AsyncDiscovery`, `AsyncSender` and
+`AsyncReceiver` run under `tokio`, `async-std`, `smol`, or any other executor
+that polls `std` futures; the type names and method signatures do not change
+with the runtime.
+
+`async` is the implementation and the two small pieces it needs. The three
+runtime features are conveniences that enable `async` and also make the
+matching crate available, which is what the examples and the tests use:
 
 ```toml
-avconduit = { path = "…", features = ["tokio"] } # or "relay", "endpoint", "tokio"
+avconduit = { path = "…", features = ["async"] }      # the wrappers, runtime-agnostic
+avconduit = { path = "…", features = ["tokio"] }      # plus the tokio crate
+avconduit = { path = "…", features = ["async-std"] }  # plus the async-std crate
+avconduit = { path = "…", features = ["smol"] }       # plus the smol crate
 ```
+
+An existing user of the `tokio` feature needs no change.
 
 ```rust
 use avconduit::{AsyncDiscovery, AsyncReceiver, DiscoveryConfig, ReceiverConfig};
@@ -40,19 +55,38 @@ if let Some(source) = discovery.sources().into_iter().find(|s| s.has_video()) {
 }
 ```
 
-How it stays cheap: the wrappers do not poll. A transport that can wake a waiter
-reports `supports_notifier()`, the wrapper hands it a `Notifier`, and the
-transport calls it from its own thread the moment an event is ready or a full
-send queue has room. `tokio::sync::Notify` turns that into a task wake, so a
-receiver parked on a quiet source consumes nothing.
+#### How a wakeup works
+
+The wrappers never poll. A transport that can wake a waiter reports
+`supports_notifier()`, the wrapper hands it a `Notifier`, and the transport
+calls it from its own thread the moment an event is ready or a full send queue
+has room. The `Notifier` implementation keeps a *notification flag* and the
+waiting tasks' `Waker`s under one mutex. `notify()` sets the flag and wakes
+every parked task; the waiter checks its queue and then parks by registering its
+waker. Because both sides take the same lock, a notification that lands between
+"check" and "park" is never lost: the waiter either sees the flag on its next
+poll and checks again, or it registered first and is woken. There is no spin and
+no polling interval, so a receiver parked on a quiet source costs nothing.
 
 A transport that cannot wake a waiter still works: the wrapper falls back to
-running the blocking call on `tokio`'s blocking pool. That costs a thread hop per
+running the blocking call on a thread of its own. That costs a thread hop per
 call, which is why the transports are expected to implement the notifier.
 
-Blocking work that is not on the media path — opening a session, sweeping for
-sources — goes through `spawn_blocking` unconditionally, so a synchronous
-discovery library never stalls a worker thread.
+#### How a timeout works
+
+Timeouts use the executor-agnostic timer from `futures-timer`, which sleeps on a
+thread it owns and wakes the task waiting on it. `AsyncReceiver::recv`, the
+typed receive helpers and the backpressure wait race their data future against
+that timer, so a quiet source or a wedged send queue becomes a returned value
+instead of a hang. No clock is read in a loop.
+
+#### Blocking work
+
+Work that is not on the media path — opening a session, sweeping for sources,
+and the no-notifier fallback — runs on a plain `std::thread` started for that
+call, and its result comes back over a one-slot channel. A panic inside that
+thread closes the channel and is reported as `ConduitError::Transport` rather
+than poisoning the executor.
 
 Backpressure is the one place where sync and async differ in meaning, and it is
 deliberate:
@@ -69,9 +103,11 @@ Not supported today, and this is what stands in the way:
 1. **The transports are `std`.** They use `std::net`/`socket2` and one thread per
    source. A bare-metal build needs a different socket layer (`smoltcp`,
    `edge-net`) and a different scheduling story.
-2. **The async wrappers name `tokio`.** They use `tokio::sync::Notify` and
-   `tokio::time`. An `embassy` build would need either a second set of wrappers
-   or a small `Waiter` trait the wrappers are generic over.
+2. **The async wrappers are `std`-based too.** They use `std::thread` for
+   blocking work, `std::time`-backed timers and a channel; none of those is
+   available on bare metal. The wrappers name no executor, but they do name
+   `std`. An `embassy` build would need a second set of wrappers or a small
+   `Waiter`/timer trait the wrappers are generic over.
 3. **Allocation.** Frames are `Arc<[u8]>`. That requires an allocator and
    atomics; most embedded targets have the former but not always the latter.
 4. **Discovery.** The mDNS wrapper is `std`-only by construction. A bare-metal
@@ -90,4 +126,4 @@ What is already in place, and why the path is not blocked:
 
 The recommended order if embedded becomes a requirement: extract a socket trait
 from `avconduit-net`, implement it over `edge-net` for a `no_std` build, then add an
-`embassy` feature with wrappers that reuse `Notifier` instead of `Notify`.
+`embassy` feature with wrappers that reuse `Notifier` instead of a `Waker`.

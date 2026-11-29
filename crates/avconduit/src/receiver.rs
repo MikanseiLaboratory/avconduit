@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "tokio")]
+#[cfg(feature = "async")]
 use avconduit_core::Notifier;
 use avconduit_core::{
     AudioFrame, ConduitError, Event, MediaSource, PeerInfo, ReceiverConfig, SourceId, Statistics,
@@ -178,7 +178,7 @@ impl Receiver {
     }
 
     /// Registers the wakeup a transport calls when an event is ready.
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "async")]
     pub(crate) fn set_notifier(&self, notifier: Arc<dyn Notifier>) -> bool {
         if self.source.supports_notifier() {
             self.source.set_notifier(notifier);
@@ -190,25 +190,25 @@ impl Receiver {
     }
 
     /// Takes an event the caller held back while asking for another kind.
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "async")]
     pub(crate) fn take_deferred(&self) -> Option<Event> {
         self.pop_deferred()
     }
 
     /// Holds an event back for the next call.
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "async")]
     pub(crate) fn defer(&self, event: Event) {
         self.push_deferred(event);
     }
 
     /// Asks the transport directly, ignoring anything held back.
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "async")]
     pub(crate) fn source_try_recv(&self) -> Option<Event> {
         self.source.try_recv()
     }
 
     /// Waits on the transport directly, ignoring anything held back.
-    #[cfg(feature = "tokio")]
+    #[cfg(feature = "async")]
     pub(crate) fn source_recv(&self, timeout: Duration) -> Option<Event> {
         self.source.recv(timeout)
     }

@@ -43,10 +43,10 @@ mod receiver;
 mod registry;
 mod sender;
 
-#[cfg(feature = "tokio")]
+#[cfg(feature = "async")]
 mod asynchronous;
 
-#[cfg(feature = "tokio")]
+#[cfg(feature = "async")]
 pub use asynchronous::{AsyncDiscovery, AsyncReceiver, AsyncSender};
 
 pub use avconduit_core::{
