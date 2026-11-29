@@ -1,0 +1,77 @@
+# How each claim is checked
+
+Every state in [`scope.md`](scope.md) is one of four things, and this page says which:
+
+- **a test in this repository**, named below, that fails if the claim stops being true;
+- **a check job in CI**, on both platforms;
+- **an external run against a real peer**, recorded with its numbers, that this
+  repository cannot repeat on its own;
+- **nothing yet**, which is written down rather than implied.
+
+## In this repository
+
+| Claim | What proves it |
+|---|---|
+| A session carries a picture end to end | `session::tests::loopback_sends_and_receives_one_mid_grey_picture` |
+| Audio travels with the picture | `session::tests::loopback_carries_audio_alongside_the_picture` |
+| The block-scaled audio format is followed, silent channels included | `session::audio::tests::*` |
+| A metadata document reaches the caller | `session::tests::loopback_carries_a_metadata_document` |
+| The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
+| A caller-encoded picture crosses unchanged | `session::tests::loopback_carries_a_compressed_picture` |
+| A received compressed picture is relayed without decoding | `tests/forward.rs::a_compressed_picture_crosses_a_relay_unchanged` |
+| Frames can be queued and are confirmed on the wire | `tests/queued.rs::queued_frames_are_confirmed_and_delivered` |
+| Several receivers are served at once | `session::tests::two_receivers_receive_the_same_picture` |
+| The per-address limit is enforced | `session::tests::the_seventeenth_receiver_from_one_address_is_closed` |
+| One receiver leaving does not stop the others | `session::tests::a_source_keeps_serving_after_one_receiver_leaves` |
+| Tally is combined and echoed to every receiver | `session::tests::tally_is_the_or_across_receivers_and_echoed_to_all` |
+| A receiver rejoins a source that comes back | `session::tests::a_receiver_reconnects_when_the_source_returns` |
+| A clean end is reported as such | `session::tests::a_closed_source_is_reported_as_a_clean_end` |
+| The vector colour path is the scalar path | `color::planar_tests::the_vector_path_matches_the_scalar_path` |
+| Arbitrary bytes never panic a parser | `properties` in the transport and core crates, and `fuzz_corpus` |
+| Audio converts between float and 16-bit without wrapping | `frame::tests::audio_*` |
+| The same async API runs on any executor | `tests/runtimes.rs`, one scenario under three runtimes |
+
+Run them all with `cargo test --workspace --all-features`. The async scenario needs one
+of the runtime features; CI runs the whole matrix.
+
+## In CI
+
+`.github/workflows/ci.yml` runs, on Windows and Linux: formatting, clippy with
+`-D warnings`, a build with and without every feature, the tests with and without every
+feature, the `no_std` core, the name guard, and rustdoc with `-D warnings`.
+
+Coverage-guided fuzzing needs a sanitizer runtime that the Windows toolchain does not
+provide, so it runs on Linux only. It found a bug in its own harness the first time it
+ran, which is the reason it is worth having.
+
+## Against a real peer
+
+`interop/` is a separate workspace because it needs a proprietary runtime that cannot be
+shipped or required by the library's own build. It drives the peer's bindings in both
+directions — the peer finds our source by name and decodes our picture and audio, and we
+decode theirs — and every test reports a loud skip when the runtime is absent, so a
+machine without it cannot mistake a skip for a pass.
+
+Beyond that, a three-way matrix was run by hand on one machine: each of three
+implementations as sender against each as receiver, nine cells, all carrying a picture.
+The cells that pair this library with the reference implementation were run through the
+address-direct path, because that implementation's own browse could not see peers on
+that host (its announcements were resolvable by the peer's finder, which is how the
+cells were checked). Those nine cells are **not** part of CI: two of the three
+implementations are not redistributable. What is repeatable in this repository is the
+`interop/` pair above.
+
+## Not verified
+
+- Anything about hardware capture: no capture fixtures are committed, so the
+  "capture regression" row of `scope.md` is honest about being empty.
+- The extended feature set's monitor and trust roles: the documents describe them and
+  they are not implemented.
+- Long-run behaviour: no soak test has been run for hours, so the memory and
+  connection-leak claims rest on the code's shape rather than on measurement.
+
+## Keeping this honest
+
+The rule this page exists to enforce: a claim is either named here with the test that
+proves it, or marked as not verified. A green local run is not evidence on its own —
+CI is what makes it one, and the last green run is the one worth quoting.
