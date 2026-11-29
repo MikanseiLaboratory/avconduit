@@ -126,6 +126,10 @@ implementations are not redistributable. What is repeatable in this repository i
 
 ## Not verified
 
+- The trust handshake that shares the discovery server's port: the documents here say it
+  is described elsewhere (discovery.md §7 item 10) and do not contain it, so nothing here
+  implements it and nothing here pretends to.
+
 - Anything about hardware capture: the harness
   (`tests/captures.rs::every_capture_decodes_to_its_reference_picture`, with the
   conventions in `fixtures/captures/README.md`) now runs on two checked-in
