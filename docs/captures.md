@@ -50,11 +50,18 @@ Notes:
 ## Where they go
 
 ```
-fixtures/captures/<scenario>/
+fixtures/scenarios/<scenario>/
   capture.pcapng      # the capture, kept as small as the scenario allows
   notes.md            # peer name and version, OS, interface, what was clicked, what was on screen
   packets.json        # generated, see below
 ```
+
+Whole-scenario captures live here, not in `fixtures/captures/`. That directory is for
+**single-picture regression fixtures** with a different and much smaller shape — one
+container, one expected line, one reference image — which is what
+`crates/avconduit-relay/tests/captures.rs` walks and checks; see
+[`fixtures/captures/README.md`](../fixtures/captures/README.md). The two are kept apart on
+purpose: a scenario is a story to read, a fixture is a number that must not move.
 
 `notes.md` is not optional. A capture without knowing which peer produced it
 cannot settle an open question, and a capture whose peer version is unknown
