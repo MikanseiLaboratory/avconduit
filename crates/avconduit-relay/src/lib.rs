@@ -131,6 +131,10 @@ impl MediaSink for Announced {
         self.sender.send_audio(frame)
     }
 
+    fn send_lossless_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError> {
+        self.sender.send_lossless_audio(frame)
+    }
+
     fn set_metadata(&self, metadata: &Metadata) -> Result<(), ConduitError> {
         self.sender.set_metadata(metadata)
     }

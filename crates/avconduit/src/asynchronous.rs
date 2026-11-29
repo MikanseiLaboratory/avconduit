@@ -374,6 +374,20 @@ impl AsyncSender {
         self.retry(|| self.inner.send_audio(frame.clone())).await
     }
 
+    /// Offers a block of audio in the lossless float payload, waiting for room when
+    /// the network is behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Backpressure`] when room does not appear within a few
+    /// seconds, [`ConduitError::Unsupported`] when this transport cannot carry the
+    /// lossless payload, and [`ConduitError::Invalid`] when the geometry breaks the
+    /// protocol's bounds.
+    pub async fn send_lossless_audio(&self, frame: AudioFrame) -> Result<(), ConduitError> {
+        self.retry(|| self.inner.send_lossless_audio(frame.clone()))
+            .await
+    }
+
     /// Publishes metadata such as titles and tally.
     ///
     /// # Errors

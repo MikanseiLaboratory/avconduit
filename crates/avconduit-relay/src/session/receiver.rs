@@ -707,7 +707,7 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
 }
 
 /// Turns one audio container into an [`Event::Audio`] or an [`Event::EncodedAudio`]
-/// (`audio.md` §3.2, §3.3).
+/// (`audio.md` §3.2, §3.3, §3.4).
 fn handle_audio(frame: Frame, shared: &Shared) {
     let header = match audio::AudioHeader::parse(&frame.extension) {
         Ok(header) => header,
@@ -731,45 +731,32 @@ fn handle_audio(frame: Frame, shared: &Shared) {
 
     match codec {
         AudioCodec::BlockScaled => {
-            let floats = match audio::decode_block_scaled(
+            match audio::decode_block_scaled(
                 &frame.payload,
                 header.channels as usize,
                 header.samples as usize,
             ) {
-                Ok(floats) => floats,
+                Ok(floats) => deliver_audio(&header, floats, shared),
                 Err(error) => {
                     log::warn!("ignoring an audio block the decoder rejected: {error}");
                     shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
-
-                    return;
                 }
-            };
-
-            let block = match audio::floats_to_frame(floats, header.channels, header.rate) {
-                Ok(block) => block,
+            }
+        }
+        AudioCodec::Float => {
+            // The lossless payload of §3.4: every sample comes back exactly as it
+            // was sent, `-0.0` and NaN included. A payload whose length disagrees
+            // with its own bitmap is refused here and counted as dropped.
+            match audio::decode_lossless(
+                &frame.payload,
+                header.channels as usize,
+                header.samples as usize,
+            ) {
+                Ok(floats) => deliver_audio(&header, floats, shared),
                 Err(error) => {
-                    log::warn!("ignoring an audio block that cannot be wrapped: {error}");
+                    log::warn!("ignoring a lossless audio block the decoder rejected: {error}");
                     shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
-
-                    return;
                 }
-            };
-
-            // A zero stamp means the source did not put this block on the clock. Reporting
-            // it as 1970 would make a synchroniser treat the block as decades old and
-            // discard it, so an unstamped block is reported as "unknown" instead.
-            let block = match wire_time(header.timestamp) {
-                Some(pts) => block.with_pts(pts),
-                None => block,
-            };
-
-            shared.audio_frames.fetch_add(1, Ordering::Relaxed);
-            shared
-                .audio_bytes
-                .fetch_add(block.data().len() as u64, Ordering::Relaxed);
-
-            if push_event(shared, Event::Audio(block)) {
-                shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
         AudioCodec::Aac => {
@@ -797,10 +784,39 @@ fn handle_audio(frame: Frame, shared: &Shared) {
                 shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        AudioCodec::Float => {
-            log::debug!("ignoring an audio block in a format this build does not decode");
+    }
+}
+
+/// Wraps decoded floats as an [`Event::Audio`] and offers it to the caller.
+///
+/// Both float payloads of §3.3 and §3.4 deliver through here, so a caller sees one
+/// shape whether the source sent the block-scaled or the lossless format.
+fn deliver_audio(header: &audio::AudioHeader, floats: Vec<f32>, shared: &Shared) {
+    let block = match audio::floats_to_frame(floats, header.channels, header.rate) {
+        Ok(block) => block,
+        Err(error) => {
+            log::warn!("ignoring an audio block that cannot be wrapped: {error}");
             shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return;
         }
+    };
+
+    // A zero stamp means the source did not put this block on the clock. Reporting
+    // it as 1970 would make a synchroniser treat the block as decades old and
+    // discard it, so an unstamped block is reported as "unknown" instead.
+    let block = match wire_time(header.timestamp) {
+        Some(pts) => block.with_pts(pts),
+        None => block,
+    };
+
+    shared.audio_frames.fetch_add(1, Ordering::Relaxed);
+    shared
+        .audio_bytes
+        .fetch_add(block.data().len() as u64, Ordering::Relaxed);
+
+    if push_event(shared, Event::Audio(block)) {
+        shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1097,8 +1113,47 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::wire_time;
+    use super::*;
     use std::time::Duration;
+
+    /// A receiver's shared state, with no socket and no reading thread.
+    fn detached() -> Shared {
+        Shared {
+            writer: Mutex::new(None),
+            events: Queue::new(EVENT_QUEUE),
+            closed: AtomicBool::new(false),
+            peer: Mutex::new(Peer::default()),
+            requested_quality: Mutex::new(StreamQuality::Full),
+            last_header: Mutex::new(None),
+            video_frames: AtomicU64::new(0),
+            video_bytes: AtomicU64::new(0),
+            video_dropped: AtomicU64::new(0),
+            audio_frames: AtomicU64::new(0),
+            audio_bytes: AtomicU64::new(0),
+            audio_dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// One audio container carrying `header` and `payload`.
+    fn audio_frame(header: &audio::AudioHeader, payload: Vec<u8>) -> Frame {
+        Frame {
+            kind: Kind::Audio,
+            version: 0,
+            extension: header.encode(),
+            payload,
+        }
+    }
+
+    /// The samples of `block` as their wire bit patterns.
+    fn bits(block: &avconduit_core::AudioFrame) -> Vec<u32> {
+        block
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_le_bytes(*bytes))
+            .collect()
+    }
 
     #[test]
     fn a_zero_wire_timestamp_is_unknown_not_1970() {
@@ -1107,5 +1162,66 @@ mod tests {
         assert_eq!(wire_time(0), None);
         assert_eq!(wire_time(-1), None);
         assert_eq!(wire_time(10_000_000), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_lossless_block_reaches_the_caller_bit_for_bit() {
+        let shared = detached();
+        let header = audio::AudioHeader {
+            fourcc: audio::FOURCC_IDF3,
+            timestamp: 10_000_000,
+            ..audio::AudioHeader::fowt(4, 2, 48_000)
+        };
+
+        // `-0.0` and a NaN have bit patterns of their own, so they must survive the
+        // wire exactly as they were handed in.
+        let floats = [
+            0.5f32,
+            -0.0,
+            f32::from_bits(0x7fc0_1234),
+            -1.5,
+            0.25,
+            -0.0,
+            -0.0,
+            -0.0,
+        ];
+        let payload = audio::encode_lossless(&floats, 2, 4).expect("encode");
+
+        handle_audio(audio_frame(&header, payload), &shared);
+
+        assert_eq!(shared.audio_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.audio_dropped.load(Ordering::Relaxed), 0);
+
+        match shared.events.try_pop() {
+            Some(Delivery::Event(Event::Audio(block))) => {
+                let sent: Vec<u32> = floats.iter().map(|sample| sample.to_bits()).collect();
+
+                assert_eq!(block.channels(), 2);
+                assert_eq!(block.samples(), 4);
+                assert_eq!(bits(&block), sent);
+                assert!(block.pts().is_some());
+            }
+            _ => panic!("the lossless block was not delivered as an audio event"),
+        }
+    }
+
+    #[test]
+    fn a_lossless_block_that_disagrees_with_its_bitmap_is_counted_as_dropped() {
+        let shared = detached();
+        let header = audio::AudioHeader {
+            fourcc: audio::FOURCC_IDF3,
+            ..audio::AudioHeader::fowt(4, 2, 48_000)
+        };
+
+        // The bitmap marks both channels present, but only one channel's samples
+        // follow, so the length is one channel short of what the bitmap claims.
+        let mut payload = vec![0b11u8, 0, 0, 0];
+        payload.extend_from_slice(&[0u8; 4 * 4]);
+
+        handle_audio(audio_frame(&header, payload), &shared);
+
+        assert_eq!(shared.audio_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.audio_dropped.load(Ordering::Relaxed), 1);
+        assert!(shared.events.is_empty());
     }
 }

@@ -158,6 +158,25 @@ pub trait MediaSink: Send + Sync {
     /// Offers a block of audio.
     fn send_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError>;
 
+    /// Offers a block of audio in the lossless float payload.
+    ///
+    /// Where [`MediaSink::send_audio`] quantises to 16 bits per sample, this carries
+    /// the samples exactly, `-0.0` and NaN included, so a caller that needs
+    /// bit-exactness across the wire can ask for it. A caller that never calls this
+    /// method sends exactly what it sends today.
+    ///
+    /// A transport that cannot carry the lossless payload reports
+    /// [`ConduitError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`MediaSink::send_audio`].
+    fn send_lossless_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError> {
+        let _ = frame;
+
+        Err(ConduitError::Unsupported("lossless audio"))
+    }
+
     /// Offers one compressed picture, already encoded by the caller.
     ///
     /// The transport wraps it as it is: nothing decodes or re-encodes it. A transport

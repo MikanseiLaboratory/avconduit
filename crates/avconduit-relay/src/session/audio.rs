@@ -1,19 +1,27 @@
 //! Audio carried alongside the picture on the same connection.
 //!
 //! See `docs/protocol/audio.md`: the extension header of §3.2, the block-scaled
-//! payload of §3.3 and the limits of §3.5.
+//! payload of §3.3, the lossless float payload of §3.4 and the limits of §3.5.
 //!
 //! The wire format is channel-interleaved after a per-channel scale factor. A
 //! silent channel is marked by a scale of exactly `+0.0` and then occupies no
 //! payload bytes at all, so a block's length depends on its content: a receiver
 //! must compute the expected length from the scales and reject anything else.
+//!
+//! The lossless payload follows the same shape for a different reason: an
+//! active-channel bitmap marks a channel present unless all its samples are exactly
+//! `+0.0`, and only present channels carry bytes. Its codec lives beside the header
+//! in [`crate::wire::audio`] and is re-exported here, so a caller reaches both codecs
+//! from this module.
 
 use avconduit_core::{AudioCodec, AudioFrame, ConduitError, SampleFormat};
 
 pub use crate::wire::audio::{
     AudioHeader, FIXED_LEN, FOURCC_AAC, FOURCC_FOWT, FOURCC_IDF3, MAX_CHANNELS, MAX_RATE,
-    MAX_SAMPLES, MAX_TOTAL, MIN_RATE,
+    MAX_SAMPLES, MAX_TOTAL, MIN_RATE, decode_lossless, encode_lossless,
 };
+
+use crate::wire::audio::check_geometry;
 
 /// The codec an extension header's tag selects, when this build knows it.
 pub fn codec_from_tag(tag: [u8; 4]) -> Option<AudioCodec> {
@@ -241,28 +249,6 @@ pub fn floats_to_frame(
     }
 
     AudioFrame::new(rate, channels, SampleFormat::F32, bytes.into())
-}
-
-fn check_geometry(channels: usize, samples: usize) -> Result<(), ConduitError> {
-    if channels == 0 || channels > MAX_CHANNELS as usize {
-        return Err(ConduitError::Invalid(
-            "audio channel count is outside the allowed range (audio.md §3.5)",
-        ));
-    }
-
-    if samples > MAX_SAMPLES as usize {
-        return Err(ConduitError::Invalid(
-            "audio block has more samples per channel than allowed (audio.md §3.5)",
-        ));
-    }
-
-    if channels * samples > MAX_TOTAL as usize {
-        return Err(ConduitError::Invalid(
-            "audio block has more samples in total than allowed (audio.md §3.5)",
-        ));
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

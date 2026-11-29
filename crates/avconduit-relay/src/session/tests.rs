@@ -253,6 +253,27 @@ fn send_audio_block(sender: &Sender, frame: &AudioFrame) {
     }
 }
 
+/// Offers one lossless audio block, waiting out the moment before any session has a
+/// path.
+fn send_lossless_block(sender: &Sender, frame: &AudioFrame) {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        match sender.send_lossless_audio(frame) {
+            Ok(()) => return,
+            Err(ConduitError::Backpressure) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never accepted the lossless audio block"
+                );
+
+                std::thread::sleep(POLL);
+            }
+            Err(error) => panic!("the source could not send lossless audio: {error}"),
+        }
+    }
+}
+
 /// Waits for the next compressed audio access unit, ignoring other events.
 fn next_encoded_audio(receiver: &Receiver) -> EncodedAudio {
     let deadline = Instant::now() + TIMEOUT;
@@ -564,6 +585,75 @@ fn loopback_carries_audio_alongside_the_picture() {
             pair[0]
         );
     }
+}
+
+/// A caller that asks for the lossless payload gets its samples back bit for bit.
+///
+/// The block-scaled payload of `audio.md` §3.3 is lossy, so this is the path a caller
+/// with a bit-exactness requirement takes: the tag in the header selects the lossless
+/// float payload of §3.4, and both sides agree on the bytes.
+#[test]
+fn loopback_carries_a_lossless_audio_block_bit_for_bit() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect(&target).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    // Three channels: a signal, a channel that is entirely `-0.0` (which is sent,
+    // unlike `+0.0`), and a truly silent channel that costs no sample bytes.
+    let samples = 24usize;
+    let mut data = Vec::with_capacity(samples * 12);
+
+    for frame in 0..samples {
+        let signal = if frame % 2 == 0 { 0.5f32 } else { -0.25f32 };
+
+        data.extend_from_slice(&signal.to_le_bytes());
+        data.extend_from_slice(&(-0.0f32).to_le_bytes());
+        data.extend_from_slice(&0.0f32.to_le_bytes());
+    }
+
+    // A NaN whose own bits are part of what has to survive the round trip.
+    data[0..4].copy_from_slice(&f32::from_bits(0x7fc0_1234).to_le_bytes());
+
+    let block = AudioFrame::new(48_000, 3, SampleFormat::F32, data.into()).expect("an audio block");
+    let sent: Vec<u32> = block
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect();
+
+    send_lossless_block(&sender, &block);
+
+    let received = next_audio(&receiver);
+
+    assert_eq!(received.rate(), 48_000);
+    assert_eq!(received.channels(), 3);
+    assert_eq!(received.samples(), samples);
+    assert_eq!(received.sample_format(), SampleFormat::F32);
+
+    let got: Vec<u32> = received
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect();
+
+    assert_eq!(
+        got, sent,
+        "the lossless block did not come back bit for bit"
+    );
+
+    // One block was written and one delivered; neither side lost anything.
+    let sent_stats = sender.statistics();
+    assert_eq!(sent_stats.audio.frames, 1);
+    assert_eq!(sent_stats.audio.dropped, 0);
+
+    let received_stats = receiver.statistics();
+    assert_eq!(received_stats.audio.frames, 1);
+    assert_eq!(received_stats.audio.dropped, 0);
 }
 
 /// Two receivers connect at the same time and a single picture reaches both.

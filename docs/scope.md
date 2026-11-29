@@ -34,6 +34,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Interlace | A field picture is accepted by a peer | header done, transport planned |
 | 10-bit and HDR signalling | Colour description sent and understood by a peer that supports it | planned |
 | Audio, float and 16-bit | Sample-accurate round trip, with channel count and rate | done (both directions, verified against a peer) |
+| Audio, lossless float payload | A caller can ask for the bit-exact float payload instead of the block-scaled one, and the samples cross the wire unchanged | done (`MediaSink::send_lossless_audio` and `Sender::send_lossless_audio` select the `audio.md` §3.4 payload through the header's tag; a channel of pure `+0.0` costs no sample bytes and everything else, `-0.0` and NaN included, comes back bit for bit; `wire::audio::tests::the_lossless_payload_round_trips_bit_for_bit`, `session::tests::loopback_carries_a_lossless_audio_block_bit_for_bit`) |
 | Per-frame metadata | A peer receives the XML we attach | done in-library; peer path open |
 | Connection metadata | A peer's connection metadata reaches us and ours reaches it | planned |
 | Tally aggregation | Tally from every receiver is combined and echoed | done |
@@ -50,7 +51,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Capability | Definition of done | State |
 |---|---|---|
 | Video | Pictures from every sender in the matrix decode to the right size and content | decoder done, transport in progress |
-| Audio | Blocks arrive with the right rate and channel count | done (peer to us verified) |
+| Audio | Blocks arrive with the right rate and channel count | done (peer to us verified; both float payloads decode to the same caller block — block-scaled and lossless — and a lossless payload whose length disagrees with its own bitmap is dropped and counted, `session::receiver::tests::a_lossless_block_that_disagrees_with_its_bitmap_is_counted_as_dropped`) |
 | Metadata | Per-frame XML reaches the caller | done in-library |
 | Tally to the source | The sender sees our tally | planned |
 | Frame sync | Video and audio are presented aligned, with a bounded queue and drop policy | done (a `SyncedReceiver` holds each picture for a target latency and pairs it with the audio at or before the next picture's timestamp; pictures and audio are each capped, and the oldest is dropped and counted; `tests/sync.rs`) |

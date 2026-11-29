@@ -21,6 +21,9 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | Pictures still come out when no audio is sent at all | `tests/sync.rs::pictures_come_out_even_with_no_audio_at_all` |
 | Compressed pictures and metadata pass through the synchroniser unpaired | `tests/sync.rs::compressed_pictures_and_metadata_pass_through_unpaired` |
 | The block-scaled audio format is followed, silent channels included | `session::audio::tests::*` |
+| The lossless float audio payload round trips bit for bit, `-0.0` and NaN included, and a silent channel costs no sample bytes | `wire::audio::tests::the_lossless_payload_round_trips_bit_for_bit`, `wire::audio::tests::the_bitmap_has_one_word_per_thirty_two_channels` |
+| A lossless payload whose length disagrees with its bitmap is refused, and the receiver counts it as dropped | `wire::audio::tests::a_lossless_payload_that_disagrees_with_its_bitmap_is_refused`, `session::receiver::tests::a_lossless_block_that_disagrees_with_its_bitmap_is_counted_as_dropped` |
+| A caller that asks for the lossless payload gets it back bit for bit through a session | `session::tests::loopback_carries_a_lossless_audio_block_bit_for_bit` |
 | The audio codec tags select the documented payload formats, the compressed tag included | `session::audio::tests::codec_tags_are_the_documented_ones` |
 | A metadata document reaches the caller | `session::tests::loopback_carries_a_metadata_document` |
 | The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |

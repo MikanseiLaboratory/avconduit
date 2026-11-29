@@ -118,6 +118,23 @@ impl Sender {
         self.sink.send_audio(&frame)
     }
 
+    /// Offers a block of audio in the lossless float payload.
+    ///
+    /// The samples cross the wire exactly, `-0.0` and NaN included, so a caller that
+    /// needs bit-exactness gets it. A caller that never calls this method keeps
+    /// sending the standard block-scaled payload through
+    /// [`Sender::send_audio`], which is lossy by design.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when this transport cannot carry the
+    /// lossless payload, [`ConduitError::Invalid`] when the geometry breaks the
+    /// protocol's bounds, and [`ConduitError::Backpressure`] when the network is
+    /// behind.
+    pub fn send_lossless_audio(&self, frame: AudioFrame) -> Result<(), ConduitError> {
+        self.sink.send_lossless_audio(&frame)
+    }
+
     /// Offers a compressed picture the caller has already encoded.
     ///
     /// The transport wraps it as it is: nothing decodes or re-encodes it, so a caller

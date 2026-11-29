@@ -3,10 +3,16 @@
 //! See `docs/protocol/audio.md` §3.2 and §3.5. The codec tag in this header, not
 //! anything in the payload, selects the format of the bytes that follow; the
 //! compressed tag is a four-byte code rather than printable text.
+//!
+//! The lossless float payload of §3.4 is encoded and decoded here, beside the header
+//! whose tag selects it: its bitmap is a protocol layout, like the header itself.
+//! The block-scaled payload of §3.3 lives in
+//! [`session::audio`](crate::session::audio), which re-exports these two functions so
+//! that both codecs are reachable from one place.
 
 use avconduit_core::ConduitError;
 
-use super::{read_i64, read_u32};
+use super::{read_f32, read_i64, read_u32};
 
 /// Length of the fixed part of the audio extension header (§3.2).
 pub const FIXED_LEN: usize = 32;
@@ -161,5 +167,274 @@ impl AudioHeader {
         }
 
         Ok(())
+    }
+}
+
+/// Bits in one word of the active-channel bitmap (§3.4).
+const BITMAP_BITS: usize = 32;
+
+/// Rejects a geometry the codecs must not allocate for (`audio.md` §3.5).
+///
+/// Every audio block is bounded by these limits, whichever payload its tag selects,
+/// so the block-scaled codec and the lossless one share the check.
+pub(crate) fn check_geometry(channels: usize, samples: usize) -> Result<(), ConduitError> {
+    if channels == 0 || channels > MAX_CHANNELS as usize {
+        return Err(ConduitError::Invalid(
+            "audio channel count is outside the allowed range (audio.md §3.5)",
+        ));
+    }
+
+    if samples > MAX_SAMPLES as usize {
+        return Err(ConduitError::Invalid(
+            "audio block has more samples per channel than allowed (audio.md §3.5)",
+        ));
+    }
+
+    // Each factor is within its own limit above, so the product cannot overflow a
+    // 32-bit `usize` before it is compared.
+    if channels * samples > MAX_TOTAL as usize {
+        return Err(ConduitError::Invalid(
+            "audio block has more samples in total than allowed (audio.md §3.5)",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Encodes interleaved float samples as the lossless payload (`audio.md` §3.4).
+///
+/// `interleaved` holds `channels` samples per frame, frame after frame. The payload
+/// is:
+///
+/// 1. `W = ceil(channels / 32)` little-endian 32-bit bitmap words, in which bit
+///    `c % 32` of word `c / 32` says that channel `c` is present;
+/// 2. every present channel's samples as little-endian 32-bit floats, channel after
+///    channel, each channel written in full.
+///
+/// A channel is present unless **every** one of its samples is exactly `+0.0`.
+/// `-0.0` and NaN have bit patterns other than zero, so they are present and are
+/// written unchanged — which is what makes the round trip bit-exact. A silent
+/// channel therefore costs no sample bytes, and the payload length is
+/// `4·W + 4·P·samples` for `P` present channels.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] when the geometry breaks §3.5 or the buffer does
+/// not hold `channels × samples` values.
+pub fn encode_lossless(
+    interleaved: &[f32],
+    channels: usize,
+    samples: usize,
+) -> Result<Vec<u8>, ConduitError> {
+    check_geometry(channels, samples)?;
+
+    let expected = channels
+        .checked_mul(samples)
+        .ok_or(ConduitError::Invalid("audio block size overflows"))?;
+
+    if interleaved.len() != expected {
+        return Err(ConduitError::Invalid(
+            "audio block length does not match its geometry",
+        ));
+    }
+
+    let words = channels.div_ceil(BITMAP_BITS);
+    let mut bitmap = vec![0u32; words];
+
+    for channel in 0..channels {
+        // Exactly `+0.0` is silent; `-0.0` and every NaN are sent (§3.4).
+        let present =
+            (0..samples).any(|frame| interleaved[frame * channels + channel].to_bits() != 0);
+
+        if present {
+            bitmap[channel / BITMAP_BITS] |= 1u32 << (channel % BITMAP_BITS);
+        }
+    }
+
+    let present: Vec<usize> = (0..channels)
+        .filter(|channel| bitmap[channel / BITMAP_BITS] & (1u32 << (channel % BITMAP_BITS)) != 0)
+        .collect();
+
+    let mut out = Vec::with_capacity(4 * words + 4 * present.len() * samples);
+
+    for word in &bitmap {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+
+    for channel in &present {
+        for frame in 0..samples {
+            out.extend_from_slice(&interleaved[frame * channels + channel].to_le_bytes());
+        }
+    }
+
+    Ok(out)
+}
+
+/// Decodes the lossless payload back to interleaved float samples (`audio.md` §3.4).
+///
+/// A channel the bitmap leaves out comes back as `+0.0`; every channel it marks
+/// present is read verbatim, so its samples — `-0.0` and NaN included — are the ones
+/// the encoder was given.
+///
+/// The payload length must be exactly `4·W + 4·P·samples` for its own bitmap: the
+/// length is content-defined, so a payload that does not match its bitmap is refused
+/// rather than guessed at. Bits of the last word above channel `channels - 1` name no
+/// channel and are ignored.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] when the geometry breaks §3.5, the payload is
+/// shorter than its bitmap, or its length does not match the bitmap.
+pub fn decode_lossless(
+    payload: &[u8],
+    channels: usize,
+    samples: usize,
+) -> Result<Vec<f32>, ConduitError> {
+    check_geometry(channels, samples)?;
+
+    let words = channels.div_ceil(BITMAP_BITS);
+    let bitmap_bytes = words
+        .checked_mul(4)
+        .ok_or(ConduitError::Invalid("audio bitmap size overflows"))?;
+
+    if payload.len() < bitmap_bytes {
+        return Err(ConduitError::Invalid(
+            "audio payload is shorter than its active-channel bitmap (audio.md §3.4)",
+        ));
+    }
+
+    let mut present = Vec::with_capacity(channels);
+
+    for channel in 0..channels {
+        let word = read_u32(payload, (channel / BITMAP_BITS) * 4);
+
+        if word & (1u32 << (channel % BITMAP_BITS)) != 0 {
+            present.push(channel);
+        }
+    }
+
+    let expected = bitmap_bytes
+        .checked_add(
+            present
+                .len()
+                .checked_mul(samples)
+                .and_then(|count| count.checked_mul(4))
+                .ok_or(ConduitError::Invalid("audio payload size overflows"))?,
+        )
+        .ok_or(ConduitError::Invalid("audio payload size overflows"))?;
+
+    if payload.len() != expected {
+        return Err(ConduitError::Invalid(
+            "audio payload length does not match its active-channel bitmap (audio.md §3.4)",
+        ));
+    }
+
+    let mut out = vec![0f32; channels * samples];
+    let mut at = bitmap_bytes;
+
+    for channel in &present {
+        for frame in 0..samples {
+            out[frame * channels + channel] = read_f32(payload, at);
+            at += 4;
+        }
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The samples of `floats` as their wire bit patterns.
+    ///
+    /// IEEE equality cannot tell `-0.0` from `+0.0` and never equates a NaN with
+    /// itself, so a bit-exact claim has to compare the patterns.
+    fn bits(floats: &[f32]) -> Vec<u32> {
+        floats.iter().map(|sample| sample.to_bits()).collect()
+    }
+
+    #[test]
+    fn the_lossless_payload_round_trips_bit_for_bit() {
+        let channels = 3;
+        let samples = 16;
+        let mut floats = Vec::with_capacity(channels * samples);
+
+        for frame in 0..samples {
+            // A signal of alternating sign, with a NaN where it can be sent.
+            floats.push(if frame % 2 == 0 { 0.5 } else { -0.25 });
+            // `-0.0` has a bit pattern, so it is present and must come back as itself.
+            floats.push(-0.0);
+            // The silent channel: all `+0.0`, so it costs no sample bytes at all.
+            floats.push(0.0);
+        }
+
+        floats[0] = f32::from_bits(0x7fc0_1234);
+
+        let payload = encode_lossless(&floats, channels, samples).expect("encode");
+
+        // One bitmap word, and two present channels' samples: the silent third
+        // channel is one bit in the bitmap and costs nothing else.
+        assert_eq!(payload.len(), 4 + 4 * 2 * samples);
+        assert_eq!(read_u32(&payload, 0), 0b011);
+
+        let back = decode_lossless(&payload, channels, samples).expect("decode");
+
+        assert_eq!(bits(&back), bits(&floats));
+        assert_eq!(back[2].to_bits(), 0);
+    }
+
+    #[test]
+    fn a_lossless_payload_that_disagrees_with_its_bitmap_is_refused() {
+        let channels = 2;
+        let samples = 8;
+        let floats: Vec<f32> = (0..channels * samples)
+            .map(|index| index as f32 / 8.0)
+            .collect();
+
+        let payload = encode_lossless(&floats, channels, samples).expect("encode");
+
+        assert_eq!(payload.len(), 4 + 4 * channels * samples);
+        assert!(decode_lossless(&payload, channels, samples).is_ok());
+
+        // The same bytes under a bitmap that marks only one channel present: the
+        // payload is one channel too long for what its bitmap claims.
+        let mut one_present = payload.clone();
+        one_present[0] = 0b01;
+
+        assert!(decode_lossless(&one_present, channels, samples).is_err());
+
+        // A bitmap that marks both present but carries one sample fewer.
+        assert!(decode_lossless(&payload[..payload.len() - 4], channels, samples).is_err());
+
+        // A payload shorter than the bitmap itself.
+        assert!(decode_lossless(&payload[..3], channels, samples).is_err());
+    }
+
+    #[test]
+    fn the_bitmap_has_one_word_per_thirty_two_channels() {
+        let channels = 33;
+        let samples = 1;
+        let mut floats = vec![0.0f32; channels * samples];
+
+        // Only channel 32 carries a sample, which puts it in the second word.
+        floats[32] = 0.75;
+
+        let payload = encode_lossless(&floats, channels, samples).expect("encode");
+
+        assert_eq!(payload.len(), 8 + 4);
+        assert_eq!(read_u32(&payload, 0), 0);
+        assert_eq!(read_u32(&payload, 4), 1);
+
+        let back = decode_lossless(&payload, channels, samples).expect("decode");
+
+        assert_eq!(back[32].to_bits(), 0.75f32.to_bits());
+        assert!(back[..32].iter().all(|sample| sample.to_bits() == 0));
+    }
+
+    #[test]
+    fn a_lossless_block_outside_the_limits_is_refused() {
+        assert!(encode_lossless(&[], 0, 1).is_err());
+        assert!(decode_lossless(&[0, 0, 0, 0], 0, 1).is_err());
     }
 }

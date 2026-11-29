@@ -37,8 +37,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, MediaSink, Metadata, Statistics,
-    StreamQuality, StreamStats, VideoFrame,
+    AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, MediaSink, Metadata,
+    Statistics, StreamQuality, StreamStats, VideoFrame,
 };
 
 use super::audio;
@@ -511,6 +511,94 @@ impl Shared {
     }
 }
 
+impl Sender {
+    /// Encodes one audio block in the payload `codec` selects and writes it to every
+    /// session that has built the media path.
+    ///
+    /// The block-scaled payload of `audio.md` §3.3 is the default; the lossless float
+    /// payload of §3.4 is written when the caller asks for it. Only the tag in the
+    /// extension header and the payload bytes differ, so the two paths share
+    /// everything else.
+    fn write_audio_block(&self, frame: &AudioFrame, codec: AudioCodec) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        let _sending = lock(&self.shared.media);
+        let sessions = self.shared.active_sessions();
+
+        if sessions.is_empty() {
+            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return Err(ConduitError::Backpressure);
+        }
+
+        let floats = audio::frame_to_floats(frame)?;
+        let channels = usize::from(frame.channels());
+        let samples = frame.samples();
+        let payload = match codec {
+            AudioCodec::BlockScaled => audio::encode_block_scaled(&floats, channels, samples)?,
+            AudioCodec::Float => audio::encode_lossless(&floats, channels, samples)?,
+            // A compressed access unit is the caller's own bytes and has its own path
+            // (`send_encoded_audio`); nothing here may encode it as float samples.
+            AudioCodec::Aac => {
+                return Err(ConduitError::Unsupported(
+                    "a compressed access unit as a float block",
+                ));
+            }
+        };
+        // The header carries the block's place on the clock: the reference source puts
+        // the frame's timecode and timestamp here, and a peer pairs audio to video by
+        // them. All-zeroes reads as epoch-old audio, which a receiver discards as stale
+        // rather than playing.
+        let now = wall_clock();
+        let header = audio::AudioHeader {
+            fourcc: audio::tag_for(codec),
+            timecode: now,
+            timestamp: now,
+            ..audio::AudioHeader::fowt(samples as u32, u32::from(frame.channels()), frame.rate())
+        };
+        let mut written = 0u64;
+
+        for session in sessions {
+            if !session.active.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let result = lock(&session.writer)
+                .as_mut()
+                .map(|connection| connection.write_audio(&header, &payload));
+
+            match result {
+                Some(Ok(())) => written += 1,
+                Some(Err(error)) => {
+                    log::debug!(
+                        "an audio write ended the session with {}: {error}",
+                        session.peer
+                    );
+
+                    self.shared.retire(&session);
+                }
+                None => {}
+            }
+        }
+
+        if written == 0 {
+            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return Err(ConduitError::Backpressure);
+        }
+
+        self.shared.audio_frames.fetch_add(1, Ordering::Relaxed);
+        self.shared.audio_bytes.fetch_add(
+            (payload.len() as u64).saturating_mul(written),
+            Ordering::Relaxed,
+        );
+
+        Ok(())
+    }
+}
+
 impl MediaSink for Sender {
     fn send_video(&self, frame: &VideoFrame) -> Result<(), ConduitError> {
         if self.shared.closed.load(Ordering::Relaxed) {
@@ -746,71 +834,11 @@ impl MediaSink for Sender {
     }
 
     fn send_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError> {
-        if self.shared.closed.load(Ordering::Relaxed) {
-            return Err(ConduitError::Disconnected);
-        }
+        self.write_audio_block(frame, AudioCodec::BlockScaled)
+    }
 
-        let _sending = lock(&self.shared.media);
-        let sessions = self.shared.active_sessions();
-
-        if sessions.is_empty() {
-            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
-
-            return Err(ConduitError::Backpressure);
-        }
-
-        let floats = audio::frame_to_floats(frame)?;
-        let channels = usize::from(frame.channels());
-        let samples = frame.samples();
-        let payload = audio::encode_block_scaled(&floats, channels, samples)?;
-        // The header carries the block's place on the clock: the reference source puts
-        // the frame's timecode and timestamp here, and a peer pairs audio to video by
-        // them. All-zeroes reads as epoch-old audio, which a receiver discards as stale
-        // rather than playing.
-        let now = wall_clock();
-        let header = audio::AudioHeader {
-            timecode: now,
-            timestamp: now,
-            ..audio::AudioHeader::fowt(samples as u32, u32::from(frame.channels()), frame.rate())
-        };
-        let mut written = 0u64;
-
-        for session in sessions {
-            if !session.active.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            let result = lock(&session.writer)
-                .as_mut()
-                .map(|connection| connection.write_audio(&header, &payload));
-
-            match result {
-                Some(Ok(())) => written += 1,
-                Some(Err(error)) => {
-                    log::debug!(
-                        "an audio write ended the session with {}: {error}",
-                        session.peer
-                    );
-
-                    self.shared.retire(&session);
-                }
-                None => {}
-            }
-        }
-
-        if written == 0 {
-            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
-
-            return Err(ConduitError::Backpressure);
-        }
-
-        self.shared.audio_frames.fetch_add(1, Ordering::Relaxed);
-        self.shared.audio_bytes.fetch_add(
-            (payload.len() as u64).saturating_mul(written),
-            Ordering::Relaxed,
-        );
-
-        Ok(())
+    fn send_lossless_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError> {
+        self.write_audio_block(frame, AudioCodec::Float)
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<(), ConduitError> {
