@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     Codec, ColorMatrix, ColorRange, ConduitError, EncodedFrame, Event, Kinds, MediaSource,
-    PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, State, Statistics, StreamStats,
-    VideoFrame, planes_to_rgba8,
+    Metadata, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, State, Statistics,
+    StreamStats, VideoFrame, planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
@@ -347,15 +347,33 @@ fn read_loop(mut connection: Connection, shared: Arc<Shared>) {
 fn handle_frame(frame: Frame, shared: &Shared) -> bool {
     match frame.kind {
         Kind::Control | Kind::Metadata => match frame.text() {
-            Ok(text) => match Element::parse(text.as_bytes()) {
-                Ok(element) => handle_text(&element, shared),
-                Err(error) => {
-                    // A malformed document is not a known control message; §4.6 says
-                    // to ignore what this layer does not understand.
-                    log::warn!("ignoring a malformed text message: {error}");
+            Ok(text) => {
+                // Kind 3 carries both this protocol's own documents (the tally echo,
+                // capabilities) and free-form per-frame metadata from the sender. A
+                // document named like a control message is handled; anything else is
+                // what the caller asked for and is delivered to it (`control.md` §3.2,
+                // §3.7).
+                let is_control = Element::parse(text.as_bytes())
+                    .ok()
+                    .is_some_and(|element| names_a_control_message(element.name()));
+
+                if is_control {
+                    match Element::parse(text.as_bytes()) {
+                        Ok(element) => handle_text(&element, shared),
+                        Err(error) => {
+                            log::warn!("ignoring a malformed text message: {error}");
+
+                            true
+                        }
+                    }
+                } else {
+                    if shared.events.push(Event::Metadata(Metadata::new(text))) {
+                        log::debug!("dropped a metadata document: the caller is behind");
+                    }
+
                     true
                 }
-            },
+            }
             Err(error) => {
                 log::warn!("ignoring a text frame without valid text: {error}");
                 true
@@ -424,6 +442,15 @@ fn handle_audio(frame: Frame, shared: &Shared) {
     if shared.events.push(Event::Audio(block)) {
         shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Whether an element name is one of this layer's own control messages.
+///
+/// The protocol names them `ndi_something`; the extensions this build does not
+/// implement are `x_idn_something`. Everything else on kind 3 is the sender's
+/// metadata (`control.md` §3.7).
+fn names_a_control_message(name: &str) -> bool {
+    name.starts_with("ndi_") || name.starts_with("x_idn_")
 }
 
 /// Applies one text message to the session state.

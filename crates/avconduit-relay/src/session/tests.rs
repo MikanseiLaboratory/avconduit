@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioFrame, ConduitError, Event, MediaSink, MediaSource, PixelFormat, SampleFormat, State,
-    VideoFrame,
+    AudioFrame, ConduitError, Event, MediaSink, MediaSource, Metadata, PixelFormat, SampleFormat,
+    State, VideoFrame,
 };
 
 use super::receiver::Receiver;
@@ -605,4 +605,50 @@ fn tally_is_the_or_across_receivers_and_echoed_to_all() {
     assert_eq!(wait_for_tally(&first, (false, false)), (false, false));
     assert_eq!(wait_for_tally(&second, (false, false)), (false, false));
     assert_eq!(wait_for_tally(&third, (false, false)), (false, false));
+}
+/// Sends a metadata document and reads it back on the other side.
+///
+/// A sender's metadata travels as a kind-3 text frame; the receiver must hand it to
+/// the caller rather than mistake it for one of the protocol's own documents
+/// (`control.md` §3.2).
+#[test]
+fn loopback_carries_a_metadata_document() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let receiver =
+        Receiver::connect(&sender.local_addr().to_string()).expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    let document = "<title>Hello</title>";
+
+    sender
+        .set_metadata(&Metadata::new(document))
+        .expect("the source accepts metadata");
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut received = None;
+
+    while received.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never delivered the metadata"
+        );
+
+        if let Some(Event::Metadata(metadata)) = receiver.recv(remaining) {
+            received = Some(metadata);
+        }
+    }
+
+    assert_eq!(received.expect("a document").text.as_ref(), document);
 }

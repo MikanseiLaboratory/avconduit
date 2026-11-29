@@ -60,6 +60,12 @@
 //!   `video.md` §3.4 and §3.5. The documents leave the encoder's syntax choices and
 //!   its quantiser free (§7), and a real source will want rate control. The
 //!   [`encoder::PictureEncoder`] trait is the seam for a policy-aware encoder.
+//! - **A sender's metadata is a kind-3 document.** [`MediaSink::set_metadata`](avconduit_core::MediaSink::set_metadata) writes
+//!   the caller's text as a kind-3 text frame to every session, and a receiver hands a
+//!   kind-3 document to the caller as [`Event::Metadata`](avconduit_core::Event) unless
+//!   its element name is one of the protocol's own (`ndi_…` / `x_idn_…`), which are
+//!   handled as control (`control.md` §3.2, §3.7).
+//!
 //! - **Colour description from the frame metadata is not read.** `video.md` §2.4
 //!   says the picture's colour space comes from `ndi_color_info` in the per-frame
 //!   XML and defaults to BT.709. This receiver always converts with Rec. 709 at

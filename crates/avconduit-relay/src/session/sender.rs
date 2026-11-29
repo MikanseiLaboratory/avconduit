@@ -593,8 +593,16 @@ impl MediaSink for Sender {
         Ok(())
     }
 
-    fn set_metadata(&self, _metadata: &Metadata) -> Result<(), ConduitError> {
-        Err(ConduitError::Unsupported("metadata publishing"))
+    fn set_metadata(&self, metadata: &Metadata) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        // A metadata document is a kind-3 text frame (`control.md` §3.2), so it goes to
+        // every connected session once, like the tally echo.
+        self.shared.broadcast_text(Kind::Metadata, &metadata.text);
+
+        Ok(())
     }
 
     fn statistics(&self) -> Statistics {

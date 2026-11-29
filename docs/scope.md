@@ -34,7 +34,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Interlace | A field picture is accepted by a peer | header done, transport planned |
 | 10-bit and HDR signalling | Colour description sent and understood by a peer that supports it | planned |
 | Audio, float and 16-bit | Sample-accurate round trip, with channel count and rate | done (both directions, verified against a peer) |
-| Per-frame metadata | A peer receives the XML we attach | planned |
+| Per-frame metadata | A peer receives the XML we attach | done in-library; peer path open |
 | Connection metadata | A peer's connection metadata reaches us and ours reaches it | planned |
 | Tally aggregation | Tally from every receiver is combined and echoed | done |
 | Zero-copy send | A frame is sent without a copy of the picture bytes | planned |
@@ -51,7 +51,7 @@ done; a row without a passing test is not done, however complete the code looks.
 |---|---|---|
 | Video | Pictures from every sender in the matrix decode to the right size and content | decoder done, transport in progress |
 | Audio | Blocks arrive with the right rate and channel count | done (peer to us verified) |
-| Metadata | Per-frame XML reaches the caller | planned |
+| Metadata | Per-frame XML reaches the caller | done in-library |
 | Tally to the source | The sender sees our tally | planned |
 | Frame sync | Video and audio are presented aligned, with a bounded queue and drop policy | planned |
 | Audio conversion | float ↔ 16-bit, and resampling to the device rate | planned |
