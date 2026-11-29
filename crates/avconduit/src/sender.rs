@@ -133,6 +133,15 @@ impl Sender {
         self.sink.statistics()
     }
 
+    /// The local port a receiver can connect to, when the transport listens.
+    ///
+    /// Together with the machine's address this gives a target that
+    /// [`crate::Receiver::open_at`] accepts, which is the path that works without
+    /// discovery.
+    pub fn port(&self) -> Option<u16> {
+        self.sink.port()
+    }
+
     /// Ends the session now rather than when the value is dropped.
     pub fn close(&self) {
         self.sink.shutdown();

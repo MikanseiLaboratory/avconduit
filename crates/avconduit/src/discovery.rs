@@ -150,7 +150,7 @@ impl Discovery {
                 let id = known
                     .values()
                     .find(|source| {
-                        source.id.transport() == transport && source.id.locator() == locator
+                        source.id.transport() == transport && source.id.locator() == Some(locator)
                     })
                     .map(|source| source.id.clone())?;
 

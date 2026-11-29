@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "tokio")]
 use avconduit_core::Notifier;
 use avconduit_core::{
-    AudioFrame, ConduitError, Event, MediaSource, ReceiverConfig, SourceId, Statistics, VideoFrame,
+    AudioFrame, ConduitError, Event, MediaSource, ReceiverConfig, SourceId, Statistics, Transport,
+    VideoFrame,
 };
 
 /// How many events may be held back while the caller asks for a specific kind.
@@ -37,6 +38,20 @@ impl Receiver {
         let source = crate::registry::factory(id.transport())?.open_source(&id, &config)?;
 
         Ok(Self::from_parts(source, id))
+    }
+
+    /// Opens a source by address, skipping discovery.
+    ///
+    /// `target` is `host:port` or `ip:port`, as the transport reports it. Use this
+    /// when discovery is unreliable — on a host with several network interfaces the
+    /// announcement and the browse can land on different links, and then only an
+    /// address reaches the peer.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Receiver::open`].
+    pub fn open_at(target: &str, config: ReceiverConfig) -> Result<Self, ConduitError> {
+        Self::open(SourceId::address(Transport::Relay, target), config)
     }
 
     /// Builds a receiver around an already-open transport source.

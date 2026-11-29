@@ -118,6 +118,14 @@ pub trait MediaSink: Send + Sync {
     /// The counters for this destination.
     fn statistics(&self) -> Statistics;
 
+    /// The local port a receiver can connect to, when the transport listens.
+    ///
+    /// This is what lets a caller hand out an address instead of relying on
+    /// discovery.
+    fn port(&self) -> Option<u16> {
+        None
+    }
+
     /// Whether this transport calls back through a [`Notifier`] once a full send
     /// queue has room again.
     fn supports_notifier(&self) -> bool {

@@ -42,8 +42,17 @@ pub struct SourceId {
 
 struct Inner {
     transport: Transport,
-    locator: u64,
+    locator: Locator,
     label: String,
+}
+
+/// What a source is known by.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Locator {
+    /// The transport's own handle, learned from discovery.
+    Discovered(u64),
+    /// An address such as `192.0.2.1:5961`, used when discovery is skipped.
+    Address(String),
 }
 
 impl SourceId {
@@ -54,8 +63,25 @@ impl SourceId {
         Self {
             inner: Arc::new(Inner {
                 transport,
-                locator,
+                locator: Locator::Discovered(locator),
                 label: label.into(),
+            }),
+        }
+    }
+
+    /// Builds an identifier for an address, skipping discovery.
+    ///
+    /// This is the reliable way to reach a peer on a host with several network
+    /// interfaces, where the announcement and the browse can end up on different
+    /// links.
+    pub fn address(transport: Transport, target: impl Into<String>) -> Self {
+        let target = target.into();
+
+        Self {
+            inner: Arc::new(Inner {
+                transport,
+                label: target.clone(),
+                locator: Locator::Address(target),
             }),
         }
     }
@@ -70,10 +96,21 @@ impl SourceId {
         self.inner.transport
     }
 
-    /// The transport's own locator for this source.
+    /// The address this identifier stands for, when it was built from one.
+    pub fn target(&self) -> Option<&str> {
+        match &self.inner.locator {
+            Locator::Address(target) => Some(target),
+            Locator::Discovered(_) => None,
+        }
+    }
+
+    /// The transport's own locator for this source, when discovery produced it.
     #[doc(hidden)]
-    pub fn locator(&self) -> u64 {
-        self.inner.locator
+    pub fn locator(&self) -> Option<u64> {
+        match self.inner.locator {
+            Locator::Discovered(locator) => Some(locator),
+            Locator::Address(_) => None,
+        }
     }
 }
 
@@ -91,7 +128,6 @@ impl Hash for SourceId {
         self.inner.locator.hash(state);
     }
 }
-
 impl fmt::Display for SourceId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.inner.label)
@@ -129,5 +165,47 @@ impl SourceInfo {
     /// Whether this source carries audio.
     pub fn has_audio(&self) -> bool {
         self.kinds.intersects(Kinds::AUDIO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovered_sources_are_keyed_by_their_locator() {
+        let first = SourceId::new(Transport::Relay, 7, "A");
+        let same = SourceId::new(Transport::Relay, 7, "B");
+        let other = SourceId::new(Transport::Relay, 8, "C");
+
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        assert_eq!(first.locator(), Some(7));
+        assert_eq!(first.target(), None);
+    }
+
+    #[test]
+    fn address_sources_carry_their_target() {
+        let source = SourceId::address(Transport::Relay, "192.0.2.1:5961");
+
+        assert_eq!(source.target(), Some("192.0.2.1:5961"));
+        assert_eq!(source.locator(), None);
+        assert_eq!(source.label(), "192.0.2.1:5961");
+        assert_ne!(
+            source,
+            SourceId::address(Transport::Relay, "192.0.2.2:5961")
+        );
+        assert_ne!(
+            source,
+            SourceId::address(Transport::Endpoint, "192.0.2.1:5961")
+        );
+    }
+
+    #[test]
+    fn a_discovered_source_never_equals_an_address() {
+        assert_ne!(
+            SourceId::new(Transport::Relay, 0, "x"),
+            SourceId::address(Transport::Relay, "x")
+        );
     }
 }
