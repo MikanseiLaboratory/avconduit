@@ -33,7 +33,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Frame rate, aspect, timecode, scan | Carried in the header and visible to a peer | header done, transport planned |
 | Interlace | A field picture is accepted by a peer | header done, transport planned |
 | 10-bit and HDR signalling | Colour description sent and understood by a peer that supports it | planned |
-| Audio, float and 16-bit | Sample-accurate round trip, with channel count and rate | planned |
+| Audio, float and 16-bit | Sample-accurate round trip, with channel count and rate | done in-library; a peer accepts our audio: open |
 | Per-frame metadata | A peer receives the XML we attach | planned |
 | Connection metadata | A peer's connection metadata reaches us and ours reaches it | planned |
 | Tally aggregation | Tally from every receiver is combined and echoed | planned |
@@ -50,7 +50,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Capability | Definition of done | State |
 |---|---|---|
 | Video | Pictures from every sender in the matrix decode to the right size and content | decoder done, transport in progress |
-| Audio | Blocks arrive with the right rate and channel count | planned |
+| Audio | Blocks arrive with the right rate and channel count | done (peer to us verified) |
 | Metadata | Per-frame XML reaches the caller | planned |
 | Tally to the source | The sender sees our tally | planned |
 | Frame sync | Video and audio are presented aligned, with a bounded queue and drop policy | planned |

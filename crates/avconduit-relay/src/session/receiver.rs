@@ -26,6 +26,7 @@ use avconduit_core::{
 };
 use avconduit_net::Queue;
 
+use super::audio;
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
 use crate::codec::{self, Picture, Plane};
@@ -83,6 +84,15 @@ struct Shared {
 
     /// Pictures dropped because the caller was late or the codec refused them.
     video_dropped: AtomicU64,
+
+    /// Audio blocks delivered.
+    audio_frames: AtomicU64,
+
+    /// Audio payload bytes decoded.
+    audio_bytes: AtomicU64,
+
+    /// Audio blocks dropped.
+    audio_dropped: AtomicU64,
 }
 
 /// What the source has said about itself in text frames (`control.md` §3.7).
@@ -131,6 +141,9 @@ impl Receiver {
             video_frames: AtomicU64::new(0),
             video_bytes: AtomicU64::new(0),
             video_dropped: AtomicU64::new(0),
+            audio_frames: AtomicU64::new(0),
+            audio_bytes: AtomicU64::new(0),
+            audio_dropped: AtomicU64::new(0),
         });
 
         shared.events.push(Event::State(State::Connecting));
@@ -145,7 +158,11 @@ impl Receiver {
             Kind::Control,
             // §3.7: with no transport attribute this selects the inline carrier,
             // the only carrier this layer implements (transport.md §2.2).
-            &xml::enabled_streams(config.kinds.contains(Kinds::VIDEO), false, true),
+            &xml::enabled_streams(
+                config.kinds.contains(Kinds::VIDEO),
+                config.kinds.contains(Kinds::AUDIO),
+                true,
+            ),
         )?;
         connection.write_text(Kind::Control, &xml::tally(false, false))?;
 
@@ -209,6 +226,12 @@ impl MediaSource for Receiver {
 
     fn statistics(&self) -> Statistics {
         Statistics {
+            audio: StreamStats {
+                frames: self.shared.audio_frames.load(Ordering::Relaxed),
+                bytes: self.shared.audio_bytes.load(Ordering::Relaxed),
+                dropped: self.shared.audio_dropped.load(Ordering::Relaxed),
+                ..StreamStats::default()
+            },
             video: StreamStats {
                 frames: self.shared.video_frames.load(Ordering::Relaxed),
                 bytes: self.shared.video_bytes.load(Ordering::Relaxed),
@@ -343,13 +366,63 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
             true
         }
         Kind::Audio => {
-            // Audio is outside this session layer's scope; the frame is consumed so
-            // the stream stays in sync.
-            // UNVERIFIED: audio is not carried; a real receiver would deliver an
-            // Event::Audio here.
-            log::debug!("ignoring an audio frame: this session carries video only");
+            handle_audio(frame, shared);
+
             true
         }
+    }
+}
+
+/// Turns one audio container into an [`Event::Audio`] (`audio.md` §3.2, §3.3).
+fn handle_audio(frame: Frame, shared: &Shared) {
+    let header = match audio::AudioHeader::parse(&frame.extension) {
+        Ok(header) => header,
+        Err(error) => {
+            log::warn!("ignoring an audio block with a bad header: {error}");
+            shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return;
+        }
+    };
+
+    if !header.is_block_scaled() {
+        log::debug!("ignoring an audio block in a format this build does not decode");
+        shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+        return;
+    }
+
+    let floats = match audio::decode_block_scaled(
+        &frame.payload,
+        header.channels as usize,
+        header.samples as usize,
+    ) {
+        Ok(floats) => floats,
+        Err(error) => {
+            log::warn!("ignoring an audio block the decoder rejected: {error}");
+            shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return;
+        }
+    };
+
+    let block = match audio::floats_to_frame(floats, header.channels, header.rate) {
+        Ok(block) => block,
+        Err(error) => {
+            log::warn!("ignoring an audio block that cannot be wrapped: {error}");
+            shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return;
+        }
+    };
+
+    shared.audio_frames.fetch_add(1, Ordering::Relaxed);
+    shared
+        .audio_bytes
+        .fetch_add(block.data().len() as u64, Ordering::Relaxed);
+
+    if shared.events.push(Event::Audio(block)) {
+        shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 

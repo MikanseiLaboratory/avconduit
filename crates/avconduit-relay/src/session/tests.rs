@@ -8,7 +8,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use avconduit_core::{ConduitError, Event, MediaSink, MediaSource, PixelFormat, State, VideoFrame};
+use avconduit_core::{
+    AudioFrame, ConduitError, Event, MediaSink, MediaSource, PixelFormat, SampleFormat, State,
+    VideoFrame,
+};
 
 use super::receiver::Receiver;
 use super::sender::Sender;
@@ -160,5 +163,104 @@ fn a_closed_source_is_reported_as_a_clean_end() {
             Some(_) => {}
             None => panic!("the receiver ended without reporting a disconnected state"),
         }
+    }
+}
+
+/// Sends one audio block over the same connection and reads it back.
+///
+/// The block deliberately mixes an active channel with a silent one: the silent
+/// channel must occupy no payload bytes and come back as silence, which is the rule
+/// that makes an audio block's length depend on its content (`audio.md` §3.3).
+#[test]
+fn loopback_carries_audio_alongside_the_picture() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let receiver =
+        Receiver::connect(&sender.local_addr().to_string()).expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    let samples = 96usize;
+    let mut data = Vec::with_capacity(samples * 8);
+
+    for frame in 0..samples {
+        let left = (frame as f32 / samples as f32) * 0.5;
+
+        data.extend_from_slice(&left.to_le_bytes());
+        data.extend_from_slice(&0.0f32.to_le_bytes());
+    }
+
+    let block = AudioFrame::new(48_000, 2, SampleFormat::F32, data.into()).expect("an audio block");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        match sender.send_audio(&block) {
+            Ok(()) => break,
+            Err(ConduitError::Backpressure) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never accepted the audio block"
+                );
+
+                std::thread::sleep(POLL);
+            }
+            Err(error) => panic!("the source could not send audio: {error}"),
+        }
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut block = None;
+
+    while block.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never delivered the audio block"
+        );
+
+        if let Some(Event::Audio(received)) = receiver.recv(remaining) {
+            block = Some(received);
+        }
+    }
+
+    let received = block.expect("an audio block");
+
+    assert_eq!(received.rate(), 48_000);
+    assert_eq!(received.channels(), 2);
+    assert_eq!(received.samples(), samples);
+    assert_eq!(received.sample_format(), SampleFormat::F32);
+
+    let floats: Vec<f32> = received
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect();
+
+    // The silent channel stays silent, byte for byte.
+    for frame in floats.as_chunks::<2>().0 {
+        assert_eq!(frame[1], 0.0);
+    }
+
+    // The signal channel comes back within one 16-bit step of where it started.
+    for (frame, pair) in floats.as_chunks::<2>().0.iter().enumerate() {
+        let sent = (frame as f32 / samples as f32) * 0.5;
+
+        assert!(
+            (pair[0] - sent).abs() < 1.0 / 16_000.0,
+            "sample {frame} is {} but should be {sent}",
+            pair[0]
+        );
     }
 }

@@ -45,8 +45,14 @@
 //!   every extension message (`x_idn_ping`, `stats/1`, `color`, and so on) is ignored
 //!   as §4.6 requires when the extension is inactive. `x_idn_routing` is logged and
 //!   not followed: reconnecting by name is discovery's job.
-//! - **Audio is not carried.** A kind-5 frame is consumed and ignored, and
-//!   [`MediaSink::send_audio`](avconduit_core::MediaSink::send_audio) returns
+//! - **Audio towards a peer is not yet confirmed.** Audio in both directions works
+//!   between two of our own sessions and from a peer into ours; a peer does not hand
+//!   out an audio block from our source, so that one cell is open
+//!   (`docs/scope.md`). A kind-5 frame is decoded and delivered as
+//!   [`Event::Audio`](avconduit_core::Event).
+//!
+//! - **A source still serves one receiver at a time.** A second receiver waits for
+//!   the first to leave. The retired bullet follows for history:
 //!   [`ConduitError::Unsupported`](avconduit_core::ConduitError::Unsupported). Only
 //!   the video path of `transport.md` is built.
 //! - **The encoding policy is a local choice.** [`encoder::ShqEncoder`] encodes
@@ -101,6 +107,7 @@
 //!   QUIC link of `transport.md` §2 are not implemented; `ndi_enabled_streams` with
 //!   no transport attributes is the form this layer sends.
 
+pub mod audio;
 pub mod encoder;
 pub mod frame;
 pub mod receiver;

@@ -8,6 +8,7 @@ description = "Mechanical compatibility checks against the reference bindings"
 [dependencies]
 avconduit = { path = "../crates/avconduit" }
 grafton-ndi = "3.0"
+env_logger = "0.11"
 
 # Its own workspace: the reference bindings need a proprietary SDK to build, so this
 # package must never be part of the main workspace's `cargo test --workspace`.

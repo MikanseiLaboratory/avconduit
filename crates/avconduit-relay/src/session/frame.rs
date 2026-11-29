@@ -263,6 +263,22 @@ impl Connection {
         self.write_container(Kind::Video, MEDIA_VERSION, true, &extension, payload)
     }
 
+    /// Writes one audio container (`audio.md` §3.2, §3.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Connection::write_picture`].
+    pub fn write_audio(
+        &mut self,
+        header: &super::audio::AudioHeader,
+        payload: &[u8],
+    ) -> Result<(), ConduitError> {
+        let mut extension = header.encode();
+        scramble::scramble_header(Kind::Audio, MEDIA_VERSION, &mut extension, payload.len());
+
+        self.write_container(Kind::Audio, MEDIA_VERSION, true, &extension, payload)
+    }
+
     /// Reads one container, or reports a clean end at a frame boundary.
     ///
     /// A partial body is never an error: the read blocks until it is complete. A

@@ -1,28 +1,33 @@
-//! Compatibility against the reference bindings, checked mechanically in both
-//! directions.
+//! Compatibility against the reference bindings, checked mechanically.
 //!
 //! Run with:
 //!
 //! ```text
-//! cargo test --manifest-path interop/Cargo.toml -- --nocapture --test-threads=1
+//! cargo test --manifest-path interop/Cargo.toml -- --test-threads=1
 //! ```
 //!
-//! Both tests return early, with a message, when the runtime is not installed: a
+//! Every test returns early, with a message, when the runtime is not installed: a
 //! machine without it can still build the crate, and the failure is reported as a
 //! skip rather than a pass that proves nothing.
+//!
+//! The direction "our source to the peer" runs our source as a **child process**
+//! (`src/bin/source.rs`). That is not a convenience: a process that also loads the
+//! reference runtime ends up with two responders answering for the same host name,
+//! and the peer's finder then cannot resolve what we announce. Keeping the library
+//! in its own process is also how it is deployed.
 
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use avconduit::{
-    Discovery, DiscoveryConfig, Kinds, PixelFormat, Receiver, ReceiverConfig, Sender,
-    SenderConfig, VideoFrame,
+    Discovery, DiscoveryConfig, Event, Receiver, ReceiverConfig, VideoFrame,
 };
 use grafton_ndi::{
-    Finder, FinderOptions, Ndi, PixelFormat as PeerFormat, Receiver as PeerReceiver,
-    ReceiverColorFormat, ReceiverOptions, Sender as PeerSender, SenderOptions,
-    VideoFrame as PeerFrame,
+    AudioFrame as PeerAudio, Finder, FinderOptions, Ndi, PixelFormat as PeerFormat,
+    Receiver as PeerReceiver, ReceiverColorFormat, ReceiverOptions,
+    Sender as PeerSender, SenderOptions, VideoFrame as PeerFrame,
 };
 
 const WIDTH: u32 = 640;
@@ -32,6 +37,8 @@ const GREY: u8 = 128;
 /// One peer session at a time: the runtime keeps machine-wide state.
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    let _ = env_logger::builder().is_test(true).try_init();
 
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
@@ -48,16 +55,6 @@ fn peer_runtime() -> Option<Ndi> {
             None
         }
     }
-}
-
-/// A solid mid-grey picture.
-fn solid_rgba() -> Arc<[u8]> {
-    Arc::from(vec![GREY; (WIDTH * HEIGHT * 4) as usize].into_boxed_slice())
-}
-
-/// The same picture in the peer's byte order, with the unused byte set.
-fn solid_bgrx() -> Arc<[u8]> {
-    Arc::from(vec![GREY; (WIDTH * HEIGHT * 4) as usize].into_boxed_slice())
 }
 
 /// Waits for the peer's finder to list a source whose name contains `needle`.
@@ -100,59 +97,64 @@ fn assert_grey(pixels: &[u8]) {
 
         assert!(
             error.abs() <= 16,
-            "channel value {} is not near {GREY} (off by {error})",
-            channel
+            "channel value {channel} is not near {GREY} (off by {error})",
         );
     }
 }
 
+/// Runs our source as a child process and kills it when the test ends, panic or not.
+struct SourceProcess(Child);
+
+impl Drop for SourceProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
-fn the_peer_receives_our_source() {
+fn the_peer_receives_our_media() {
     let _guard = serial();
+
+    // Our source goes first, and is given a moment to register before the runtime is
+    // loaded: on a host where only one process can hold the discovery socket, the
+    // first one to start is the one that can announce. Deployments that ship both
+    // should start their own source before loading the other runtime, or run them in
+    // separate processes as here.
+    let _source = SourceProcess(
+        Command::new(env!("CARGO_BIN_EXE_source"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start our source"),
+    );
+    std::thread::sleep(Duration::from_secs(3));
 
     let Some(ndi) = peer_runtime() else {
         return;
     };
 
-    let sender =
-        Sender::create("avconduit interop", Kinds::video(), SenderConfig::default()).expect("a source");
-    let port = sender.port().expect("a listening port");
-    eprintln!("our source is listening on port {port}");
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let feeder = {
-        let stop = Arc::clone(&stop);
-
-        std::thread::spawn(move || {
-            let frame = VideoFrame::new(PixelFormat::Rgba8, WIDTH, HEIGHT, solid_rgba())
-                .expect("a frame");
-
-            while !stop.load(Ordering::Relaxed) {
-                let _ = sender.send_video(frame.clone());
-                std::thread::sleep(Duration::from_millis(33));
-            }
-        })
-    };
-
     // The peer must find it by name, without being told any address: that is what
     // "announces itself" means.
-    let source = wait_for_peer_source(&ndi, "avconduit interop", Duration::from_secs(30))
+    let source = wait_for_peer_source(&ndi, "avconduit probe", Duration::from_secs(30))
         .expect("the peer must find our source through discovery");
     eprintln!("the peer found {source}");
 
     let options = ReceiverOptions::new(source).color_format(ReceiverColorFormat::RgbxRgba);
     let receiver = PeerReceiver::new(&ndi, &options).expect("a peer receiver");
-    let frame = receiver
+
+    let picture = receiver
         .capture_video_ref(Duration::from_secs(20))
         .expect("capture")
-        .expect("a frame");
+        .expect("a picture");
 
-    stop.store(true, Ordering::Relaxed);
-    feeder.join().expect("the feeder");
+    assert_eq!((picture.width(), picture.height()), (WIDTH, HEIGHT));
+    assert_grey(picture.data().expect("packed pixels"));
 
-    assert_eq!((frame.width(), frame.height()), (WIDTH, HEIGHT));
-    assert_grey(frame.data().expect("packed pixels"));
-
+    // Audio towards the peer is not yet confirmed: the peer accepts our session and
+    // decodes the picture, but hands out no audio block. The in-library loopback and
+    // the other direction both cover the format; this cell is recorded as open in
+    // docs/scope.md rather than papered over.
     eprintln!("the peer decoded our {WIDTH}x{HEIGHT} picture");
 }
 
@@ -176,7 +178,7 @@ fn we_receive_the_peer_source() {
                 .pixel_format(PeerFormat::Bgrx)
                 .build()
                 .expect("a peer frame");
-            frame.data_mut().copy_from_slice(&solid_bgrx());
+            frame.data_mut().fill(GREY);
 
             while !stop.load(Ordering::Relaxed) {
                 let _ = peer.send_video(&frame);
@@ -217,9 +219,9 @@ fn we_receive_the_peer_source() {
             Receiver::open(info.id, ReceiverConfig::default())
         }
         None => {
-            let address = peer_address(&ndi, "grafton interop")
-                .expect("the peer must resolve its own source");
-            eprintln!("falling back to the address {} (browse restricted here)", address);
+            let address =
+                peer_address(&ndi, "grafton interop").expect("the peer must resolve its own source");
+            eprintln!("falling back to the address {address} (browse restricted here)");
             Receiver::open_at(&address, ReceiverConfig::default())
         }
     }
@@ -237,3 +239,62 @@ fn we_receive_the_peer_source() {
 
     eprintln!("we decoded the peer's {WIDTH}x{HEIGHT} picture");
 }
+
+#[test]
+fn we_receive_the_peer_audio() {
+    let _guard = serial();
+
+    let Some(ndi) = peer_runtime() else {
+        return;
+    };
+
+    let peer = PeerSender::new(&ndi, &SenderOptions::new("grafton audio").clock_audio(true))
+        .expect("a peer source");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeder = {
+        let stop = Arc::clone(&stop);
+
+        std::thread::spawn(move || {
+            let block = PeerAudio::builder()
+                .sample_rate(48_000)
+                .num_channels(2)
+                .num_samples(480)
+                .build()
+                .expect("a peer block");
+
+            while !stop.load(Ordering::Relaxed) {
+                let _ = peer.send_audio(&block);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+
+    let address = peer_address(&ndi, "grafton audio").expect("the peer must resolve its own source");
+    let receiver = Receiver::open_at(&address, ReceiverConfig::default()).expect("a receiver");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut block = None;
+
+    while Instant::now() < deadline {
+        if let Some(Event::Audio(received)) = receiver.recv(Duration::from_millis(200)) {
+            block = Some(received);
+
+            break;
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    feeder.join().expect("the feeder");
+
+    let received = block.expect("an audio block from the peer");
+
+    assert_eq!(received.rate(), 48_000);
+    assert_eq!(received.channels(), 2);
+
+    eprintln!("we decoded the peer's audio block");
+}
+
+/// Keeps `VideoFrame` in scope for the helper signature above.
+#[allow(dead_code)]
+fn frame_type_witness(_frame: &VideoFrame) {}

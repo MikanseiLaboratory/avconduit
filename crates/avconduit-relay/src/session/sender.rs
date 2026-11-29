@@ -27,6 +27,7 @@ use avconduit_core::{
     AudioFrame, ConduitError, MediaSink, Metadata, Statistics, StreamStats, VideoFrame,
 };
 
+use super::audio;
 use super::encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
@@ -102,6 +103,15 @@ struct Shared {
 
     /// Pictures offered so far, used to advance the timecode.
     frame_index: AtomicU64,
+
+    /// Audio blocks written.
+    audio_frames: AtomicU64,
+
+    /// Audio payload bytes written.
+    audio_bytes: AtomicU64,
+
+    /// Audio blocks refused because no path existed or a write failed.
+    audio_dropped: AtomicU64,
 }
 
 /// The tally state of the one receiver this session serves.
@@ -161,6 +171,9 @@ impl Sender {
             video_bytes: AtomicU64::new(0),
             video_dropped: AtomicU64::new(0),
             frame_index: AtomicU64::new(0),
+            audio_frames: AtomicU64::new(0),
+            audio_bytes: AtomicU64::new(0),
+            audio_dropped: AtomicU64::new(0),
         });
 
         let session_shared = Arc::clone(&shared);
@@ -258,9 +271,55 @@ impl MediaSink for Sender {
         Ok(())
     }
 
-    fn send_audio(&self, _frame: &AudioFrame) -> Result<(), ConduitError> {
-        // UNVERIFIED: only the video path of transport.md is carried.
-        Err(ConduitError::Unsupported("audio"))
+    fn send_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        if !self.shared.active.load(Ordering::Relaxed) {
+            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return Err(ConduitError::Backpressure);
+        }
+
+        let floats = audio::frame_to_floats(frame)?;
+        let channels = usize::from(frame.channels());
+        let samples = frame.samples();
+        let payload = audio::encode_block_scaled(&floats, channels, samples)?;
+        let header =
+            audio::AudioHeader::fowt(samples as u32, u32::from(frame.channels()), frame.rate());
+
+        let result = {
+            let mut writer = lock(&self.shared.writer);
+            let Some(connection) = writer.as_mut() else {
+                return Err(ConduitError::Disconnected);
+            };
+
+            let result = connection.write_audio(&header, &payload);
+
+            if result.is_err() {
+                connection.shutdown();
+            }
+
+            result
+        };
+
+        if let Err(error) = result {
+            self.shared.active.store(false, Ordering::Relaxed);
+            self.shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+            *lock(&self.shared.writer) = None;
+
+            log::debug!("audio write ended the session: {error}");
+
+            return Err(ConduitError::Backpressure);
+        }
+
+        self.shared.audio_frames.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .audio_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+        Ok(())
     }
 
     fn set_metadata(&self, _metadata: &Metadata) -> Result<(), ConduitError> {
@@ -269,6 +328,12 @@ impl MediaSink for Sender {
 
     fn statistics(&self) -> Statistics {
         Statistics {
+            audio: StreamStats {
+                frames: self.shared.audio_frames.load(Ordering::Relaxed),
+                bytes: self.shared.audio_bytes.load(Ordering::Relaxed),
+                dropped: self.shared.audio_dropped.load(Ordering::Relaxed),
+                ..StreamStats::default()
+            },
             video: StreamStats {
                 frames: self.shared.video_frames.load(Ordering::Relaxed),
                 bytes: self.shared.video_bytes.load(Ordering::Relaxed),

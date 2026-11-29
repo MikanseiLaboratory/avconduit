@@ -65,7 +65,7 @@ fn a_video_source_binds_a_listening_port() {
 }
 
 #[test]
-fn audio_is_not_carried_by_the_local_transport_yet() {
+fn audio_is_accepted_by_the_local_transport() {
     let sender = Sender::create(
         "Program",
         Kinds::video() | Kinds::AUDIO,
@@ -75,7 +75,9 @@ fn audio_is_not_carried_by_the_local_transport_yet() {
 
     let frame = AudioFrame::new(48_000, 2, SampleFormat::I16, vec![0u8; 8].into()).expect("audio");
 
-    assert!(matches!(
+    // With no receiver connected the source reports backpressure; what matters is
+    // that audio is no longer refused as unsupported.
+    assert!(!matches!(
         sender.send_audio(frame),
         Err(ConduitError::Unsupported(_))
     ));
