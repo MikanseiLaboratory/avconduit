@@ -124,6 +124,12 @@ impl VideoFrame {
     }
 
     /// Sets the presentation timestamp.
+    ///
+    /// The timestamp is the instant this picture belongs on the wire clock: 100 ns
+    /// units since the Unix epoch, the same unit the wire carries, held as a
+    /// [`Duration`] since that epoch. Nothing is set by default. A transport that
+    /// carries no timestamp, and a peer that sends zero, leave this `None`, which
+    /// means "unknown" rather than 1970.
     #[must_use]
     pub fn with_pts(mut self, pts: Duration) -> Self {
         self.pts = Some(pts);
@@ -156,6 +162,10 @@ impl VideoFrame {
     }
 
     /// The presentation timestamp, if the transport carries one.
+    ///
+    /// Measured from the Unix epoch in the wire's 100 ns unit, so the difference
+    /// between two timestamps is the media distance between them. `None` means the
+    /// source did not stamp this frame.
     pub fn pts(&self) -> Option<Duration> {
         self.pts
     }
@@ -213,6 +223,9 @@ pub struct EncodedFrame {
     /// The compressed bytes.
     pub data: Arc<[u8]>,
     /// The presentation timestamp, if known.
+    ///
+    /// Measured from the Unix epoch in the wire's 100 ns unit. `None` means the
+    /// source did not stamp this access unit.
     pub pts: Option<Duration>,
 }
 
@@ -328,6 +341,12 @@ impl AudioFrame {
     }
 
     /// Sets the presentation timestamp.
+    ///
+    /// The timestamp is the instant this block belongs on the wire clock: 100 ns
+    /// units since the Unix epoch, the same unit the wire carries, held as a
+    /// [`Duration`] since that epoch. Nothing is set by default. A transport that
+    /// carries no timestamp, and a peer that sends zero, leave this `None`, which
+    /// means "unknown" rather than 1970.
     #[must_use]
     pub fn with_pts(mut self, pts: Duration) -> Self {
         self.pts = Some(pts);
@@ -355,6 +374,10 @@ impl AudioFrame {
     }
 
     /// The presentation timestamp, if known.
+    ///
+    /// Measured from the Unix epoch in the wire's 100 ns unit, so the difference
+    /// between two timestamps is the media distance between them. `None` means the
+    /// source did not stamp this block.
     pub fn pts(&self) -> Option<Duration> {
         self.pts
     }

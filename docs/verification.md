@@ -14,6 +14,12 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 |---|---|
 | A session carries a picture end to end | `session::tests::loopback_sends_and_receives_one_mid_grey_picture` |
 | Audio travels with the picture | `session::tests::loopback_carries_audio_alongside_the_picture` |
+| The source's timestamp reaches the caller for both media | `session::tests::loopback_sends_and_receives_one_mid_grey_picture`, `session::tests::loopback_carries_audio_alongside_the_picture` |
+| Every picture is paired with its audio, and every block is delivered or counted as dropped | `tests/sync.rs::every_picture_comes_out_with_its_audio_and_nothing_vanishes` |
+| Audio that arrives before the first picture joins it instead of being lost | `tests/sync.rs::audio_before_the_first_picture_joins_it_instead_of_being_lost` |
+| A stalled consumer drops the oldest picture and block, and counts them | `tests/sync.rs::a_stalled_consumer_drops_the_oldest_and_counts_it` |
+| Pictures still come out when no audio is sent at all | `tests/sync.rs::pictures_come_out_even_with_no_audio_at_all` |
+| Compressed pictures and metadata pass through the synchroniser unpaired | `tests/sync.rs::compressed_pictures_and_metadata_pass_through_unpaired` |
 | The block-scaled audio format is followed, silent channels included | `session::audio::tests::*` |
 | A metadata document reaches the caller | `session::tests::loopback_carries_a_metadata_document` |
 | The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |

@@ -53,7 +53,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Audio | Blocks arrive with the right rate and channel count | done (peer to us verified) |
 | Metadata | Per-frame XML reaches the caller | done in-library |
 | Tally to the source | The sender sees our tally | planned |
-| Frame sync | Video and audio are presented aligned, with a bounded queue and drop policy | planned |
+| Frame sync | Video and audio are presented aligned, with a bounded queue and drop policy | done (a `SyncedReceiver` holds each picture for a target latency and pairs it with the audio at or before the next picture's timestamp; pictures and audio are each capped, and the oldest is dropped and counted; `tests/sync.rs`) |
 | Audio conversion | float ↔ 16-bit, and resampling to the device rate | planned |
 | Video conversion | Any supported input layout to RGBA, on request | 8-bit planar done |
 | Status | Per-connection counters and state, without polling races | statistics type done |
@@ -90,7 +90,7 @@ everything else here.
 | Dynamic quality control | A receiver changes its requested quality mid-session and the source follows | planned |
 | Queued send with completion | A submission is acknowledged when its bytes reached the wire | done |
 | Passthrough | A received compressed stream is re-sent without decoding or re-encoding | done |
-| Audio/video sync | The caller receives audio and video paired on one clock, with a bounded queue | planned |
+| Audio/video sync | The caller receives audio and video paired on one clock, with a bounded queue | done (`SyncedReceiver` in the facade: pictures and blocks carry the source's 100 ns timestamp, audio is paired by that clock, and the buffer reports delivered pairs and dropped media; `tests/sync.rs`) |
 | Extended source information | Discovery results carry more than a name and an address | planned |
 | KVM input | Keyboard and wheel/mouse events cross the connection | planned (needs captures; the framing is not in the documents) |
 

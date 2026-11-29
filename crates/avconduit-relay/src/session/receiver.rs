@@ -540,6 +540,14 @@ fn handle_audio(frame: Frame, shared: &Shared) {
         }
     };
 
+    // A zero stamp means the source did not put this block on the clock. Reporting
+    // it as 1970 would make a synchroniser treat the block as decades old and
+    // discard it, so an unstamped block is reported as "unknown" instead.
+    let block = match wire_time(header.timestamp) {
+        Some(pts) => block.with_pts(pts),
+        None => block,
+    };
+
     shared.audio_frames.fetch_add(1, Ordering::Relaxed);
     shared
         .audio_bytes
@@ -664,6 +672,13 @@ fn handle_picture(frame: Frame, shared: &Shared) {
             }
         };
 
+        // The source's own place on the clock (`video.md` §3.2). Zero is "the peer
+        // did not stamp this picture", which must not become 1970.
+        let video = match wire_time(header.timestamp) {
+            Some(pts) => video.with_pts(pts),
+            None => video,
+        };
+
         shared.video_frames.fetch_add(1, Ordering::Relaxed);
         shared
             .video_bytes
@@ -694,7 +709,7 @@ fn handle_picture(frame: Frame, shared: &Shared) {
                 width: header.width,
                 height: header.height,
                 data,
-                pts: None,
+                pts: wire_time(header.timestamp),
             };
 
             shared.video_frames.fetch_add(1, Ordering::Relaxed);
@@ -710,6 +725,22 @@ fn handle_picture(frame: Frame, shared: &Shared) {
             log::debug!("ignoring a {other:?} payload: this build does not decode it");
         }
     }
+}
+
+/// Converts a wire timestamp to a duration.
+///
+/// The picture and audio extension headers carry their timestamp in 100 ns units
+/// since the Unix epoch. A stamp of zero, or one before the epoch, means the source
+/// did not place the media on the clock; it is reported as unknown rather than as
+/// 1970, which a synchroniser would discard as decades old.
+fn wire_time(stamp: i64) -> Option<Duration> {
+    if stamp <= 0 {
+        return None;
+    }
+
+    let hundred_ns = u64::try_from(stamp).ok()?;
+
+    Some(Duration::from_nanos(hundred_ns.checked_mul(100)?))
 }
 
 /// Converts a decoded picture to one RGBA frame.
@@ -764,4 +795,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wire_time;
+    use std::time::Duration;
+
+    #[test]
+    fn a_zero_wire_timestamp_is_unknown_not_1970() {
+        // A peer that does not stamp its media writes zero; reporting it as 1970
+        // would make every block look decades old to a synchroniser.
+        assert_eq!(wire_time(0), None);
+        assert_eq!(wire_time(-1), None);
+        assert_eq!(wire_time(10_000_000), Some(Duration::from_secs(1)));
+    }
 }

@@ -268,6 +268,13 @@ fn loopback_sends_and_receives_one_mid_grey_picture() {
     let width = picture.width();
     let height = picture.height();
 
+    // The source stamps the picture with its own place on the clock, and the
+    // receiver carries that stamp to the caller so two streams can be ordered.
+    assert!(
+        picture.pts().is_some(),
+        "the picture lost the source's timestamp on the way to the caller"
+    );
+
     assert_eq!(width, 64);
     assert_eq!(height, 16);
     assert_eq!(picture.format(), PixelFormat::Rgba8);
@@ -389,6 +396,13 @@ fn loopback_carries_audio_alongside_the_picture() {
     }
 
     let received = block.expect("an audio block");
+
+    // Audio is stamped by the same clock as the picture; without it nothing can pair
+    // the two streams.
+    assert!(
+        received.pts().is_some(),
+        "the audio block lost the source's timestamp on the way to the caller"
+    );
 
     assert_eq!(received.rate(), 48_000);
     assert_eq!(received.channels(), 2);

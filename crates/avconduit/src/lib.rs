@@ -42,6 +42,7 @@ mod queued;
 mod receiver;
 mod registry;
 mod sender;
+mod sync;
 
 #[cfg(feature = "async")]
 mod asynchronous;
@@ -67,6 +68,7 @@ pub use forward::{Forwarded, forward_one};
 pub use queued::{Completion, QueuedSender, Submission};
 pub use receiver::Receiver;
 pub use sender::Sender;
+pub use sync::{SyncedFrame, SyncedReceiver};
 
 /// The transports compiled into this build.
 pub fn available_transports() -> Vec<Transport> {
