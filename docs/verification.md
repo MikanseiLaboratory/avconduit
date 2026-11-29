@@ -25,6 +25,9 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
 | A caller-encoded picture crosses unchanged | `session::tests::loopback_carries_a_compressed_picture` |
 | A received compressed picture is relayed without decoding | `tests/forward.rs::a_compressed_picture_crosses_a_relay_unchanged` |
+| Pictures are written into one buffer the caller reuses, and the bytes match the ordinary frame path for the same picture | `session::tests::several_pictures_are_delivered_into_one_reused_buffer`, `tests/facade.rs::the_facade_delivers_pictures_into_a_reused_buffer` |
+| A receive buffer too small for the picture is refused before a byte is written, and the receiver carries on | `session::tests::a_receive_buffer_too_small_is_refused_and_the_receiver_carries_on` |
+| A picture larger than the caller's buffer is reported with the size it needs, not truncated | `session::tests::a_picture_larger_than_the_buffer_is_reported_not_truncated` |
 | Frames can be queued and are confirmed on the wire | `tests/queued.rs::queued_frames_are_confirmed_and_delivered` |
 | Several receivers are served at once | `session::tests::two_receivers_receive_the_same_picture` |
 | The per-address limit is enforced | `session::tests::the_seventeenth_receiver_from_one_address_is_closed` |
@@ -87,6 +90,11 @@ implementations are not redistributable. What is repeatable in this repository i
   they are not implemented.
 - Long-run behaviour: no soak test has been run for hours, so the memory and
   connection-leak claims rest on the code's shape rather than on measurement.
+- The per-picture allocation claim of the caller-buffer path is a code-shape claim:
+  no test counts allocations, so the tests named above show that one buffer is reused
+  and that its contents match, not that the process allocated nothing. What the tests
+  cannot see is stated in `scope.md`: the decoder's plane scratch is still allocated
+  for every picture.
 
 ## Not verified
 

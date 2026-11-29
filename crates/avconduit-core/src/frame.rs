@@ -191,6 +191,36 @@ impl fmt::Debug for VideoFrame {
     }
 }
 
+/// What a picture delivered into a caller's own buffer reports.
+///
+/// A transport that writes a decoded picture straight into memory the caller already
+/// owns does not build a [`VideoFrame`] for it, so there is no shared buffer to hand
+/// over — only a description of what was written. That description is this type. It
+/// is returned by [`MediaSource::recv_video_into`](crate::MediaSource::recv_video_into).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureInfo {
+    /// The pixel layout written into the caller's slice.
+    pub format: PixelFormat,
+
+    /// Width in pixels.
+    pub width: u32,
+
+    /// Height in pixels.
+    pub height: u32,
+
+    /// Bytes from the start of one row to the start of the next.
+    ///
+    /// The rows are packed tightly, so this is [`PictureInfo::width`] times
+    /// [`PixelFormat::bytes_per_pixel`]. It is reported rather than assumed so a
+    /// caller that reuses one buffer can check what it actually received.
+    pub stride: usize,
+
+    /// The presentation timestamp, on the same clock as [`VideoFrame::pts`].
+    ///
+    /// `None` means the source did not stamp this picture, exactly as for a frame.
+    pub pts: Option<Duration>,
+}
+
 /// A compressed video codec carried inside an [`EncodedFrame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Codec {

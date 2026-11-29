@@ -45,9 +45,11 @@ sender.send_video(frame)?;
   behind it and are selected with Cargo features.
 - **Opaque sources.** A `SourceId` carries the transport and its locator
   privately. Nothing in the public API mentions a protocol.
-- **No copies in the hot path.** Frames are handed over as `Arc<[u8]>`. A
-  receive thread decodes and publishes; the caller's loop never blocks and never
-  allocates per frame.
+- **No copies in the hot path.** Frames are handed over as `Arc<[u8]>`, and a
+  decoded picture is converted exactly once: into the frame the ordinary loop
+  receives, or straight into a buffer the caller reuses with
+  `Receiver::recv_video_into`. The decoder's own plane scratch is still allocated
+  per picture and is not pooled.
 - **Errors are values.** Nothing in the library panics on network input, blocks
   the caller's thread, or prints. State changes arrive as `Event::State`.
 - **Explicit discovery.** `refresh()` is a call you make, not a hidden timer, so

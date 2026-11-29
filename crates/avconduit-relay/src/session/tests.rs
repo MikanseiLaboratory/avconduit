@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     AudioFrame, Codec, ConduitError, EncodedFrame, Event, MediaSink, MediaSource, Metadata,
-    PixelFormat, ReceiverConfig, ReconnectPolicy, SampleFormat, State, StreamQuality, VideoFrame,
+    PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy, SampleFormat, State, StreamQuality,
+    VideoFrame,
 };
 
 use super::receiver::Receiver;
@@ -125,6 +126,68 @@ fn next_picture(receiver: &Receiver) -> VideoFrame {
             None => {}
         }
     }
+}
+
+/// Waits for the next picture delivered into `out`, ignoring other events.
+fn next_into(receiver: &Receiver, out: &mut [u8]) -> PictureInfo {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never delivered a picture into the buffer"
+        );
+
+        match receiver.recv_video_into(remaining.min(POLL), out) {
+            Ok(Some(info)) => return info,
+            Ok(None) => {}
+            Err(error) => panic!("the receiver refused a picture that fits: {error}"),
+        }
+    }
+}
+
+/// Waits for a picture call to report the buffer as too small, ignoring other events.
+fn refused_into(receiver: &Receiver, out: &mut [u8]) -> ConduitError {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never reported the buffer as too small"
+        );
+
+        match receiver.recv_video_into(remaining.min(POLL), out) {
+            Ok(Some(info)) => panic!("the picture fitted a buffer that is too small: {info:?}"),
+            Ok(None) => {}
+            Err(error) => return error,
+        }
+    }
+}
+
+/// An RGBA gradient of `width` × `height`, shifted by `seed` so pictures differ.
+fn gradient(width: u32, height: u32, seed: u8) -> VideoFrame {
+    let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+
+    for y in 0..height {
+        for x in 0..width {
+            pixels.push((x * 255 / width.max(1)) as u8);
+            pixels.push((y * 255 / height.max(1)) as u8);
+            pixels.push(seed);
+            pixels.push(0xFF);
+        }
+    }
+
+    VideoFrame::new(
+        PixelFormat::Rgba8,
+        width,
+        height,
+        Arc::from(pixels.into_boxed_slice()),
+    )
+    .expect("a well formed frame")
 }
 
 /// Waits for the next audio block, ignoring state and metadata events.
@@ -1086,4 +1149,159 @@ fn the_requested_quality_survives_a_reconnect() {
 
     assert_eq!((picture.width(), picture.height()), (32, 8));
     assert_eq!(receiver.requested_quality(), StreamQuality::Reduced);
+}
+
+/// Several pictures arrive one after another into the same buffer, and each byte the
+/// transport writes there is the byte the ordinary frame path hands back for the same
+/// picture.
+#[test]
+fn several_pictures_are_delivered_into_one_reused_buffer() {
+    let (sender, target) = source();
+    let buffer_receiver = Receiver::connect(&target).expect("connect the buffer receiver");
+    let frame_receiver = Receiver::connect(&target).expect("connect the frame receiver");
+    wait_for_sessions(&sender, 2);
+
+    let (width, height) = (64, 16);
+    let stride = width as usize * PixelFormat::Rgba8.bytes_per_pixel();
+    let needed = stride * height as usize;
+
+    // One allocation for the whole run: every picture below is written into this same
+    // buffer and nothing in the loop replaces it.
+    let mut buffer = vec![0xAAu8; needed];
+    let address = buffer.as_ptr();
+
+    for seed in 0..4u8 {
+        send_picture(&sender, &gradient(width, height, seed));
+
+        let info = next_into(&buffer_receiver, &mut buffer);
+        let reference = next_picture(&frame_receiver);
+
+        assert_eq!(info.format, PixelFormat::Rgba8);
+        assert_eq!((info.width, info.height), (width, height));
+        assert_eq!(info.stride, stride);
+        assert_eq!(
+            info.pts,
+            reference.pts(),
+            "the buffer path lost the source's timestamp"
+        );
+
+        assert_eq!(reference.data().len(), needed);
+
+        for (written, expected) in buffer
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(reference.data().as_chunks::<4>().0.iter())
+        {
+            assert_eq!(
+                written, expected,
+                "pixel {seed} differs from the frame path"
+            );
+        }
+
+        assert_eq!(
+            buffer.as_ptr(),
+            address,
+            "the caller's buffer was replaced between pictures"
+        );
+    }
+}
+
+/// A slice that cannot hold the picture is refused without a byte written, and the
+/// receiver keeps working for the next picture.
+#[test]
+fn a_receive_buffer_too_small_is_refused_and_the_receiver_carries_on() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect(&target).expect("connect the receiver");
+    wait_for_sessions(&sender, 1);
+
+    let (width, height) = (64, 16);
+    let needed = width as usize * PixelFormat::Rgba8.bytes_per_pixel() * height as usize;
+    let mut short = vec![0xAAu8; needed - 1];
+
+    send_picture(&sender, &gradient(width, height, 1));
+
+    match refused_into(&receiver, &mut short) {
+        ConduitError::BufferTooSmall {
+            needed: reported,
+            available,
+        } => {
+            assert_eq!(
+                reported, needed,
+                "the refusal did not report the required size"
+            );
+            assert_eq!(
+                available,
+                needed - 1,
+                "the refusal did not report what was lent"
+            );
+        }
+        other => panic!("a picture that does not fit was not refused: {other}"),
+    }
+
+    // The conversion never started: the caller's bytes are untouched.
+    assert!(
+        short.iter().all(|&byte| byte == 0xAA),
+        "the refused picture was partially written into the short buffer"
+    );
+
+    // The receiver carried on: the next picture, with a buffer that fits, arrives.
+    let mut full = vec![0u8; needed];
+    send_picture(&sender, &gradient(width, height, 2));
+
+    let info = next_into(&receiver, &mut full);
+
+    assert_eq!((info.width, info.height), (width, height));
+    assert_eq!(
+        info.stride,
+        width as usize * PixelFormat::Rgba8.bytes_per_pixel()
+    );
+}
+
+/// A picture larger than the size the caller planned for is reported with its size
+/// instead of being truncated into the buffer.
+#[test]
+fn a_picture_larger_than_the_buffer_is_reported_not_truncated() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect(&target).expect("connect the receiver");
+    wait_for_sessions(&sender, 1);
+
+    let (width, height) = (64, 16);
+    let planned = width as usize * PixelFormat::Rgba8.bytes_per_pixel() * height as usize;
+    let mut buffer = vec![0xAAu8; planned];
+
+    // A picture four times the size the caller planned for arrives.
+    let (unexpected_width, unexpected_height) = (128, 32);
+    send_picture(&sender, &gradient(unexpected_width, unexpected_height, 3));
+
+    let required = unexpected_width as usize
+        * PixelFormat::Rgba8.bytes_per_pixel()
+        * unexpected_height as usize;
+
+    match refused_into(&receiver, &mut buffer) {
+        ConduitError::BufferTooSmall {
+            needed: reported,
+            available,
+        } => {
+            assert_eq!(
+                reported, required,
+                "the larger picture's size was not reported"
+            );
+            assert_eq!(available, planned);
+        }
+        other => panic!("a picture of an unexpected size was not reported: {other}"),
+    }
+
+    // Not one byte of the larger picture was cropped into the caller's buffer.
+    assert!(
+        buffer.iter().all(|&byte| byte == 0xAA),
+        "the larger picture was truncated into the buffer"
+    );
+
+    // And the receiver still delivers a picture of the size the caller planned for.
+    send_picture(&sender, &gradient(width, height, 4));
+
+    let info = next_into(&receiver, &mut buffer);
+
+    assert_eq!((info.width, info.height), (width, height));
 }

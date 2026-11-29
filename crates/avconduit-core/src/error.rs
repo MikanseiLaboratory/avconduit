@@ -35,6 +35,20 @@ pub enum ConduitError {
     /// A value supplied at run time failed validation.
     Invalid(&'static str),
 
+    /// The receive buffer the caller lent is smaller than the picture that arrived.
+    ///
+    /// Raised by a transport that decodes into memory the caller owns, such as
+    /// [`MediaSource::recv_video_into`](crate::MediaSource::recv_video_into). A
+    /// transport that reports this has written nothing into the buffer: it refuses
+    /// the picture rather than cropping it to fit.
+    BufferTooSmall {
+        /// Bytes the picture needs when its rows are packed tightly.
+        needed: usize,
+
+        /// Bytes the caller lent.
+        available: usize,
+    },
+
     /// An operating system error.
     #[cfg(feature = "std")]
     Io(std::io::Error),
@@ -60,6 +74,10 @@ impl fmt::Display for ConduitError {
             Self::Config(message) => write!(f, "invalid configuration: {message}"),
             Self::Transport(message) => write!(f, "transport failure: {message}"),
             Self::Invalid(what) => write!(f, "invalid value: {what}"),
+            Self::BufferTooSmall { needed, available } => write!(
+                f,
+                "receive buffer is too small: {available} bytes lent, {needed} needed"
+            ),
             #[cfg(feature = "std")]
             Self::Io(error) => write!(f, "{error}"),
         }

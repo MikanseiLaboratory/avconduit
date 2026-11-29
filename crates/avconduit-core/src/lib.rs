@@ -44,7 +44,9 @@ pub use color::{
 pub use config::{DiscoveryConfig, ReceiverConfig, ReconnectPolicy, SenderConfig};
 pub use error::ConduitError;
 pub use event::{Event, Frame, State};
-pub use frame::{AudioFrame, Codec, EncodedFrame, PixelFormat, SampleFormat, VideoFrame};
+pub use frame::{
+    AudioFrame, Codec, EncodedFrame, PictureInfo, PixelFormat, SampleFormat, VideoFrame,
+};
 pub use kinds::Kinds;
 pub use metadata::Metadata;
 pub use quality::StreamQuality;

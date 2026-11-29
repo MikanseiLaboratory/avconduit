@@ -7,6 +7,12 @@
 //! frame is handed to the codec and, when it is one of the five intra layouts,
 //! arrives at the caller as [`Event::Video`].
 //!
+//! A caller that wants the pixels in memory it already owns lends a slice to
+//! [`MediaSource::recv_video_into`] instead: the decoded picture is converted
+//! straight into that slice and described by a [`PictureInfo`], so the delivery
+//! allocates nothing per picture. The codec's own planes are still allocated for
+//! every picture and are not pooled.
+//!
 //! A receiver can also change the stream the source sends without restarting the
 //! session: [`Receiver::request_quality`] writes the quality request element of §3.7 on
 //! the same control connection, and the source follows with its next picture. The
@@ -22,6 +28,7 @@
 //! address rather than by name is this layer's choice, because it never resolved a
 //! name. See [`super`] for the full list of gaps.
 
+use std::collections::VecDeque;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,8 +37,8 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     Codec, ColorMatrix, ColorRange, ConduitError, EncodedFrame, Event, Kinds, MediaSource,
-    Metadata, PeerInfo, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy,
-    State, Statistics, StreamQuality, StreamStats, VideoFrame, planes_to_rgba8,
+    Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig,
+    ReconnectPolicy, State, Statistics, StreamQuality, StreamStats, VideoFrame, planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
@@ -53,6 +60,13 @@ pub const CONNECT_BUDGET: Duration = Duration::from_secs(5);
 // UNVERIFIED: this depth is a local choice; no chapter fixes one.
 const EVENT_QUEUE: usize = 8;
 
+/// How many events a picture-into call may hold back for the next [`Receiver::recv`].
+///
+/// A caller that only ever asks for pictures still has to let a state change or a
+/// metadata document through eventually; the backlog is bounded the same way the
+/// facade bounds the events its typed helpers hold back.
+const DEFERRED_EVENTS: usize = 64;
+
 /// The name this side reports in the identify element (`control.md` §3.7).
 ///
 /// The documents do not fix a receiver's name; this is a local choice.
@@ -66,6 +80,36 @@ pub struct Receiver {
 
     /// The reading thread, joined on shutdown.
     reader: Mutex<Option<JoinHandle<()>>>,
+
+    /// Events a call that asked for a picture held back for the next `recv`.
+    ///
+    /// A caller that only reads pictures would otherwise never see a state change or
+    /// a metadata document that arrived between two of them.
+    deferred: Mutex<VecDeque<Event>>,
+}
+
+/// One item the reading thread hands to the caller.
+///
+/// A decoded picture stays in the codec's own planes until the caller asks for it.
+/// The conversion into RGBA then runs on the caller's thread: [`Receiver::recv`]
+/// converts into a fresh frame, and [`MediaSource::recv_video_into`] converts into
+/// the slice the caller lent, so the caller-buffer path never builds the frame's own
+/// buffer in the first place.
+enum Delivery {
+    /// An event that needs no conversion.
+    Event(Event),
+
+    /// A decoded picture and the stamp the wire carried for it.
+    Picture(Decoded),
+}
+
+/// A decoded picture on its way from the reading thread to the caller.
+struct Decoded {
+    /// The planes the codec produced.
+    picture: Picture,
+
+    /// The source's timestamp, when the wire header carried one.
+    pts: Option<Duration>,
 }
 
 /// Everything the reading thread and the caller share.
@@ -74,8 +118,8 @@ struct Shared {
     /// opening sequence.
     writer: Mutex<Option<Connection>>,
 
-    /// Events waiting for the caller.
-    events: Queue<Event>,
+    /// Deliveries waiting for the caller.
+    events: Queue<Delivery>,
 
     /// Set by [`Receiver::close`] and by the reading thread when it ends.
     closed: AtomicBool,
@@ -168,11 +212,11 @@ impl Receiver {
             audio_dropped: AtomicU64::new(0),
         });
 
-        shared.events.push(Event::State(State::Connecting));
+        push_event(&shared, Event::State(State::Connecting));
 
         let connection = open_session(target, config, &shared)?;
 
-        shared.events.push(Event::State(State::Connected));
+        push_event(&shared, Event::State(State::Connected));
 
         // The reader owns the session and reconnects by the same address when the
         // policy asks for it (§4.4). Reconnecting by address rather than by name is
@@ -187,6 +231,7 @@ impl Receiver {
         Ok(Self {
             shared,
             reader: Mutex::new(Some(reader)),
+            deferred: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -255,6 +300,22 @@ impl Receiver {
         connection.write_text(Kind::Control, &document)
     }
 
+    /// Takes an event a picture call held back for the next [`Receiver::recv`].
+    fn take_deferred(&self) -> Option<Event> {
+        lock(&self.deferred).pop_front()
+    }
+
+    /// Holds an event back for the next [`Receiver::recv`], bounding the backlog.
+    fn hold_back(&self, event: Event) {
+        let mut deferred = lock(&self.deferred);
+
+        if deferred.len() >= DEFERRED_EVENTS {
+            deferred.pop_front();
+        }
+
+        deferred.push_back(event);
+    }
+
     /// The header of the most recent picture the source sent.
     ///
     /// Tests use this to read the wire header (`video.md` §3.2) rather than infer its
@@ -284,7 +345,56 @@ impl Receiver {
 
 impl MediaSource for Receiver {
     fn recv(&self, timeout: Duration) -> Option<Event> {
-        self.shared.events.pop_timeout(timeout)
+        if let Some(event) = self.take_deferred() {
+            return Some(event);
+        }
+
+        let deadline = Instant::now().checked_add(timeout);
+
+        loop {
+            let wait = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => timeout,
+            };
+
+            match self.shared.events.pop_timeout(wait)? {
+                Delivery::Event(event) => return Some(event),
+                Delivery::Picture(decoded) => match to_video(&decoded) {
+                    Ok(frame) => return Some(Event::Video(frame)),
+                    Err(error) => {
+                        log::warn!("ignoring a picture that cannot be converted to RGBA: {error}");
+                        self.shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+            }
+        }
+    }
+
+    fn recv_video_into(
+        &self,
+        timeout: Duration,
+        out: &mut [u8],
+    ) -> Result<Option<PictureInfo>, ConduitError> {
+        let deadline = Instant::now().checked_add(timeout);
+
+        loop {
+            let wait = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => timeout,
+            };
+
+            let Some(delivery) = self.shared.events.pop_timeout(wait) else {
+                return Ok(None);
+            };
+
+            match delivery {
+                Delivery::Picture(decoded) => return picture_into(&decoded, out).map(Some),
+                // Audio, metadata, a state change or a compressed picture is not what
+                // this call was asked for; keep it for the next `recv` rather than
+                // dropping it on the floor.
+                Delivery::Event(event) => self.hold_back(event),
+            }
+        }
     }
 
     fn set_tally(&self, on: bool) -> Result<(), ConduitError> {
@@ -488,9 +598,7 @@ fn read_loop(
         };
 
         attempt = attempt.saturating_add(1);
-        shared
-            .events
-            .push(Event::State(State::Reconnecting { attempt }));
+        push_event(&shared, Event::State(State::Reconnecting { attempt }));
 
         let delay = backoff(min, max, attempt);
         log::debug!("reconnecting in {delay:?} (attempt {attempt})");
@@ -503,7 +611,7 @@ fn read_loop(
             Ok(next) => {
                 connection = next;
                 attempt = 0;
-                shared.events.push(Event::State(State::Connected));
+                push_event(&shared, Event::State(State::Connected));
             }
             Err(error) => {
                 log::debug!("reconnect failed: {error}");
@@ -512,7 +620,7 @@ fn read_loop(
     }
 
     if !shared.closed.swap(true, Ordering::Relaxed) {
-        shared.events.push(Event::State(State::Disconnected));
+        push_event(&shared, Event::State(State::Disconnected));
     }
 
     shared.events.close();
@@ -573,7 +681,7 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
                         }
                     }
                 } else {
-                    if shared.events.push(Event::Metadata(Metadata::new(text))) {
+                    if push_event(shared, Event::Metadata(Metadata::new(text))) {
                         log::debug!("dropped a metadata document: the caller is behind");
                     }
 
@@ -653,7 +761,7 @@ fn handle_audio(frame: Frame, shared: &Shared) {
         .audio_bytes
         .fetch_add(block.data().len() as u64, Ordering::Relaxed);
 
-    if shared.events.push(Event::Audio(block)) {
+    if push_event(shared, Event::Audio(block)) {
         shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -767,21 +875,12 @@ fn handle_picture(frame: Frame, shared: &Shared) {
             }
         };
 
-        let video = match to_video(&picture) {
-            Ok(video) => video,
-            Err(error) => {
-                log::warn!("ignoring a picture that cannot be converted to RGBA: {error}");
-                shared.video_dropped.fetch_add(1, Ordering::Relaxed);
-
-                return;
-            }
-        };
-
         // The source's own place on the clock (`video.md` §3.2). Zero is "the peer
-        // did not stamp this picture", which must not become 1970.
-        let video = match wire_time(header.timestamp) {
-            Some(pts) => video.with_pts(pts),
-            None => video,
+        // did not stamp this picture", which must not become 1970. The stamp travels
+        // beside the planes so that both delivery paths report it.
+        let decoded = Decoded {
+            picture,
+            pts: wire_time(header.timestamp),
         };
 
         shared.video_frames.fetch_add(1, Ordering::Relaxed);
@@ -789,7 +888,10 @@ fn handle_picture(frame: Frame, shared: &Shared) {
             .video_bytes
             .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
 
-        if shared.events.push(Event::Video(video)) {
+        // The picture is converted on the caller's thread: a caller that lends a
+        // buffer has it written straight into that memory, and one that calls `recv`
+        // gets the same frame it always did.
+        if shared.events.push(Delivery::Picture(decoded)) {
             shared.video_dropped.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -822,7 +924,7 @@ fn handle_picture(frame: Frame, shared: &Shared) {
                 .video_bytes
                 .fetch_add(encoded.data.len() as u64, Ordering::Relaxed);
 
-            if shared.events.push(Event::Encoded(encoded)) {
+            if push_event(shared, Event::Encoded(encoded)) {
                 shared.video_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -848,15 +950,77 @@ fn wire_time(stamp: i64) -> Option<Duration> {
     Some(Duration::from_nanos(hundred_ns.checked_mul(100)?))
 }
 
-/// Converts a decoded picture to one RGBA frame.
+/// Offers an event that needs no conversion to the caller.
+///
+/// Returns whether the queue had to drop the oldest item to make room.
+fn push_event(shared: &Shared, event: Event) -> bool {
+    shared.events.push(Delivery::Event(event))
+}
+
+/// Converts a decoded picture to one RGBA frame, allocating its buffer.
 ///
 /// The colour description defaults to Rec. 709 at limited range, which is what the
 /// protocol assumes when the frame metadata says nothing (`video.md` §2.4).
 // UNVERIFIED: the frame metadata's colour-info element is not parsed, so a picture
 // that declares another matrix or range is still converted as Rec. 709 limited.
-fn to_video(picture: &Picture) -> Result<VideoFrame, ConduitError> {
+fn to_video(decoded: &Decoded) -> Result<VideoFrame, ConduitError> {
+    let planar = planar(&decoded.picture);
+    let width = planar.luma.width;
+    let height = planar.luma.height;
+    let needed = rgba_bytes(width, height)?;
+    let mut rgba = vec![0u8; needed];
+
+    planes_to_rgba8(&planar, &mut rgba, ColorMatrix::BT709, ColorRange::Limited)?;
+
+    let frame = VideoFrame::new(
+        PixelFormat::Rgba8,
+        width,
+        height,
+        Arc::from(rgba.into_boxed_slice()),
+    )?;
+
+    Ok(match decoded.pts {
+        Some(pts) => frame.with_pts(pts),
+        None => frame,
+    })
+}
+
+/// Converts a decoded picture into the caller's own slice.
+///
+/// Nothing is allocated: the planes the decoder produced are borrowed and the kernel
+/// writes RGBA straight into `out`. A slice that cannot hold the whole picture is
+/// refused before a single byte is written, so the caller's memory is never cropped
+/// into or overrun.
+fn picture_into(decoded: &Decoded, out: &mut [u8]) -> Result<PictureInfo, ConduitError> {
+    let planar = planar(&decoded.picture);
+    let width = planar.luma.width;
+    let height = planar.luma.height;
+    let needed = rgba_bytes(width, height)?;
+
+    let available = out.len();
+
+    // `get_mut` is both the size check and the slice that the kernel may write; it
+    // cannot reach past the end of what the caller lent.
+    let target = out
+        .get_mut(..needed)
+        .ok_or(ConduitError::BufferTooSmall { needed, available })?;
+
+    planes_to_rgba8(&planar, target, ColorMatrix::BT709, ColorRange::Limited)?;
+
+    Ok(PictureInfo {
+        format: PixelFormat::Rgba8,
+        width,
+        height,
+        stride: width as usize * PixelFormat::Rgba8.bytes_per_pixel(),
+        pts: decoded.pts,
+    })
+}
+
+/// Borrows the planes of one decoded picture.
+fn planar(picture: &Picture) -> PlanarPicture<'_> {
     let planes = &picture.planes;
-    let planar = PlanarPicture {
+
+    PlanarPicture {
         luma: view(&planes[0]),
         cb: view(&planes[1]),
         cr: view(&planes[2]),
@@ -865,24 +1029,15 @@ fn to_video(picture: &Picture) -> Result<VideoFrame, ConduitError> {
         } else {
             Some(view(&planes[3]))
         },
-    };
+    }
+}
 
-    let width = planar.luma.width;
-    let height = planar.luma.height;
-    let needed = (width as usize)
+/// The bytes one tightly packed RGBA8 picture of this geometry needs.
+fn rgba_bytes(width: u32, height: u32) -> Result<usize, ConduitError> {
+    (width as usize)
         .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or(ConduitError::Invalid("picture size overflows"))?;
-    let mut rgba = vec![0u8; needed];
-
-    planes_to_rgba8(&planar, &mut rgba, ColorMatrix::BT709, ColorRange::Limited)?;
-
-    VideoFrame::new(
-        PixelFormat::Rgba8,
-        width,
-        height,
-        Arc::from(rgba.into_boxed_slice()),
-    )
+        .and_then(|pixels| pixels.checked_mul(PixelFormat::Rgba8.bytes_per_pixel()))
+        .ok_or(ConduitError::Invalid("picture size overflows"))
 }
 
 /// Borrows one decoded plane.

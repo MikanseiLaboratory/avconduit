@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "async")]
 use avconduit_core::Notifier;
 use avconduit_core::{
-    AudioFrame, ConduitError, Event, MediaSource, PeerInfo, ReceiverConfig, SourceId, Statistics,
-    StreamQuality, Transport, VideoFrame,
+    AudioFrame, ConduitError, Event, MediaSource, PeerInfo, PictureInfo, PixelFormat,
+    ReceiverConfig, SourceId, Statistics, StreamQuality, Transport, VideoFrame,
 };
 
 /// How many events may be held back while the caller asks for a specific kind.
@@ -19,7 +19,10 @@ const DEFERRED_LIMIT: usize = 64;
 /// [`Receiver::recv`] returns whatever arrives next. The typed helpers
 /// ([`Receiver::recv_video`], [`Receiver::recv_audio_timeout`]) skip events of
 /// other kinds and keep them for the next [`Receiver::recv`], so asking for
-/// video never discards audio.
+/// video never discards audio. [`Receiver::recv_video_into`] is the same request
+/// as [`Receiver::recv_video`], with the pixels written into a slice the caller
+/// lends instead of a frame the transport allocates; the transport's decode scratch
+/// is still allocated per picture.
 pub struct Receiver {
     source: Arc<dyn MediaSource>,
     id: SourceId,
@@ -155,6 +158,56 @@ impl Receiver {
         })
     }
 
+    /// Waits up to `timeout` for the next picture and writes it into `out`.
+    ///
+    /// This is [`Receiver::recv_video`] without the frame allocation. The transport
+    /// converts the decoded picture straight into the slice the caller lends and
+    /// returns a [`PictureInfo`] describing what it wrote, so a loop that reuses one
+    /// buffer — a player uploading to a texture, a recorder writing into a mapped
+    /// file, a test measuring delivery — allocates nothing per picture for the
+    /// delivery itself.
+    ///
+    /// What is still allocated is the transport's own decode scratch: the planes the
+    /// decoder produces for every picture are not pooled, and this call does not
+    /// change that. Only the second buffer the ordinary path builds, converts into and
+    /// hands over as a [`VideoFrame`] is skipped.
+    ///
+    /// The picture is written as tightly packed RGBA8. `out` has to hold all of it: a
+    /// slice that is too small is refused with [`ConduitError::BufferTooSmall`] before
+    /// anything is written, so a picture is reported rather than truncated and the
+    /// slice never receives a partial one. The refused picture is consumed by the call
+    /// rather than kept for a retry, so a caller that resizes asks for the next
+    /// picture. A picture that fits is written whole, and the [`PictureInfo`] reports
+    /// its true width, height and stride — a caller that planned for one size checks
+    /// those fields instead of assuming the picture that arrived has the planned
+    /// size.
+    ///
+    /// The return value follows [`Receiver::recv`]: `Ok(None)` means nothing arrived
+    /// within `timeout`. Events of other kinds are kept for the next call. A picture
+    /// this receiver is already holding back for another typed helper (a
+    /// [`Receiver::recv_audio_timeout`] that saw video first) is delivered here from
+    /// its shared buffer rather than left behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when the transport cannot decode into a
+    /// caller's buffer — the audio transport and a test double report this — and the
+    /// transport's own error when the conversion fails.
+    pub fn recv_video_into(
+        &self,
+        timeout: Duration,
+        out: &mut [u8],
+    ) -> Result<Option<PictureInfo>, ConduitError> {
+        // A picture held back while another typed helper waited for a different kind
+        // is still one the caller paid to receive; copy it into the buffer rather than
+        // waiting for a new one to arrive.
+        if let Some(frame) = self.take_deferred_video() {
+            return frame_into(&frame, out).map(Some);
+        }
+
+        self.source.recv_video_into(timeout, out)
+    }
+
     /// Waits up to `timeout` for the next block of audio.
     ///
     /// Events of other kinds are kept for the next call.
@@ -202,6 +255,19 @@ impl Receiver {
 
     fn pop_deferred(&self) -> Option<Event> {
         lock(&self.deferred).pop_front()
+    }
+
+    /// Takes a picture an earlier call held back while it waited for another kind.
+    fn take_deferred_video(&self) -> Option<VideoFrame> {
+        let mut deferred = lock(&self.deferred);
+        let index = deferred
+            .iter()
+            .position(|event| matches!(event, Event::Video(_)))?;
+
+        match deferred.remove(index) {
+            Some(Event::Video(frame)) => Some(frame),
+            _ => None,
+        }
     }
 
     fn push_deferred(&self, event: Event) {
@@ -257,6 +323,45 @@ impl std::fmt::Debug for Receiver {
             .field("source", &self.id)
             .finish_non_exhaustive()
     }
+}
+
+/// Copies one picture the receiver already holds into the caller's own slice.
+///
+/// A held-back picture has already been converted, so there is no conversion left to
+/// skip; only the copy into the caller's memory remains, and it allocates nothing.
+fn frame_into(frame: &VideoFrame, out: &mut [u8]) -> Result<PictureInfo, ConduitError> {
+    if frame.format() != PixelFormat::Rgba8 {
+        return Err(ConduitError::Unsupported(
+            "delivering a picture in a layout other than RGBA8 into a caller's buffer",
+        ));
+    }
+
+    let width = frame.width();
+    let height = frame.height();
+    let stride = (width as usize)
+        .checked_mul(PixelFormat::Rgba8.bytes_per_pixel())
+        .ok_or(ConduitError::Invalid("picture row size overflows"))?;
+    let needed = stride
+        .checked_mul(height as usize)
+        .ok_or(ConduitError::Invalid("picture size overflows"))?;
+    let available = out.len();
+    let target = out
+        .get_mut(..needed)
+        .ok_or(ConduitError::BufferTooSmall { needed, available })?;
+
+    for y in 0..height {
+        let row = frame.row(y);
+        let start = y as usize * stride;
+        target[start..start + row.len()].copy_from_slice(row);
+    }
+
+    Ok(PictureInfo {
+        format: PixelFormat::Rgba8,
+        width,
+        height,
+        stride,
+        pts: frame.pts(),
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

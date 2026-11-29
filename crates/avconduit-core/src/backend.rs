@@ -14,7 +14,7 @@ use core::time::Duration;
 use crate::config::{ReceiverConfig, SenderConfig};
 use crate::error::ConduitError;
 use crate::event::Event;
-use crate::frame::{AudioFrame, EncodedFrame, VideoFrame};
+use crate::frame::{AudioFrame, EncodedFrame, PictureInfo, VideoFrame};
 use crate::kinds::Kinds;
 use crate::metadata::Metadata;
 use crate::quality::StreamQuality;
@@ -214,6 +214,60 @@ pub trait MediaSink: Send + Sync {
 pub trait MediaSource: Send + Sync {
     /// Waits up to `timeout` for the next event.
     fn recv(&self, timeout: Duration) -> Option<Event>;
+
+    /// Waits up to `timeout` for the next picture and writes it into `out`.
+    ///
+    /// This is the caller-buffer form of the media path: instead of handing back a
+    /// [`VideoFrame`](crate::VideoFrame) whose pixels the transport allocated, the
+    /// transport converts the picture straight into the slice the caller lends and
+    /// returns a [`PictureInfo`](crate::PictureInfo) saying what it wrote. A caller
+    /// that reuses one buffer in a loop — a player uploading to a texture, a recorder
+    /// writing into a mapped file, a test timing delivery — allocates nothing per
+    /// picture for the delivery itself.
+    ///
+    /// The transport's decoder is not pooled: it still allocates the planes it decodes
+    /// into for every picture, and this call only skips the second buffer that the
+    /// ordinary frame path builds and converts into. The whole path is therefore not
+    /// allocation-free, and this method does not claim it is.
+    ///
+    /// The picture is written as tightly packed RGBA8. A buffer that cannot hold the
+    /// whole picture is refused with
+    /// [`ConduitError::BufferTooSmall`](crate::ConduitError::BufferTooSmall) and
+    /// nothing is written; a transport never crops a picture to fit. The refused
+    /// picture is consumed by the call rather than kept for a retry, so a caller that
+    /// learns the size and resizes asks the source for the next picture and a live
+    /// source sends it. A picture that fits is written whole, and its true geometry
+    /// comes back in the [`PictureInfo`](crate::PictureInfo): a caller that planned for
+    /// a fixed size must check it rather than assume the planned size was what
+    /// arrived.
+    ///
+    /// Returns `Ok(None)` when no picture arrived within `timeout` or the session
+    /// ended, exactly as [`MediaSource::recv`] does. Events of other kinds that arrive
+    /// meanwhile are held back for the next [`MediaSource::recv`]; a compressed
+    /// picture is one of them, because this path only carries pictures the transport
+    /// itself can decode.
+    ///
+    /// The default reports [`ConduitError::Unsupported`]: a transport that cannot
+    /// decode, or that builds its frame before a caller can lend a buffer, does not
+    /// have this path.
+    ///
+    /// # Errors
+    ///
+    /// [`ConduitError::Unsupported`] when the transport has no such path,
+    /// [`ConduitError::BufferTooSmall`](crate::ConduitError::BufferTooSmall) when
+    /// `out` cannot hold the picture, and the transport's own error when the
+    /// conversion fails.
+    fn recv_video_into(
+        &self,
+        timeout: Duration,
+        out: &mut [u8],
+    ) -> Result<Option<PictureInfo>, ConduitError> {
+        let _ = (timeout, out);
+
+        Err(ConduitError::Unsupported(
+            "receiving a picture into a caller's buffer",
+        ))
+    }
 
     /// Takes the next event if one is already waiting.
     fn try_recv(&self) -> Option<Event> {

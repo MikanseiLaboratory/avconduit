@@ -114,6 +114,13 @@
 //! - **The receiver's event queue is a local choice.** It holds eight events and
 //!   drops the oldest when a burst outruns the caller, because inline media is
 //!   lossy for a slow consumer (`transport.md` §4.1). The documents give no depth.
+//! - **A caller can lend the picture buffer.** [`MediaSource::recv_video_into`](avconduit_core::MediaSource::recv_video_into)
+//!   leaves the decoded picture in the codec's planes until the caller asks for it and
+//!   converts it straight into the caller's slice, so a loop that reuses one buffer
+//!   allocates nothing per picture for the delivery. The decoder's own planes are
+//!   still allocated for every picture; they are not pooled. A slice too small for
+//!   the picture is refused with [`ConduitError::BufferTooSmall`](avconduit_core::ConduitError::BufferTooSmall)
+//!   before anything is written, so the transport never truncates a picture to fit.
 //! - **The tally echo is broadcast to every session.** §3.7 has the source push the
 //!   combined tally to every receiver; the combination is the OR across sessions, and
 //!   a change — including back to all-false — goes to all of them.

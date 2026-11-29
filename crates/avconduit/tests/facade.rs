@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit::{
-    AudioFrame, ConduitError, Discovery, DiscoveryConfig, Kinds, PixelFormat, Receiver,
-    ReceiverConfig, ReconnectPolicy, SampleFormat, Sender, SenderConfig, StreamQuality, Transport,
-    VideoFrame, available_transports,
+    AudioFrame, ConduitError, Discovery, DiscoveryConfig, Kinds, PictureInfo, PixelFormat,
+    Receiver, ReceiverConfig, ReconnectPolicy, SampleFormat, Sender, SenderConfig, StreamQuality,
+    Transport, VideoFrame, available_transports,
 };
 
 #[test]
@@ -211,6 +211,84 @@ fn round_trip(
                 return picture;
             }
         }
+    }
+}
+
+/// Offers pictures until one arrives into the caller's own buffer.
+///
+/// Like [`round_trip`], the first offers wait out the moment before the receiver has
+/// built its media path.
+#[cfg(feature = "relay")]
+fn round_trip_into(
+    sender: &Sender,
+    receiver: &Receiver,
+    frame: &VideoFrame,
+    out: &mut [u8],
+) -> PictureInfo {
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the receiver never delivered a picture into the buffer"
+        );
+
+        match sender.send_video(frame.clone()) {
+            Ok(()) | Err(ConduitError::Backpressure) => {}
+            Err(error) => panic!("the source could not send a picture: {error}"),
+        }
+
+        let poll = Instant::now() + Duration::from_millis(50);
+
+        while Instant::now() < poll {
+            match receiver.recv_video_into(Duration::from_millis(10), out) {
+                Ok(Some(info)) => return info,
+                Ok(None) => continue,
+                Err(error) => panic!("the receiver refused a picture that fits: {error}"),
+            }
+        }
+    }
+}
+
+/// The facade exposes the caller's-buffer path and writes the same picture into one
+/// buffer over and over.
+#[cfg(feature = "relay")]
+#[test]
+fn the_facade_delivers_pictures_into_a_reused_buffer() {
+    let (sender, receiver) = loopback_source();
+
+    let (width, height) = (64, 16);
+    let needed = width as usize * PixelFormat::Rgba8.bytes_per_pixel() * height as usize;
+
+    // One buffer for the whole run: the delivery writes into it and nothing here
+    // replaces it.
+    let mut buffer = vec![0xAAu8; needed];
+    let address = buffer.as_ptr();
+
+    for round in 0..3 {
+        let info = round_trip_into(&sender, &receiver, &grey(width, height), &mut buffer);
+
+        assert_eq!(info.format, PixelFormat::Rgba8, "round {round}");
+        assert_eq!((info.width, info.height), (width, height), "round {round}");
+        assert_eq!(
+            info.stride,
+            width as usize * PixelFormat::Rgba8.bytes_per_pixel()
+        );
+        assert!(
+            info.pts.is_some(),
+            "round {round} lost the source's timestamp"
+        );
+
+        // The source encoded mid-grey, so every delivered pixel is still mid-grey.
+        for pixel in buffer.as_chunks::<4>().0 {
+            assert_eq!(pixel, &[128, 128, 128, 0xFF], "round {round}");
+        }
+
+        assert_eq!(
+            buffer.as_ptr(),
+            address,
+            "the caller's buffer was replaced between pictures"
+        );
     }
 }
 
