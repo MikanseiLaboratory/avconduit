@@ -183,6 +183,216 @@ pub const GROUPS: &str = "groups";
 /// Child element of [`GROUPS`] naming one group (`discovery.md` §3.10).
 pub const GROUP: &str = "group";
 
+/// The device a monitoring connection advertises or watches is a receiver
+/// (`discovery.md` §3.9, §3.13, §3.14).
+pub const RECEIVER: &str = "receiver";
+
+/// Root element of the list of receiver advertisements a monitor is sent
+/// (`discovery.md` §3.14).
+pub const RECEIVERS: &str = "receivers";
+
+/// Child element of a receiver advertisement holding its identifier
+/// (`discovery.md` §3.13).
+pub const RECEIVER_ID: &str = "receiver_id";
+
+/// Child element of a source advertisement holding its identifier
+/// (`discovery.md` §3.13).
+pub const SOURCE_ID: &str = "source_id";
+
+/// The third element of a device advertisement's first message
+/// (`discovery.md` §3.9).
+pub const ADVERTISER: &str = "advertiser";
+
+/// The third element of a device monitor's first message (`discovery.md` §3.9).
+pub const LISTENER: &str = "listener";
+
+/// Child element of an event naming the monitor listener it is for
+/// (`discovery.md` §3.14).
+pub const LISTENER_ID: &str = "listener_id";
+
+/// The lone element that accepts a device advertisement (`discovery.md` §3.12).
+pub const COMPATIBLE: &str = "compatible";
+
+/// The element a monitor sends to list every source advertisement
+/// (`discovery.md` §3.14).
+pub const QUERY_SOURCES: &str = "query_sources";
+
+/// The element a monitor sends to list every receiver advertisement
+/// (`discovery.md` §3.14).
+pub const QUERY_RECEIVERS: &str = "query_receivers";
+
+/// Root element of an event document, both from an advertiser and from the
+/// server (`discovery.md` §3.14).
+pub const MONITOR_EVENTS: &str = "monitor_events";
+
+/// Child element of [`MONITOR_EVENTS`] naming whether the event is about a
+/// source or a receiver (`discovery.md` §3.14).
+pub const EVENTS_TYPE: &str = "events_type";
+
+/// The element a monitor sends to subscribe or unsubscribe to one device
+/// (`discovery.md` §3.14).
+pub const MONITOR_REQUEST: &str = "monitor_request";
+
+/// Child element of [`MONITOR_REQUEST`] wrapping the property names wanted
+/// (`discovery.md` §3.14).
+pub const MONITOR_CAPABILITIES: &str = "monitor_capabilities";
+
+/// Child element naming one monitorable property (`discovery.md` §3.13,
+/// §3.14).
+pub const PROPERTY: &str = "property";
+
+/// Attribute of [`PROPERTY`] declaring whether a monitor is subscribed
+/// without asking (`discovery.md` §3.13).
+pub const AUTOSUB: &str = "autosub";
+
+/// Attribute of [`PROPERTY`] carrying a property's current value
+/// (`discovery.md` §3.14).
+pub const VALUE: &str = "value";
+
+/// Element a monitor sends to have an advertiser execute a command
+/// (`discovery.md` §3.14).
+pub const CONTROL_RECEIVER: &str = "control_receiver";
+
+/// Child element of [`RECEIVER`] and [`SOURCE`] wrapping what the device
+/// advertises (`discovery.md` §3.13).
+pub const CAPABILITY_LIST: &str = "capabilities";
+
+/// Child element of [`RECEIVER`] wrapping the control commands it accepts
+/// (`discovery.md` §3.13).
+pub const CONTROL_CAPABILITIES: &str = "control_capabilities";
+
+/// Child element naming one control command (`discovery.md` §3.13, §3.14).
+pub const COMMAND: &str = "command";
+
+/// Child element of [`COMMAND`] carrying one argument (`discovery.md` §3.13,
+/// §3.14).
+pub const ARG: &str = "arg";
+
+/// The control command that asks a receiver to connect to a source
+/// (`discovery.md` §3.13, §3.14).
+pub const CONNECT: &str = "connect";
+
+/// The element an advertiser is sent when one monitor stops listening
+/// (`discovery.md` §3.14).
+pub const REMOVE_LISTENER: &str = "remove_listener";
+
+/// Wrapper for source advertisements whose advertiser disconnected
+/// (`discovery.md` §3.14).
+pub const REMOVE_SOURCES: &str = "remove_sources";
+
+/// Wrapper for receiver advertisements whose advertiser disconnected
+/// (`discovery.md` §3.14).
+pub const REMOVE_RECEIVERS: &str = "remove_receivers";
+
+/// Attribute of [`MONITOR_REQUEST`] that turns a subscription off
+/// (`discovery.md` §3.14).
+pub const UNSUBSCRIBE: &str = "unsubscribe";
+
+/// Child element of a receiver advertisement naming its input identifier
+/// (`discovery.md` §3.13).
+pub const INPUT_ID: &str = "input_id";
+
+/// Child element of a receiver advertisement naming its input
+/// (`discovery.md` §3.13).
+pub const INPUT_NAME: &str = "input_name";
+
+/// Child element of a receiver advertisement naming what kind of device it is
+/// (`discovery.md` §3.13).
+pub const RECEIVER_TYPE: &str = "type";
+
+/// The device type a receiver advertisement carries (`discovery.md` §3.13).
+pub const RECEIVER_TYPE_VIDEO: &str = "video";
+
+/// The input name the receiver advertisement shape shows (`discovery.md`
+/// §3.13).
+pub const INPUT_NAME_DEFAULT: &str = "IDN";
+
+/// The length of a listener identifier (`discovery.md` §3.12, §3.14).
+pub const LISTENER_ID_LENGTH: usize = 63;
+
+/// The characters a listener identifier is drawn from (`discovery.md` §3.12).
+pub const LISTENER_ID_ALPHABET: &[u8] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// The type name of a string property (`discovery.md` §3.13).
+pub const PROPERTY_STRING: &str = "string";
+
+/// The type name of a boolean property (`discovery.md` §3.13).
+pub const PROPERTY_BOOL: &str = "bool";
+
+/// The type name of an integer property (`discovery.md` §3.13).
+pub const PROPERTY_INT: &str = "int";
+
+/// The six source properties that are only reported to a subscriber that asked
+/// for them by name, and then at most once every five seconds
+/// (`discovery.md` §3.13).
+pub const COUNTER_PROPERTIES: &[&str] = &[
+    "video-frames-sent",
+    "video-bytes-sent",
+    "audio-frames-sent",
+    "audio-bytes-sent",
+    "metadata-frames-sent",
+    "metadata-bytes-sent",
+];
+
+/// The monitorable properties a receiver advertisement declares
+/// (`discovery.md` §3.13), each as a name and the type name it reports.
+pub const RECEIVER_PROPERTIES: &[(&str, &str)] = &[
+    ("sdk-version", PROPERTY_STRING),
+    ("source-name", PROPERTY_STRING),
+    ("source-url", PROPERTY_STRING),
+    ("connection-state", PROPERTY_STRING),
+    ("audio-present", PROPERTY_BOOL),
+    ("audio-codec", PROPERTY_STRING),
+    ("audio-channels", PROPERTY_INT),
+    ("audio-sample-rate", PROPERTY_INT),
+    ("audio-receive-mode", PROPERTY_STRING),
+    ("video-present", PROPERTY_BOOL),
+    ("video-codec", PROPERTY_STRING),
+    ("video-resolution", PROPERTY_STRING),
+    ("video-frame-rate", PROPERTY_STRING),
+    ("video-frame-type", PROPERTY_STRING),
+    ("video-color-primaries", PROPERTY_STRING),
+    ("video-transfer-function", PROPERTY_STRING),
+    ("video-matrix-coefficients", PROPERTY_STRING),
+    ("video-has-alpha", PROPERTY_BOOL),
+    ("video-receive-mode", PROPERTY_STRING),
+];
+
+/// The monitorable properties a source advertisement declares
+/// (`discovery.md` §3.13), each as a name and the type name it reports.
+///
+/// It is the receiver list without the two receive-mode properties, plus the
+/// connected-receiver and tally counters and the six rate counters.
+pub const SOURCE_PROPERTIES: &[(&str, &str)] = &[
+    ("sdk-version", PROPERTY_STRING),
+    ("source-name", PROPERTY_STRING),
+    ("source-url", PROPERTY_STRING),
+    ("connection-state", PROPERTY_STRING),
+    ("audio-present", PROPERTY_BOOL),
+    ("audio-codec", PROPERTY_STRING),
+    ("audio-channels", PROPERTY_INT),
+    ("audio-sample-rate", PROPERTY_INT),
+    ("video-present", PROPERTY_BOOL),
+    ("video-codec", PROPERTY_STRING),
+    ("video-resolution", PROPERTY_STRING),
+    ("video-frame-rate", PROPERTY_STRING),
+    ("video-frame-type", PROPERTY_STRING),
+    ("video-color-primaries", PROPERTY_STRING),
+    ("video-transfer-function", PROPERTY_STRING),
+    ("video-matrix-coefficients", PROPERTY_STRING),
+    ("video-has-alpha", PROPERTY_BOOL),
+    ("connected-receivers", PROPERTY_INT),
+    ("tally-on-program", PROPERTY_BOOL),
+    ("tally-on-preview", PROPERTY_BOOL),
+    ("video-frames-sent", PROPERTY_INT),
+    ("video-bytes-sent", PROPERTY_INT),
+    ("audio-frames-sent", PROPERTY_INT),
+    ("audio-bytes-sent", PROPERTY_INT),
+    ("metadata-frames-sent", PROPERTY_INT),
+    ("metadata-bytes-sent", PROPERTY_INT),
+];
+
 // -------------------------------------------------------------------- discovery
 
 /// The service type sources are published under (`discovery.md` §2).
@@ -258,6 +468,40 @@ mod tests {
             (SOURCE_PORT, "port"),
             (GROUPS, "groups"),
             (GROUP, "group"),
+            (RECEIVER, "receiver"),
+            (RECEIVERS, "receivers"),
+            (RECEIVER_ID, "receiver_id"),
+            (SOURCE_ID, "source_id"),
+            (ADVERTISER, "advertiser"),
+            (LISTENER, "listener"),
+            (LISTENER_ID, "listener_id"),
+            (COMPATIBLE, "compatible"),
+            (QUERY_SOURCES, "query_sources"),
+            (QUERY_RECEIVERS, "query_receivers"),
+            (MONITOR_EVENTS, "monitor_events"),
+            (EVENTS_TYPE, "events_type"),
+            (MONITOR_REQUEST, "monitor_request"),
+            (MONITOR_CAPABILITIES, "monitor_capabilities"),
+            (PROPERTY, "property"),
+            (AUTOSUB, "autosub"),
+            (VALUE, "value"),
+            (CONTROL_RECEIVER, "control_receiver"),
+            (CONTROL_CAPABILITIES, "control_capabilities"),
+            (COMMAND, "command"),
+            (ARG, "arg"),
+            (CONNECT, "connect"),
+            (REMOVE_LISTENER, "remove_listener"),
+            (REMOVE_SOURCES, "remove_sources"),
+            (REMOVE_RECEIVERS, "remove_receivers"),
+            (UNSUBSCRIBE, "unsubscribe"),
+            (INPUT_ID, "input_id"),
+            (INPUT_NAME, "input_name"),
+            (RECEIVER_TYPE, "type"),
+            (RECEIVER_TYPE_VIDEO, "video"),
+            (INPUT_NAME_DEFAULT, "IDN"),
+            (PROPERTY_STRING, "string"),
+            (PROPERTY_BOOL, "bool"),
+            (PROPERTY_INT, "int"),
             (SERVICE_TYPE, "_ndi._tcp.local."),
             (TXT_GROUPS, "groups"),
             (TXT_ROUTING, "routing"),

@@ -7,13 +7,18 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::client::{self, Registration};
+use super::clock::ManualClock;
+use super::device::{Device, DeviceKind};
 use super::message;
 use super::server::Server;
-use super::{SERVICE_TYPE, groups_from_txt, host_name, locator_of};
+use super::{
+    Advertisement, Monitor, MonitorEvent, SERVICE_TYPE, groups_from_txt, host_name, locator_of,
+};
 use crate::wire::names;
 
 /// A locator is stable across calls and distinct between names.
@@ -173,7 +178,61 @@ fn read_message(stream: &mut TcpStream) -> Vec<u8> {
     }
 }
 
-/// Connects a finder and reads its first, full list.
+/// Waits until the monitor reports an event matching `wanted`, failing when none
+/// ever arrives.
+fn wait_for_event(monitor: &Monitor, mut wanted: impl FnMut(&MonitorEvent) -> bool) {
+    wait_until(|| monitor.poll_events().iter().any(&mut wanted));
+}
+
+/// Fails when the monitor reports any event within a short window.
+///
+/// The window is deliberately short: the test asserts that nothing was sent, so a
+/// late event is what matters, and a quiet loopback connection has nothing to
+/// deliver.
+fn expect_no_event(monitor: &Monitor) {
+    let deadline = Instant::now() + Duration::from_millis(250);
+
+    while Instant::now() < deadline {
+        let events = monitor.poll_events();
+
+        assert!(events.is_empty(), "an unexpected event arrived: {events:?}");
+
+        thread::sleep(POLL);
+    }
+}
+
+/// A source advertisement on `server`, waited for until the server holds it.
+fn source_advertisement(server: &Server, name: &str, port: u16) -> Advertisement {
+    let advertisement =
+        Advertisement::source(server.local_addr(), name, port).expect("announce the source");
+    let id = advertisement.id().to_owned();
+
+    wait_until(|| server.devices().iter().any(|device| device.id() == id));
+
+    advertisement
+}
+
+/// A monitor that is subscribed to `id` and whose subscription the advertiser has
+/// noticed, so a later property change cannot race the subscription.
+fn subscribed_monitor(
+    server: &Server,
+    advertisement: &Advertisement,
+    properties: &[&str],
+) -> Monitor {
+    let monitor = Monitor::sources(server.local_addr()).expect("connect the monitor");
+    let id = advertisement.id().to_owned();
+
+    monitor
+        .subscribe(&id, properties)
+        .expect("subscribe the monitor");
+
+    let listener_id = monitor.listener_id().to_owned();
+
+    wait_until(|| advertisement.listener_ids().contains(&listener_id));
+
+    monitor
+}
+
 fn finder(server: &Server) -> TcpStream {
     let mut stream = TcpStream::connect(server.local_addr()).expect("connect the finder");
     stream
@@ -316,6 +375,16 @@ fn a_bad_first_message_closes_only_that_connection() {
         ),
         // A role the server does not serve.
         format!("<{}/>", names::SOURCES),
+        // A monitoring-looking message that names no role.
+        format!("<{}/><{}/>", names::QUERY, names::RECEIVER),
+        // Two roles at once.
+        format!(
+            "<{}/><{}/><{}/><{}/>",
+            names::QUERY,
+            names::SOURCE,
+            names::ADVERTISER,
+            names::LISTENER
+        ),
     ] {
         let mut stream = TcpStream::connect(server.local_addr()).expect("connect the bad client");
         stream
@@ -466,4 +535,268 @@ fn a_source_advertises_the_groups_it_publishes_into() {
         "studio,green"
     );
     assert_eq!(super::group_txt(&["  ".to_owned()])[0].1, "");
+}
+
+/// A source advertises itself, a monitor lists it, subscribes to one property and
+/// receives its change (`discovery.md` §3.13, §3.14).
+#[test]
+fn a_source_advertises_and_a_monitor_lists_and_watches_it() {
+    let server = server();
+    let source = source_advertisement(&server, "STUDIO (Main)", 5961);
+    let id = source.id().to_owned();
+
+    let monitor = Monitor::sources(server.local_addr()).expect("connect the monitor");
+
+    assert_eq!(monitor.listener_id().len(), names::LISTENER_ID_LENGTH);
+    assert!(
+        monitor
+            .listener_id()
+            .bytes()
+            .all(|byte| names::LISTENER_ID_ALPHABET.contains(&byte)),
+        "the listener id is outside the documented alphabet"
+    );
+
+    let listed = monitor.list().expect("list the advertisements");
+
+    assert!(
+        listed
+            .iter()
+            .any(|device| device.id() == id && device.name() == "STUDIO (Main)"),
+        "the monitor's list does not name the advertisement: {listed:?}"
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|device| device.kind() == DeviceKind::Source),
+        "a source monitor listed another subject"
+    );
+
+    monitor
+        .subscribe(&id, &["connected-receivers"])
+        .expect("subscribe to one property");
+
+    let listener_id = monitor.listener_id().to_owned();
+
+    wait_until(|| source.listener_ids().contains(&listener_id));
+
+    source.set_property("connected-receivers", "1");
+
+    wait_for_event(&monitor, |event| {
+        matches!(
+            event,
+            MonitorEvent::Property { device_id, name, value }
+                if device_id == &id && name == "connected-receivers" && value == "1"
+        )
+    });
+}
+
+/// Two monitors subscribed to one device both receive the same property change
+/// (`discovery.md` §3.14).
+#[test]
+fn two_monitors_both_receive_a_property_change() {
+    let server = server();
+    let source = source_advertisement(&server, "STUDIO (Main)", 5961);
+    let id = source.id().to_owned();
+
+    let first = subscribed_monitor(&server, &source, &["video-codec"]);
+    let second = subscribed_monitor(&server, &source, &["video-codec"]);
+
+    wait_until(|| source.listener_ids().len() == 2);
+
+    source.set_property("video-codec", "h264");
+
+    for monitor in [&first, &second] {
+        wait_for_event(monitor, |event| {
+            matches!(
+                event,
+                MonitorEvent::Property { device_id, name, value }
+                    if device_id == &id && name == "video-codec" && value == "h264"
+            )
+        });
+    }
+}
+
+/// Dropping an advertisement tells its subscribed monitors that it went away
+/// (`discovery.md` §3.14).
+#[test]
+fn dropping_an_advertisement_tells_its_monitors() {
+    let server = server();
+    let source = source_advertisement(&server, "STUDIO (Main)", 5961);
+    let id = source.id().to_owned();
+    let monitor = subscribed_monitor(&server, &source, &["connection-state"]);
+
+    drop(source);
+
+    wait_for_event(
+        &monitor,
+        |event| matches!(event, MonitorEvent::Removed { device_id } if device_id == &id),
+    );
+
+    wait_until(|| server.devices().is_empty());
+}
+
+/// Dropping a monitor tells its advertisers that the listener is gone
+/// (`discovery.md` §3.14).
+#[test]
+fn dropping_a_monitor_tells_its_advertisers() {
+    let server = server();
+    let source = source_advertisement(&server, "STUDIO (Main)", 5961);
+    let monitor = subscribed_monitor(&server, &source, &["connection-state"]);
+
+    assert_eq!(source.listener_ids(), [monitor.listener_id().to_owned()]);
+
+    drop(monitor);
+
+    wait_until(|| source.listener_ids().is_empty());
+}
+
+/// The six source counters are only reported to a monitor that asked for them by
+/// name, and then not more often than once every five seconds (`discovery.md`
+/// §3.13).
+///
+/// The five-second period is driven by a manual clock, not slept through.
+#[test]
+fn a_counter_is_sent_only_when_asked_and_at_most_once_every_five_seconds() {
+    let server = server();
+    let clock = Arc::new(ManualClock::new());
+    let driven: Arc<dyn super::clock::Clock> = clock.clone();
+    let source = Advertisement::connect_with_clock(
+        server.local_addr(),
+        Device::source("STUDIO (Main)", 5961),
+        driven,
+    )
+    .expect("announce the source");
+    let id = source.id().to_owned();
+
+    wait_until(|| server.devices().iter().any(|device| device.id() == id));
+
+    let monitor = subscribed_monitor(&server, &source, &["audio-present"]);
+
+    // The counter was not asked for, so a change is not sent.
+    source.set_property("video-frames-sent", "5");
+    expect_no_event(&monitor);
+
+    // Once it is asked for, the current value is reported at once.
+    monitor
+        .subscribe(&id, &["video-frames-sent"])
+        .expect("ask for the counter");
+
+    wait_for_event(&monitor, |event| {
+        matches!(
+            event,
+            MonitorEvent::Property { device_id, name, value }
+                if device_id == &id && name == "video-frames-sent" && value == "5"
+        )
+    });
+
+    // A second change inside the five seconds is not sent.
+    source.set_property("video-frames-sent", "6");
+    expect_no_event(&monitor);
+
+    // Driving the clock past the period lets the next one through.
+    clock.advance(Duration::from_secs(5));
+    source.set_property("video-frames-sent", "7");
+
+    wait_for_event(&monitor, |event| {
+        matches!(
+            event,
+            MonitorEvent::Property { device_id, name, value }
+                if device_id == &id && name == "video-frames-sent" && value == "7"
+        )
+    });
+}
+
+/// A control command reaches the advertiser byte for byte (`discovery.md` §3.14).
+#[test]
+fn a_control_receiver_reaches_the_advertiser_unchanged() {
+    let server = server();
+    let receiver =
+        Advertisement::receiver(server.local_addr(), "VIEW").expect("announce the receiver");
+    let id = receiver.id().to_owned();
+
+    wait_until(|| server.devices().iter().any(|device| device.id() == id));
+
+    let monitor = Monitor::receivers(server.local_addr()).expect("connect the monitor");
+
+    monitor
+        .request_connect(&id, "STUDIO (Main)")
+        .expect("ask the receiver to connect");
+
+    let mut controls = Vec::new();
+
+    wait_until(|| {
+        controls = receiver.poll_controls();
+
+        !controls.is_empty()
+    });
+
+    let expected = format!(
+        "<{control}><{id_element}>{id}</{id_element}><{command} {name}=\"{connect}\">\
+         <{arg} {name}=\"{source_name}\" {type}=\"{string}\">STUDIO (Main)</{arg}>\
+         </{command}></{control}>",
+        control = names::CONTROL_RECEIVER,
+        id_element = names::RECEIVER_ID,
+        command = names::COMMAND,
+        arg = names::ARG,
+        name = names::NAME,
+        connect = names::CONNECT,
+        source_name = names::SOURCE_NAME,
+        type = names::TYPE,
+        string = names::PROPERTY_STRING,
+    );
+
+    assert_eq!(controls, [expected]);
+}
+
+/// A first message that names a monitoring role but whose next message is
+/// malformed closes only that connection; the server keeps serving afterward
+/// (`discovery.md` §3.9).
+#[test]
+fn a_malformed_advertisement_closes_only_its_connection() {
+    let server = server();
+    let mut advertiser = TcpStream::connect(server.local_addr()).expect("connect the advertiser");
+    advertiser
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("set the read timeout");
+
+    send(
+        &mut advertiser,
+        &format!(
+            "<{}/><{}/><{}/>",
+            names::QUERY,
+            names::RECEIVER,
+            names::ADVERTISER
+        ),
+    );
+
+    let accepted = read_message(&mut advertiser);
+
+    assert!(
+        accepted.starts_with(format!("<{}/>", names::COMPATIBLE).as_bytes()),
+        "the advertiser was not accepted: {}",
+        String::from_utf8_lossy(&accepted)
+    );
+
+    send(&mut advertiser, "not a document");
+
+    let mut byte = [0u8; 1];
+
+    match advertiser.read(&mut byte) {
+        Ok(0) => {}
+        Ok(read) => panic!("the server answered a malformed advertisement with {read} byte(s)"),
+        Err(error) => assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ),
+            "the connection stayed open: {error}"
+        ),
+    }
+
+    // The server is unharmed.
+    let _registration =
+        Registration::register(server.local_addr(), "STUDIO (Main)", 5961, &["public"])
+            .expect("register the source");
+
+    wait_until(|| server.sources().len() == 1);
 }

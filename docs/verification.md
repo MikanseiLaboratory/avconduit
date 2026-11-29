@@ -63,6 +63,13 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | A source that carries audio and no video works | `session::tests::a_source_may_carry_audio_only` |
 | A stamp the caller supplies is the stamp the peer sees | `session::tests::a_caller_supplied_stamp_is_what_the_peer_sees` |
 | A subscriber is told when a source appears and leaves | `tests/monitor.rs::a_subscriber_is_told_when_a_source_appears_and_leaves` |
+| A device advertisement is listed by a monitor, which subscribes and receives a property change | `discovery::tests::a_source_advertises_and_a_monitor_lists_and_watches_it` |
+| Two monitors subscribed to one device both receive the same property change | `discovery::tests::two_monitors_both_receive_a_property_change` |
+| Dropping an advertisement tells its subscribed monitors it went away | `discovery::tests::dropping_an_advertisement_tells_its_monitors` |
+| Dropping a monitor tells every advertiser that its listener is gone | `discovery::tests::dropping_a_monitor_tells_its_advertisers` |
+| A source counter is sent only after a monitor asks for it by name, and then at most once every five seconds, with the period driven by a manual clock rather than five seconds of sleep | `discovery::tests::a_counter_is_sent_only_when_asked_and_at_most_once_every_five_seconds` |
+| A `<control_receiver>` reaches the advertised receiver byte for byte | `discovery::tests::a_control_receiver_reaches_the_advertiser_unchanged` |
+| A malformed advertisement after a valid monitoring hello closes only that connection | `discovery::tests::a_malformed_advertisement_closes_only_its_connection` |
 | A browse for one group lists only the sources in it, and no request lists all of them | `tests/facade.rs::browsing_one_group_lists_only_its_sources_through_a_server` |
 | Group names are compared trimmed and ASCII case folded, an absent group key means `public`, and an empty value means no group | `source::tests::group_membership_ignores_surrounding_whitespace_and_ascii_case`, `discovery::tests::txt_group_defaults_are_public_and_none` |
 | A source that advertises no group matches no requested group | `source::tests::a_source_that_advertises_no_group_matches_nothing` |
@@ -106,8 +113,14 @@ implementations are not redistributable. What is repeatable in this repository i
 
 - Anything about hardware capture: no capture fixtures are committed, so the
   "capture regression" row of `scope.md` is honest about being empty.
-- The extended feature set's monitor and trust roles: the documents describe them and
-  they are not implemented.
+- The extended feature set's trust role: the documents describe it and it is not
+  implemented.
+- The monitoring wire is plaintext: §3.12's keyless obfuscation is not applied to the
+  device documents, so the monitor path is verified only between this library's own
+  server and clients, never against a reference peer.
+- The relay sender does not yet publish its session counters through an
+  advertisement; the property values a monitor sees are the ones an application sets
+  on its `Advertisement`, not values derived from a running sender.
 - Long-run behaviour: no soak test has been run for hours, so the memory and
   connection-leak claims rest on the code's shape rather than on measurement.
 - The per-picture allocation claim of the caller-buffer path is a code-shape claim: no

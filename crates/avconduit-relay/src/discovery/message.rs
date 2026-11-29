@@ -18,6 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, TcpStream};
 
 use avconduit_core::ConduitError;
 
+use super::device::{Device, DeviceInfo, DeviceKind, Property};
 use crate::wire::names;
 
 /// The largest message this layer accepts or produces, in bytes (`discovery.md`
@@ -197,6 +198,388 @@ pub(crate) fn remove_source(entry: &SourceEntry, address: IpAddr) -> String {
     wrap(names::REMOVE_SOURCE, &source(entry, address))
 }
 
+// ------------------------------------------------- device role and monitoring
+
+/// The first message of a device advertisement (§3.9, §3.12).
+///
+/// The order is fixed: `<query/>`, then the subject, then `<advertiser/>`.
+pub(crate) fn advertiser_hello(subject: DeviceKind) -> String {
+    format!(
+        "<{}/><{}/><{}/>",
+        names::QUERY,
+        subject.element(),
+        names::ADVERTISER
+    )
+}
+
+/// The first message of a device monitor (§3.9, §3.12).
+pub(crate) fn monitor_hello(subject: DeviceKind) -> String {
+    format!(
+        "<{}/><{}/><{}/>",
+        names::QUERY,
+        subject.element(),
+        names::LISTENER
+    )
+}
+
+/// The reply that accepts a device advertisement (§3.12).
+pub(crate) fn compatible() -> String {
+    format!("<{}/>", names::COMPATIBLE)
+}
+
+/// The reply that accepts a device monitor and names its listener (§3.12).
+pub(crate) fn compatible_with_listener(listener_id: &str) -> String {
+    let mut out = compatible();
+
+    element_text(&mut out, names::LISTENER_ID, listener_id);
+
+    out
+}
+
+/// The element a monitor sends to list every advertisement of its subject
+/// (§3.14).
+pub(crate) fn query_subject(subject: DeviceKind) -> String {
+    format!("<{}/>", subject.query_element())
+}
+
+/// The reply to a monitor's list request: every advertisement, then the empty
+/// events marker (§3.14).
+pub(crate) fn advertisement_list(subject: DeviceKind, advertisements: &[String]) -> String {
+    let mut body = String::new();
+
+    for advertisement in advertisements {
+        body.push_str(advertisement);
+    }
+
+    let mut out = wrap(subject.list_element(), &body);
+
+    out.push_str(&empty_events(subject));
+
+    out
+}
+
+/// The empty `<monitor_events>` marker that closes a list reply (§3.14).
+fn empty_events(subject: DeviceKind) -> String {
+    let mut out = String::from("<");
+    out.push_str(names::MONITOR_EVENTS);
+    out.push('>');
+
+    element_text(&mut out, names::EVENTS_TYPE, subject.events_type());
+
+    out.push_str("</");
+    out.push_str(names::MONITOR_EVENTS);
+    out.push('>');
+
+    out
+}
+
+/// The document telling an advertiser that one monitor stopped listening
+/// (§3.14).
+pub(crate) fn remove_listener(listener_id: &str) -> String {
+    wrap(names::REMOVE_LISTENER, &escaped(listener_id))
+}
+
+/// The document telling monitors that advertisements went away (§3.14).
+pub(crate) fn remove_advertisements(subject: DeviceKind, advertisements: &[String]) -> String {
+    wrap(subject.remove_element(), &advertisements.concat())
+}
+
+/// A monitor's subscribe or unsubscribe request (§3.14).
+///
+/// The server rebuilds this document before forwarding it so that the
+/// `<listener_id>` is always the connection's own id, never one the monitor
+/// named.
+pub(crate) fn monitor_request(
+    subject: DeviceKind,
+    id: &str,
+    unsubscribe: bool,
+    listener_id: &str,
+    properties: &[String],
+) -> String {
+    let mut out = String::from("<");
+    out.push_str(names::MONITOR_REQUEST);
+    out.push(' ');
+    out.push_str(subject.id_element());
+    out.push_str("=\"");
+    escape_into(&mut out, id);
+    out.push_str("\" ");
+    out.push_str(names::UNSUBSCRIBE);
+    out.push_str("=\"");
+    out.push_str(if unsubscribe { "true" } else { "false" });
+    out.push_str("\">");
+
+    element_text(&mut out, names::LISTENER_ID, listener_id);
+
+    out.push_str(&monitor_capabilities(properties));
+
+    out.push_str("</");
+    out.push_str(names::MONITOR_REQUEST);
+    out.push('>');
+
+    out
+}
+
+/// The properties a subscription asks for, as a `<monitor_capabilities>` element
+/// (§3.14).
+fn monitor_capabilities(properties: &[String]) -> String {
+    if properties.is_empty() {
+        return format!("<{}/>", names::MONITOR_CAPABILITIES);
+    }
+
+    let mut out = String::from("<");
+    out.push_str(names::MONITOR_CAPABILITIES);
+    out.push('>');
+
+    for property in properties {
+        out.push('<');
+        out.push_str(names::PROPERTY);
+        out.push(' ');
+        out.push_str(names::NAME);
+        out.push_str("=\"");
+        escape_into(&mut out, property);
+        out.push_str("\"/>");
+    }
+
+    out.push_str("</");
+    out.push_str(names::MONITOR_CAPABILITIES);
+    out.push('>');
+
+    out
+}
+
+/// One event document from an advertiser about one listener (§3.14).
+pub(crate) fn monitor_events(
+    subject: DeviceKind,
+    listener_id: &str,
+    device_id: &str,
+    properties: &[(String, String)],
+) -> String {
+    let mut out = String::from("<");
+    out.push_str(names::MONITOR_EVENTS);
+    out.push('>');
+
+    element_text(&mut out, names::EVENTS_TYPE, subject.events_type());
+
+    out.push('<');
+    out.push_str(names::LISTENER);
+    out.push(' ');
+    out.push_str(names::ID);
+    out.push_str("=\"");
+    escape_into(&mut out, listener_id);
+    out.push_str("\">");
+
+    out.push('<');
+    out.push_str(subject.element());
+    out.push(' ');
+    out.push_str(names::ID);
+    out.push_str("=\"");
+    escape_into(&mut out, device_id);
+    out.push_str("\">");
+
+    for (name, value) in properties {
+        out.push('<');
+        out.push_str(names::PROPERTY);
+        out.push(' ');
+        out.push_str(names::NAME);
+        out.push_str("=\"");
+        escape_into(&mut out, name);
+        out.push_str("\" ");
+        out.push_str(names::VALUE);
+        out.push_str("=\"");
+        escape_into(&mut out, value);
+        out.push_str("\"/>");
+    }
+
+    out.push_str("</");
+    out.push_str(subject.element());
+    out.push('>');
+
+    out.push_str("</");
+    out.push_str(names::LISTENER);
+    out.push('>');
+
+    out.push_str("</");
+    out.push_str(names::MONITOR_EVENTS);
+    out.push('>');
+
+    out
+}
+
+/// The control command that asks a receiver to connect to a source (§3.14).
+pub(crate) fn control_connect(receiver_id: &str, source_name: &str) -> String {
+    let mut out = String::from("<");
+    out.push_str(names::CONTROL_RECEIVER);
+    out.push('>');
+
+    element_text(&mut out, names::RECEIVER_ID, receiver_id);
+
+    out.push('<');
+    out.push_str(names::COMMAND);
+    out.push(' ');
+    out.push_str(names::NAME);
+    out.push_str("=\"");
+    out.push_str(names::CONNECT);
+    out.push_str("\">");
+
+    out.push('<');
+    out.push_str(names::ARG);
+    out.push(' ');
+    out.push_str(names::NAME);
+    out.push_str("=\"");
+    out.push_str(names::SOURCE_NAME);
+    out.push_str("\" ");
+    out.push_str(names::TYPE);
+    out.push_str("=\"");
+    out.push_str(names::PROPERTY_STRING);
+    out.push_str("\">");
+    escape_into(&mut out, source_name);
+    out.push_str("</");
+    out.push_str(names::ARG);
+    out.push('>');
+
+    out.push_str("</");
+    out.push_str(names::COMMAND);
+    out.push('>');
+
+    out.push_str("</");
+    out.push_str(names::CONTROL_RECEIVER);
+    out.push('>');
+
+    out
+}
+
+/// One device advertisement, written in the documented shape (§3.13).
+pub(crate) fn advertisement(device: &Device) -> String {
+    let mut out = String::with_capacity(256);
+
+    out.push('<');
+    out.push_str(device.kind.element());
+    out.push('>');
+
+    element_text(&mut out, device.kind.id_element(), &device.id);
+    element_text(&mut out, names::SOURCE_NAME, &device.name);
+
+    if device.kind == DeviceKind::Receiver {
+        element_text(&mut out, names::RECEIVER_TYPE, &device.device_type);
+        element_text(&mut out, names::INPUT_ID, &device.input_id);
+        element_text(&mut out, names::INPUT_NAME, &device.input_name);
+    }
+
+    element_text(&mut out, names::SOURCE_METADATA, "");
+    element_text(&mut out, names::SOURCE_ADDRESS, "0.0.0.0");
+    element_text(&mut out, names::SOURCE_PORT, &device.port.to_string());
+
+    out.push('<');
+    out.push_str(names::CAPABILITY_LIST);
+    out.push('>');
+
+    if device.kind == DeviceKind::Receiver {
+        out.push('<');
+        out.push_str(names::CONTROL_CAPABILITIES);
+        out.push('>');
+
+        out.push('<');
+        out.push_str(names::COMMAND);
+        out.push(' ');
+        out.push_str(names::NAME);
+        out.push_str("=\"");
+        out.push_str(names::CONNECT);
+        out.push_str("\"><");
+
+        out.push_str(names::ARG);
+        out.push(' ');
+        out.push_str(names::TYPE);
+        out.push_str("=\"");
+        out.push_str(names::PROPERTY_STRING);
+        out.push_str("\" ");
+        out.push_str(names::NAME);
+        out.push_str("=\"");
+        out.push_str(names::SOURCE_NAME);
+        out.push_str("\"/></");
+        out.push_str(names::COMMAND);
+        out.push('>');
+
+        out.push_str("</");
+        out.push_str(names::CONTROL_CAPABILITIES);
+        out.push('>');
+    }
+
+    out.push_str(&monitor_capabilities_of(&device.properties));
+
+    out.push_str("</");
+    out.push_str(names::CAPABILITY_LIST);
+    out.push('>');
+
+    if device.kind == DeviceKind::Source {
+        out.push('<');
+        out.push_str(names::GROUPS);
+
+        if device.groups.is_empty() {
+            out.push_str("/>");
+        } else {
+            out.push('>');
+
+            for group in &device.groups {
+                element_text(&mut out, names::GROUP, group);
+            }
+
+            out.push_str("</");
+            out.push_str(names::GROUPS);
+            out.push('>');
+        }
+    }
+
+    out.push_str("</");
+    out.push_str(device.kind.element());
+    out.push('>');
+
+    out
+}
+
+/// The declared property list of an advertisement (§3.13).
+fn monitor_capabilities_of(properties: &[Property]) -> String {
+    if properties.is_empty() {
+        return format!("<{}/>", names::MONITOR_CAPABILITIES);
+    }
+
+    let mut out = String::from("<");
+    out.push_str(names::MONITOR_CAPABILITIES);
+    out.push('>');
+
+    for property in properties {
+        out.push('<');
+        out.push_str(names::PROPERTY);
+        out.push(' ');
+        out.push_str(names::NAME);
+        out.push_str("=\"");
+        escape_into(&mut out, &property.name);
+        out.push_str("\" ");
+        out.push_str(names::TYPE);
+        out.push_str("=\"");
+        escape_into(&mut out, &property.type_name);
+        out.push_str("\" ");
+        out.push_str(names::AUTOSUB);
+        out.push_str("=\"");
+        out.push_str(if property.autosub { "true" } else { "false" });
+        out.push_str("\"/>");
+    }
+
+    out.push_str("</");
+    out.push_str(names::MONITOR_CAPABILITIES);
+    out.push('>');
+
+    out
+}
+
+/// The text of `value`, escaped for element content.
+fn escaped(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+
+    escape_into(&mut out, value);
+
+    out
+}
+
 /// Wraps one document in a root element.
 fn wrap(root: &str, body: &str) -> String {
     format!("<{root}>{body}</{root}>")
@@ -280,11 +663,14 @@ pub(crate) fn poll(
     }
 }
 
-/// One element of a discovery document (§3.10, §3.11).
+/// One element of a discovery document (§3.10, §3.11, §3.13, §3.14).
 #[derive(Debug, Default)]
 pub(crate) struct Node {
     /// The element's name.
     name: String,
+
+    /// The element's attributes, in document order, entities resolved.
+    attributes: Vec<(String, String)>,
 
     /// The character data directly inside it, entities resolved.
     text: String,
@@ -299,7 +685,20 @@ impl Node {
         &self.name
     }
 
-    /// The element's child elements.
+    /// The character data directly inside the element.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The value of one attribute, if the element carries it.
+    pub(crate) fn attr(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Its child elements.
     pub(crate) fn children(&self) -> &[Node] {
         &self.children
     }
@@ -440,6 +839,220 @@ fn child_text<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
         .map(|child| child.text.as_str())
 }
 
+/// The fields of a monitor's subscribe or unsubscribe request (§3.14).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MonitorRequest {
+    /// Whether the request is about a source or a receiver.
+    pub(crate) kind: DeviceKind,
+
+    /// The advertisement the request names.
+    pub(crate) id: String,
+
+    /// Whether the request turns the subscription off.
+    pub(crate) unsubscribe: bool,
+
+    /// The listener id the monitor wrote, which the server replaces.
+    pub(crate) listener_id: Option<String>,
+
+    /// The property names the monitor asks for.
+    pub(crate) properties: Vec<String>,
+}
+
+/// Reads one advertisement's identity and name (§3.13).
+///
+/// Returns `None` when the element is not a source or receiver, or names no
+/// identifier: either way it cannot be listed or subscribed to.
+pub(crate) fn advertisement_info(node: &Node) -> Option<DeviceInfo> {
+    let kind = DeviceKind::from_element(node.name())?;
+    let id = child_text(node, kind.id_element())?.trim();
+
+    if id.is_empty() {
+        return None;
+    }
+
+    let name = child_text(node, names::SOURCE_NAME)
+        .unwrap_or("")
+        .to_owned();
+
+    Some(DeviceInfo::new(id.to_owned(), kind, name))
+}
+
+/// Reads the advertisements directly under a list or removal wrapper (§3.14).
+pub(crate) fn listed_devices(node: &Node) -> Vec<DeviceInfo> {
+    node.children
+        .iter()
+        .filter_map(advertisement_info)
+        .collect()
+}
+
+/// Reads a monitor request (§3.14).
+///
+/// Returns `None` when the element names no subject or no advertisement id.
+pub(crate) fn monitor_request_fields(node: &Node) -> Option<MonitorRequest> {
+    if node.name != names::MONITOR_REQUEST {
+        return None;
+    }
+
+    let (kind, id) = if let Some(id) = node.attr(names::RECEIVER_ID) {
+        (DeviceKind::Receiver, id)
+    } else if let Some(id) = node.attr(names::SOURCE_ID) {
+        (DeviceKind::Source, id)
+    } else if let Some(id) = child_text(node, names::RECEIVER_ID) {
+        (DeviceKind::Receiver, id)
+    } else {
+        (DeviceKind::Source, child_text(node, names::SOURCE_ID)?)
+    };
+
+    let id = id.trim();
+
+    if id.is_empty() {
+        return None;
+    }
+
+    let unsubscribe = node
+        .attr(names::UNSUBSCRIBE)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+    let listener_id = node
+        .children
+        .iter()
+        .find(|child| child.name == names::LISTENER_ID)
+        .map(|child| child.text.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    let properties = node
+        .children
+        .iter()
+        .find(|child| child.name == names::MONITOR_CAPABILITIES)
+        .map(|capabilities| {
+            capabilities
+                .children
+                .iter()
+                .filter(|child| child.name == names::PROPERTY)
+                .filter_map(|child| child.attr(names::NAME))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(MonitorRequest {
+        kind,
+        id: id.to_owned(),
+        unsubscribe,
+        listener_id,
+        properties,
+    })
+}
+
+/// The listener ids an advertiser's event document addresses (§3.14).
+///
+/// An event that names no listener is for every monitor subscribed to the
+/// advertiser, which is how a device that reports one change to all of its
+/// listeners writes it; the caller decides what that means.
+pub(crate) fn event_listener_ids(node: &Node) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut stack = vec![node];
+
+    while let Some(node) = stack.pop() {
+        if node.name == names::LISTENER
+            && let Some(id) = node
+                .attr(names::ID)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        {
+            ids.push(id.to_owned());
+        }
+
+        stack.extend(node.children.iter());
+    }
+
+    ids
+}
+
+/// The property values an advertiser's event carries (§3.14).
+pub(crate) fn event_properties(node: &Node) -> Vec<(String, String)> {
+    event_values(node)
+        .into_iter()
+        .map(|value| (value.name, value.value))
+        .collect()
+}
+
+/// One property value of an event, with the device it belongs to (§3.14).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EventValue {
+    /// Whether the device is a source or a receiver.
+    pub(crate) kind: DeviceKind,
+
+    /// The device identifier from the enclosing element.
+    pub(crate) device_id: String,
+
+    /// The property's name.
+    pub(crate) name: String,
+
+    /// The property's value.
+    pub(crate) value: String,
+}
+
+/// Reads every property value an event carries, each with its device (§3.14).
+///
+/// The shape nests `<listener><receiver id="..."><property .../></receiver>`,
+/// so the walk keeps the enclosing device while it descends.
+pub(crate) fn event_values(node: &Node) -> Vec<EventValue> {
+    let mut values = Vec::new();
+    let mut stack: Vec<(&Node, Option<(DeviceKind, String)>)> = vec![(node, None)];
+
+    while let Some((node, device)) = stack.pop() {
+        let device = match DeviceKind::from_element(node.name()) {
+            Some(kind) => node
+                .attr(names::ID)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| (kind, id.to_owned()))
+                .or(device),
+            None => device,
+        };
+
+        if node.name == names::PROPERTY
+            && let (Some((kind, device_id)), Some(name)) =
+                (device.clone(), node.attr(names::NAME).map(str::trim))
+            && !name.is_empty()
+        {
+            values.push(EventValue {
+                kind,
+                device_id,
+                name: name.to_owned(),
+                value: node.attr(names::VALUE).unwrap_or("").to_owned(),
+            });
+        }
+
+        for child in node.children.iter().rev() {
+            stack.push((child, device.clone()));
+        }
+    }
+
+    values
+}
+
+/// The receiver a control command is for (§3.14).
+pub(crate) fn control_target(node: &Node) -> Option<&str> {
+    if node.name != names::CONTROL_RECEIVER {
+        return None;
+    }
+
+    child_text(node, names::RECEIVER_ID)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// The listener id in a `<remove_listener>` document (§3.14).
+pub(crate) fn removed_listener(node: &Node) -> Option<&str> {
+    if node.name != names::REMOVE_LISTENER {
+        return None;
+    }
+
+    Some(node.text.trim()).filter(|id| !id.is_empty())
+}
+
 /// A hand-written reader for the tiny XML vocabulary of §3.8 to §3.11.
 struct Parser<'a> {
     /// The document.
@@ -461,17 +1074,19 @@ impl Parser<'_> {
         self.expect('<')?;
 
         let name = self.read_name()?;
-        let empty = self.read_attributes()?;
+        let (empty, attributes) = self.read_attributes()?;
 
         if empty {
             return Ok(Node {
                 name,
+                attributes,
                 ..Node::default()
             });
         }
 
         let mut node = Node {
             name,
+            attributes,
             ..Node::default()
         };
 
@@ -600,10 +1215,12 @@ impl Parser<'_> {
 
     /// Reads a start tag's attributes, reporting whether the tag closes itself.
     ///
-    /// No discovery document in §3.10 or §3.11 carries an attribute this layer needs,
-    /// but a peer may add one and the message is still well formed, so they are
-    /// validated and dropped rather than refused.
-    fn read_attributes(&mut self) -> Result<bool, ConduitError> {
+    /// §3.10 to §3.14 use attributes for the monitoring protocol's subscription
+    /// targets, property values and event listener ids, so they are kept; an
+    /// element that carries an attribute this layer does not know still parses.
+    fn read_attributes(&mut self) -> Result<(bool, Vec<(String, String)>), ConduitError> {
+        let mut attributes = Vec::new();
+
         loop {
             self.skip_whitespace();
 
@@ -612,13 +1229,13 @@ impl Parser<'_> {
             if rest.starts_with("/>") {
                 self.at += 2;
 
-                return Ok(true);
+                return Ok((true, attributes));
             }
 
             if rest.starts_with('>') {
                 self.at += 1;
 
-                return Ok(false);
+                return Ok((false, attributes));
             }
 
             if rest.is_empty() {
@@ -640,6 +1257,8 @@ impl Parser<'_> {
             if self.at == start {
                 return Err(invalid("an XML attribute has no name (discovery.md §3.8)"));
             }
+
+            let key = self.text[start..self.at].to_owned();
 
             self.skip_whitespace();
             self.expect('=')?;
@@ -672,9 +1291,7 @@ impl Parser<'_> {
                 ));
             }
 
-            // Validate the value even though it is dropped, so a broken entity is a
-            // protocol error rather than silently ignored markup.
-            let _ = unescape(&self.text[value_start..self.at])?;
+            attributes.push((key, unescape(&self.text[value_start..self.at])?));
 
             self.at += 1;
         }

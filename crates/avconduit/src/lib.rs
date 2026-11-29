@@ -60,7 +60,10 @@ pub use avconduit_core::{
 pub use discovery::{Discovery, DiscoveryEvent};
 
 #[cfg(feature = "relay")]
-pub use avconduit_relay::discovery::{Registration, Server, SourceEntry};
+pub use avconduit_relay::discovery::{
+    Advertisement, Device, DeviceInfo, DeviceKind, Monitor, MonitorEvent, Registration, Server,
+    SourceEntry,
+};
 
 #[cfg(feature = "relay")]
 pub use discovery::server_sources;

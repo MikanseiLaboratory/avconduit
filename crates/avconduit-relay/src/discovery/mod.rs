@@ -10,7 +10,9 @@
 //! where multicast is unavailable or unwanted. [`client`] is its other side: a source
 //! registers with [`Registration`] and withdraws itself by dropping it, while a
 //! browser asks for the current list with [`client::query`] or keeps a live view
-//! through [`ServerBrowser`].
+//! through [`ServerBrowser`]. The monitoring roles of §3.13 and §3.14 are next to
+//! them: [`Advertisement`] keeps a device and its status visible, and [`Monitor`]
+//! lists the devices out there and watches one of them.
 //!
 //! See `docs/protocol/discovery.md`: the service type of §2 and the TXT keys of §3.4.
 
@@ -30,12 +32,16 @@ use crate::wire::names::{GROUP_PUBLIC, TXT_GROUPS, TXT_ROUTING};
 pub mod client;
 pub mod server;
 
+mod clock;
+mod device;
+mod entropy;
 mod message;
 
 #[cfg(test)]
 mod tests;
 
-pub use client::{Registration, ServerBrowser};
+pub use client::{Advertisement, Monitor, MonitorEvent, Registration, ServerBrowser};
+pub use device::{Device, DeviceInfo, DeviceKind};
 pub use message::SourceEntry;
 pub use server::Server;
 
