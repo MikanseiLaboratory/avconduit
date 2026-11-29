@@ -54,7 +54,7 @@ impl SourceBrowser for Browser {
         Transport::Endpoint
     }
 
-    fn start(&self) -> Result<(), ConduitError> {
+    fn start(&self, _interface: Option<std::net::Ipv4Addr>) -> Result<(), ConduitError> {
         self.started.store(true, Ordering::Relaxed);
 
         Ok(())

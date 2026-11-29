@@ -1,6 +1,7 @@
 //! Configuration for discovery, sending and receiving.
 
 use alloc::sync::Arc;
+use core::net::Ipv4Addr;
 use core::time::Duration;
 
 use crate::backend::Transport;
@@ -16,6 +17,13 @@ pub struct DiscoveryConfig {
     pub endpoint: bool,
     /// How often a background refresh runs.
     pub interval: Duration,
+    /// The local IPv4 address to discover on.
+    ///
+    /// `None` lets the system choose, which is unreliable on a machine with
+    /// several interfaces — a virtual adapter, a VPN or a container bridge can
+    /// win the choice and then no peer is reachable. Set this whenever the host
+    /// has more than one network.
+    pub interface: Option<Ipv4Addr>,
 }
 
 impl Default for DiscoveryConfig {
@@ -24,6 +32,7 @@ impl Default for DiscoveryConfig {
             relay: true,
             endpoint: true,
             interval: Duration::from_secs(1),
+            interface: None,
         }
     }
 }
@@ -34,6 +43,10 @@ pub struct SenderConfig {
     /// Which transport to publish on. Defaults to the local-network video
     /// transport.
     pub transport: Option<Transport>,
+    /// The local IPv4 address to announce and carry media on.
+    ///
+    /// See [`DiscoveryConfig::interface`]; the same warning applies.
+    pub interface: Option<Ipv4Addr>,
     /// Protects the session when the transport supports it.
     pub passphrase: Option<Arc<str>>,
     /// How many frames may wait for the network before sends fail with
@@ -45,6 +58,7 @@ impl Default for SenderConfig {
     fn default() -> Self {
         Self {
             transport: None,
+            interface: None,
             passphrase: None,
             queue_depth: 4,
         }
@@ -79,6 +93,10 @@ impl Default for ReconnectPolicy {
 pub struct ReceiverConfig {
     /// Which media to accept.
     pub kinds: Kinds,
+    /// The local IPv4 address to discover and receive on.
+    ///
+    /// See [`DiscoveryConfig::interface`]; the same warning applies.
+    pub interface: Option<Ipv4Addr>,
     /// Requests a pixel layout. When set, the transport converts; when unset,
     /// frames arrive in whatever layout the transport decodes natively.
     pub preferred_format: Option<PixelFormat>,
@@ -95,6 +113,7 @@ impl Default for ReceiverConfig {
     fn default() -> Self {
         Self {
             kinds: Kinds::VIDEO | Kinds::AUDIO,
+            interface: None,
             preferred_format: None,
             audio_max_latency: Duration::from_millis(100),
             reconnect: ReconnectPolicy::default(),

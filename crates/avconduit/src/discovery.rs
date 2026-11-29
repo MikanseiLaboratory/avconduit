@@ -1,6 +1,7 @@
 //! Finding sources across every transport.
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver as Subscription, Sender as Subscriber};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,6 +31,7 @@ pub struct Discovery {
     known: Mutex<HashMap<SourceId, SourceInfo>>,
     subscribers: Mutex<Vec<Subscriber<DiscoveryEvent>>>,
     started: AtomicBool,
+    interface: Option<Ipv4Addr>,
 }
 
 impl Discovery {
@@ -57,6 +59,7 @@ impl Discovery {
             known: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
+            interface: config.interface,
         })
     }
 
@@ -111,7 +114,7 @@ impl Discovery {
         }
 
         for browser in &self.browsers {
-            if let Err(error) = browser.start() {
+            if let Err(error) = browser.start(self.interface) {
                 self.started.store(false, Ordering::Relaxed);
                 return Err(error);
             }

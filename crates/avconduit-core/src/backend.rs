@@ -8,6 +8,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::net::Ipv4Addr;
 use core::time::Duration;
 
 use crate::config::{ReceiverConfig, SenderConfig};
@@ -69,7 +70,10 @@ pub trait SourceBrowser: Send + Sync {
     fn kind(&self) -> Transport;
 
     /// Starts watching. Called once, before the first refresh.
-    fn start(&self) -> Result<(), ConduitError>;
+    ///
+    /// `interface` is the local address to browse on; `None` means the system's
+    /// choice, which is unreliable on a host with several interfaces.
+    fn start(&self, interface: Option<Ipv4Addr>) -> Result<(), ConduitError>;
 
     /// Asks for a fresh sweep. Implementations may answer from a cache.
     fn refresh(&self) -> Result<(), ConduitError>;
