@@ -175,7 +175,7 @@ pub mod receiver;
 pub mod sender;
 pub mod xml;
 
-mod scramble;
+pub(crate) mod scramble;
 
 #[cfg(test)]
 mod tests;

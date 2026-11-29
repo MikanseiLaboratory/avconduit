@@ -34,11 +34,15 @@
 //!
 //! # What is not implemented
 //!
-//! * The trust handshake that shares this port (§3.9) is not part of this layer.
-//! * The monitoring documents of §3.12 to §3.14 are exchanged **plaintext** here,
-//!   framed by the same NUL as every other discovery message. §3.12's keyless
-//!   obfuscation (XOR plus base64) is not applied, so a reference device that
-//!   insists on it cannot interoperate with this server or its client yet.
+//! * The trust handshake that shares this port (§3.9) is not part of this layer. The
+//!   §3.12 obfuscation is implemented, but obfuscation is not authentication: a peer
+//!   can read the key from this repository and can forge a document as easily as it
+//!   can read one.
+//! * The device protocol is spoken through the §3.12 obfuscation. The plain roles
+//!   stay plain; the first byte of a connection's first message (`<` for plain,
+//!   base64 otherwise) says which form the connection speaks, and every answer uses
+//!   that form. An old plaintext device client is therefore still answered in
+//!   plaintext.
 //! * Message framing is bounded at 4 MiB (§3.8). The tighter 64 KiB first-message cap
 //!   of §5.4 is not applied separately; the 10 s first-message deadline is.
 //! * The connection caps of §4.5 (1024 in total, 128 per address) and the per-client
@@ -60,7 +64,7 @@ use avconduit_core::ConduitError;
 
 use super::device::{DeviceInfo, DeviceKind};
 use super::message::{self, Node, Progress, SourceEntry};
-use crate::wire::names;
+use crate::wire::{names, obfuscate};
 
 /// The budget for the first message, which decides the connection's role
 /// (`discovery.md` §3.8, §3.9).
@@ -162,6 +166,10 @@ struct Finder {
     /// loopback registration's own address (§3.10).
     local: SocketAddr,
 
+    /// Whether this finder's first message was obfuscated, so that its lists are
+    /// answered in the form it used (§3.12). A finder is plain in practice.
+    obfuscated: bool,
+
     /// The finder's socket, held so the finder can be closed from another thread.
     writer: Mutex<Option<TcpStream>>,
 
@@ -182,6 +190,10 @@ struct HeldAdvertisement {
 
     /// The advertiser's address, kept for logging.
     peer: SocketAddr,
+
+    /// Whether the advertiser's first message was obfuscated, so that everything
+    /// sent to it uses the same form (§3.12).
+    obfuscated: bool,
 
     /// The advertiser's socket, used to forward subscriptions, control
     /// commands, removals and events (§3.14).
@@ -204,6 +216,10 @@ struct MonitorConnection {
 
     /// The listener id the server named for this connection (§3.12).
     listener_id: String,
+
+    /// Whether the monitor's first message was obfuscated, so that everything sent
+    /// to it uses the same form (§3.12).
+    obfuscated: bool,
 
     /// The monitor's socket, used for list replies and relayed events.
     writer: Mutex<Option<TcpStream>>,
@@ -528,10 +544,11 @@ impl Shared {
 
 impl Finder {
     /// A subscribed finder whose socket is already configured.
-    fn new(peer: SocketAddr, local: SocketAddr, writer: TcpStream) -> Self {
+    fn new(peer: SocketAddr, local: SocketAddr, writer: TcpStream, obfuscated: bool) -> Self {
         Self {
             peer,
             local,
+            obfuscated,
             writer: Mutex::new(Some(writer)),
             last_list: Mutex::new(None),
         }
@@ -561,14 +578,15 @@ impl Finder {
         *lock(&self.last_list) = Some(Instant::now());
     }
 
-    /// Writes one document and its NUL terminator (§3.8).
+    /// Writes one document and its NUL terminator in the finder's form (§3.8,
+    /// §3.12).
     fn send(&self, document: &str) -> io::Result<()> {
         let mut writer = lock(&self.writer);
         let stream = writer
             .as_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
 
-        stream.write_all(document.as_bytes())?;
+        write_form(stream, document, self.obfuscated)?;
         stream.write_all(&[0])
     }
 
@@ -581,14 +599,15 @@ impl Finder {
 }
 
 impl HeldAdvertisement {
-    /// Writes one document and its NUL terminator (§3.8).
+    /// Writes one document and its NUL terminator in the advertiser's form (§3.8,
+    /// §3.12).
     fn send(&self, document: &str) -> io::Result<()> {
         let mut writer = lock(&self.writer);
         let stream = writer
             .as_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
 
-        stream.write_all(document.as_bytes())?;
+        write_form(stream, document, self.obfuscated)?;
         stream.write_all(&[0])
     }
 
@@ -631,11 +650,18 @@ impl HeldAdvertisement {
 
 impl MonitorConnection {
     /// A monitor whose socket is already configured.
-    fn new(peer: SocketAddr, subject: DeviceKind, listener_id: String, writer: TcpStream) -> Self {
+    fn new(
+        peer: SocketAddr,
+        subject: DeviceKind,
+        listener_id: String,
+        writer: TcpStream,
+        obfuscated: bool,
+    ) -> Self {
         Self {
             peer,
             subject,
             listener_id,
+            obfuscated,
             writer: Mutex::new(Some(writer)),
             last_list: Mutex::new(None),
         }
@@ -657,14 +683,15 @@ impl MonitorConnection {
         }
     }
 
-    /// Writes one document and its NUL terminator (§3.8).
+    /// Writes one document and its NUL terminator in the monitor's form (§3.8,
+    /// §3.12).
     fn send(&self, document: &str) -> io::Result<()> {
         let mut writer = lock(&self.writer);
         let stream = writer
             .as_mut()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
 
-        stream.write_all(document.as_bytes())?;
+        write_form(stream, document, self.obfuscated)?;
         stream.write_all(&[0])
     }
 
@@ -754,7 +781,21 @@ fn connection(mut stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) {
         }
     };
 
-    let nodes = match message::parse_fragment(&first) {
+    // §3.12: the plain roles (finder, registration) start with `<`, while the device
+    // protocol is base64 and cannot. The first byte, then, says which form the
+    // connection speaks, and every answer is written in that same form.
+    let obfuscated = !obfuscate::is_plain(&first);
+
+    let document = match document_text(first, obfuscated) {
+        Ok(document) => document,
+        Err(error) => {
+            log::debug!("a discovery connection from {peer} sent no usable document: {error}");
+
+            return;
+        }
+    };
+
+    let nodes = match message::parse_fragment(document.as_bytes()) {
         Ok(nodes) => nodes,
         Err(error) => {
             // Anything that is not a readable document is closed after its first
@@ -766,7 +807,9 @@ fn connection(mut stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) {
     };
 
     match nodes.as_slice() {
-        [only] if only.name() == names::QUERY => serve_finder(stream, peer, shared, pending),
+        [only] if only.name() == names::QUERY => {
+            serve_finder(stream, peer, shared, pending, obfuscated);
+        }
         [only] if only.name() == names::SOURCE => {
             serve_registration(stream, peer, only, shared);
         }
@@ -774,7 +817,9 @@ fn connection(mut stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) {
             if query.name() == names::QUERY && role.name() == names::ADVERTISER =>
         {
             match DeviceKind::from_element(subject.name()) {
-                Some(subject) => serve_advertiser(stream, peer, shared, pending, subject),
+                Some(subject) => {
+                    serve_advertiser(stream, peer, shared, pending, subject, obfuscated);
+                }
                 None => log::debug!(
                     "a discovery connection from {peer} advertises an unknown device; closing it"
                 ),
@@ -784,7 +829,7 @@ fn connection(mut stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) {
             if query.name() == names::QUERY && role.name() == names::LISTENER =>
         {
             match DeviceKind::from_element(subject.name()) {
-                Some(subject) => serve_monitor(stream, peer, shared, pending, subject),
+                Some(subject) => serve_monitor(stream, peer, shared, pending, subject, obfuscated),
                 None => log::debug!(
                     "a discovery connection from {peer} monitors an unknown device; closing it"
                 ),
@@ -797,12 +842,35 @@ fn connection(mut stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) {
     }
 }
 
+/// Reads one message as a UTF-8 document in the form the connection speaks.
+///
+/// A plain message is validated as UTF-8 (§3.8); an obfuscated one is decoded from
+/// base64 and the same validation falls out of [`obfuscate::decode`] (§3.12).
+fn document_text(message: Vec<u8>, obfuscated: bool) -> Result<String, ConduitError> {
+    if obfuscated {
+        return obfuscate::decode(&message);
+    }
+
+    String::from_utf8(message)
+        .map_err(|_| ConduitError::Invalid("a discovery message is not UTF-8 (discovery.md §3.8)"))
+}
+
+/// Writes one document in the form the peer speaks, without its terminator.
+fn write_form(stream: &mut TcpStream, document: &str, obfuscated: bool) -> io::Result<()> {
+    if obfuscated {
+        stream.write_all(obfuscate::encode(document).as_bytes())
+    } else {
+        stream.write_all(document.as_bytes())
+    }
+}
+
 /// Serves a finder: sends the whole list, then pushes changes (§3.11).
 fn serve_finder(
     mut stream: TcpStream,
     peer: SocketAddr,
     shared: &Arc<Shared>,
     mut pending: Vec<u8>,
+    obfuscated: bool,
 ) {
     // The address the finder reached us on is what a loopback registration is shown
     // as (§3.10); the listener's address is the best fallback there is.
@@ -817,7 +885,7 @@ fn serve_finder(
         }
     };
 
-    let finder = Arc::new(Finder::new(peer, local, writer));
+    let finder = Arc::new(Finder::new(peer, local, writer, obfuscated));
 
     // The subscription and its first list are one step against a registration that
     // arrives now: it is either in the list or pushed afterwards.
@@ -859,7 +927,16 @@ fn serve_finder(
 
         match message::poll(&mut stream, &mut pending) {
             Ok(Progress::Message(document)) => {
-                if document == query.as_bytes() {
+                let document = match document_text(document, obfuscated) {
+                    Ok(document) => document,
+                    Err(error) => {
+                        log::debug!("a finder from {peer} sent an unreadable document: {error}");
+
+                        continue;
+                    }
+                };
+
+                if document.as_bytes() == query.as_bytes() {
                     resend_list(shared, &finder);
                 } else {
                     log::debug!("a finder from {peer} sent a document that is not a query");
@@ -912,21 +989,24 @@ fn serve_advertiser(
     shared: &Arc<Shared>,
     mut pending: Vec<u8>,
     subject: DeviceKind,
+    obfuscated: bool,
 ) {
-    if write_document(&mut stream, &message::compatible()).is_err() {
+    if write_document(&mut stream, &message::compatible(), obfuscated).is_err() {
         return;
     }
 
-    let Some(document) = next_message(&mut stream, &mut pending, FIRST_MESSAGE_DEADLINE, shared)
-    else {
+    let Some(text) = next_message(
+        &mut stream,
+        &mut pending,
+        FIRST_MESSAGE_DEADLINE,
+        shared,
+        obfuscated,
+    ) else {
         log::debug!("an advertiser from {peer} sent no advertisement in time");
 
         return;
     };
-    let Ok(text) = core::str::from_utf8(&document) else {
-        return;
-    };
-    let nodes = match message::parse_fragment(&document) {
+    let nodes = match message::parse_fragment(text.as_bytes()) {
         Ok(nodes) => nodes,
         Err(error) => {
             log::debug!("an advertisement from {peer} is unusable: {error}");
@@ -964,8 +1044,9 @@ fn serve_advertiser(
     let held = Arc::new(HeldAdvertisement {
         subject,
         info,
-        document: text.to_owned(),
+        document: text,
         peer,
+        obfuscated,
         writer: Mutex::new(Some(writer)),
         listeners: Mutex::new(Vec::new()),
         properties: Mutex::new(BTreeMap::new()),
@@ -981,10 +1062,15 @@ fn serve_advertiser(
 
         match message::poll(&mut stream, &mut pending) {
             Ok(Progress::Message(document)) => {
-                let Ok(text) = core::str::from_utf8(&document) else {
-                    continue;
+                let text = match document_text(document, obfuscated) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        log::debug!("an advertisement from {peer} is unusable: {error}");
+
+                        break;
+                    }
                 };
-                let nodes = match message::parse_fragment(&document) {
+                let nodes = match message::parse_fragment(text.as_bytes()) {
                     Ok(nodes) => nodes,
                     Err(error) => {
                         log::debug!("an advertisement from {peer} is unusable: {error}");
@@ -994,7 +1080,7 @@ fn serve_advertiser(
                 };
 
                 if registered {
-                    relay_events(shared, &held, text, &nodes);
+                    relay_events(shared, &held, &text, &nodes);
                 }
             }
             Ok(Progress::Idle) => {}
@@ -1077,6 +1163,7 @@ fn serve_monitor(
     shared: &Arc<Shared>,
     mut pending: Vec<u8>,
     subject: DeviceKind,
+    obfuscated: bool,
 ) {
     let listener_id = super::entropy::listener_id();
     let writer = match stream.try_clone() {
@@ -1093,6 +1180,7 @@ fn serve_monitor(
         subject,
         listener_id.clone(),
         writer,
+        obfuscated,
     ));
 
     shared.add_monitor(Arc::clone(&monitor));
@@ -1100,6 +1188,7 @@ fn serve_monitor(
     if write_document(
         &mut stream,
         &message::compatible_with_listener(&listener_id),
+        obfuscated,
     )
     .is_err()
     {
@@ -1115,10 +1204,15 @@ fn serve_monitor(
 
         match message::poll(&mut stream, &mut pending) {
             Ok(Progress::Message(document)) => {
-                let Ok(text) = core::str::from_utf8(&document) else {
-                    continue;
+                let text = match document_text(document, obfuscated) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        log::debug!("a monitor from {peer} sent an unreadable document: {error}");
+
+                        break;
+                    }
                 };
-                let nodes = match message::parse_fragment(&document) {
+                let nodes = match message::parse_fragment(text.as_bytes()) {
                     Ok(nodes) => nodes,
                     Err(error) => {
                         log::debug!("a monitor from {peer} sent an unreadable document: {error}");
@@ -1135,7 +1229,7 @@ fn serve_monitor(
                     } else if let Some(request) = message::monitor_request_fields(node) {
                         forward_subscription(shared, &monitor, request);
                     } else if node.name() == names::CONTROL_RECEIVER {
-                        forward_control(shared, text, node);
+                        forward_control(shared, &text, node);
                     }
                 }
             }
@@ -1238,7 +1332,8 @@ fn next_message(
     pending: &mut Vec<u8>,
     budget: Duration,
     shared: &Shared,
-) -> Option<Vec<u8>> {
+    obfuscated: bool,
+) -> Option<String> {
     let deadline = Instant::now() + budget;
 
     loop {
@@ -1247,7 +1342,16 @@ fn next_message(
         }
 
         match message::poll(stream, pending) {
-            Ok(Progress::Message(document)) => return Some(document),
+            Ok(Progress::Message(document)) => {
+                return match document_text(document, obfuscated) {
+                    Ok(document) => Some(document),
+                    Err(error) => {
+                        log::debug!("a device connection sent an unreadable document: {error}");
+
+                        None
+                    }
+                };
+            }
             Ok(Progress::Idle) => {
                 if Instant::now() >= deadline {
                     return None;
@@ -1263,9 +1367,10 @@ fn next_message(
     }
 }
 
-/// Writes one document and its NUL terminator on a socket that is not shared.
-fn write_document(stream: &mut TcpStream, document: &str) -> io::Result<()> {
-    stream.write_all(document.as_bytes())?;
+/// Writes one document in the peer's form and its NUL terminator on a socket that is
+/// not shared.
+fn write_document(stream: &mut TcpStream, document: &str, obfuscated: bool) -> io::Result<()> {
+    write_form(stream, document, obfuscated)?;
     stream.write_all(&[0])
 }
 

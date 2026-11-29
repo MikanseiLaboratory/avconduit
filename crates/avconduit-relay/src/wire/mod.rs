@@ -13,6 +13,7 @@ pub mod color;
 pub mod frame;
 pub mod layout;
 pub mod names;
+pub mod obfuscate;
 pub mod picture;
 
 pub use audio::AudioHeader;

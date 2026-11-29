@@ -6,6 +6,12 @@
 //! (§3.10). A browser asks for the current list with [`query`], or keeps a live view
 //! through [`ServerBrowser`], which the facade's discovery drives.
 //!
+//! [`Advertisement`] and [`Monitor`] speak the obfuscated form of `discovery.md` §3.12
+//! (see [`crate::wire::obfuscate`]): their messages are XORed and base64-encoded before
+//! the NUL, an acceptance must carry `<compatible/>`, and a monitor's listener
+//! identifier must be exactly the documented 63 characters. The finder and
+//! registration roles stay plain.
+//!
 //! Neither half reconnects on its own. §4.3 and §4.4 have both clients loop forever
 //! with a two-second retry; this layer reports the failure to the caller instead, so
 //! an application decides when a source is re-registered and a refresh decides when a
@@ -29,7 +35,7 @@ use super::clock::{Clock, SystemClock};
 use super::device::{Device, DeviceInfo, DeviceKind};
 use super::message::{self, MonitorRequest, Progress, SourceEntry};
 use super::{locator_of, lock, registry};
-use crate::wire::names;
+use crate::wire::{names, obfuscate};
 
 /// How long a connection to a server may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -523,9 +529,9 @@ impl Advertisement {
         let server = resolve(server)?;
         let mut stream = connect(server)?;
 
-        write_message(&mut stream, &message::advertiser_hello(device.kind()))?;
+        write_obfuscated(&mut stream, &message::advertiser_hello(device.kind()))?;
         accept_advertisement(&mut stream)?;
-        write_message(&mut stream, &message::advertisement(&device))?;
+        write_obfuscated(&mut stream, &message::advertisement(&device))?;
 
         let reader = stream.try_clone()?;
         let shared = Arc::new(AdvertisementState {
@@ -605,15 +611,18 @@ impl Drop for Advertisement {
 }
 
 impl AdvertisementState {
-    /// Writes one document and its NUL terminator (§3.8).
+    /// Writes one document in the obfuscated form and its NUL terminator (§3.8,
+    /// §3.12).
     fn write(&self, document: &str) -> bool {
         let mut writer = lock(&self.writer);
         let Some(stream) = writer.as_mut() else {
             return false;
         };
 
+        let encoded = obfuscate::encode(document);
+
         stream
-            .write_all(document.as_bytes())
+            .write_all(encoded.as_bytes())
             .and_then(|()| stream.write_all(&[0]))
             .is_ok()
     }
@@ -752,12 +761,17 @@ fn accept_advertisement(stream: &mut TcpStream) -> Result<(), ConduitError> {
     let (nodes, _) = accept_first(stream)?;
 
     if nodes.iter().any(|node| node.name() == names::COMPATIBLE) {
-        Ok(())
-    } else {
-        Err(ConduitError::Transport(
-            "a discovery server refused a device advertisement (discovery.md §3.12)".to_owned(),
-        ))
+        return Ok(());
     }
+
+    log::debug!(
+        "a discovery server answered an advertisement without <{}/>; treating it as a refusal",
+        names::COMPATIBLE
+    );
+
+    Err(ConduitError::Transport(
+        "a discovery server refused a device advertisement (discovery.md §3.12)".to_owned(),
+    ))
 }
 
 /// Waits for the server to accept a monitor and to name its listener (§3.12).
@@ -765,6 +779,11 @@ fn accept_monitor(stream: &mut TcpStream) -> Result<String, ConduitError> {
     let (nodes, _) = accept_first(stream)?;
 
     if !nodes.iter().any(|node| node.name() == names::COMPATIBLE) {
+        log::debug!(
+            "a discovery server answered a monitor without <{}/>; treating it as a refusal",
+            names::COMPATIBLE
+        );
+
         return Err(ConduitError::Transport(
             "a discovery server refused a device monitor (discovery.md §3.12)".to_owned(),
         ));
@@ -776,11 +795,28 @@ fn accept_monitor(stream: &mut TcpStream) -> Result<String, ConduitError> {
         .map(|node| node.text().trim())
         .unwrap_or("");
 
-    if listener_id.len() != names::LISTENER_ID_LENGTH
-        || !listener_id
-            .bytes()
-            .all(|byte| names::LISTENER_ID_ALPHABET.contains(&byte))
+    if listener_id.len() != names::LISTENER_ID_LENGTH {
+        log::warn!(
+            "a discovery server named a listener of {} character(s); exactly {} are required, so \
+             the monitor is refused (discovery.md §3.12)",
+            listener_id.len(),
+            names::LISTENER_ID_LENGTH
+        );
+
+        return Err(ConduitError::Invalid(
+            "a discovery server named no usable listener (discovery.md §3.12)",
+        ));
+    }
+
+    if !listener_id
+        .bytes()
+        .all(|byte| names::LISTENER_ID_ALPHABET.contains(&byte))
     {
+        log::warn!(
+            "a discovery server named a listener outside the documented alphabet A-Z a-z 0-9, so \
+             the monitor is refused (discovery.md §3.12)"
+        );
+
         return Err(ConduitError::Invalid(
             "a discovery server named no usable listener (discovery.md §3.12)",
         ));
@@ -789,7 +825,7 @@ fn accept_monitor(stream: &mut TcpStream) -> Result<String, ConduitError> {
     Ok(listener_id.to_owned())
 }
 
-/// Reads one message and parses it as the sibling elements of §3.9.
+/// Reads one obfuscated message and parses it as the sibling elements of §3.9.
 fn accept_first(stream: &mut TcpStream) -> Result<(Vec<message::Node>, Vec<u8>), ConduitError> {
     let mut pending = Vec::new();
     let deadline = Instant::now() + QUERY_TIMEOUT;
@@ -797,7 +833,18 @@ fn accept_first(stream: &mut TcpStream) -> Result<(Vec<message::Node>, Vec<u8>),
     loop {
         match message::poll(stream, &mut pending)? {
             Progress::Message(document) => {
-                let nodes = message::parse_fragment(&document)?;
+                let text = match obfuscate::decode(&document) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        log::debug!(
+                            "a discovery server sent an acceptance this client cannot decode: \
+                             {error}"
+                        );
+
+                        return Err(error);
+                    }
+                };
+                let nodes = message::parse_fragment(text.as_bytes())?;
 
                 return Ok((nodes, pending));
             }
@@ -828,10 +875,15 @@ fn advertisement_reader(mut stream: TcpStream, shared: &Arc<AdvertisementState>)
 
         match message::poll(&mut stream, &mut pending) {
             Ok(Progress::Message(document)) => {
-                let Ok(text) = core::str::from_utf8(&document) else {
-                    continue;
+                let text = match obfuscate::decode(&document) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        log::debug!("an advertisement received a document it cannot read: {error}");
+
+                        break;
+                    }
                 };
-                let nodes = match message::parse_fragment(&document) {
+                let nodes = match message::parse_fragment(text.as_bytes()) {
                     Ok(nodes) => nodes,
                     Err(error) => {
                         log::debug!("an advertisement received a document it cannot read: {error}");
@@ -846,7 +898,7 @@ fn advertisement_reader(mut stream: TcpStream, shared: &Arc<AdvertisementState>)
                     } else if let Some(listener_id) = message::removed_listener(node) {
                         lock(&shared.listeners).remove(listener_id);
                     } else if node.name() == names::CONTROL_RECEIVER {
-                        lock(&shared.controls).push(text.to_owned());
+                        lock(&shared.controls).push(text.clone());
                     }
                 }
             }
@@ -980,7 +1032,7 @@ impl Monitor {
         let server = resolve(server)?;
         let mut stream = connect(server)?;
 
-        write_message(&mut stream, &message::monitor_hello(kind))?;
+        write_obfuscated(&mut stream, &message::monitor_hello(kind))?;
 
         let listener_id = accept_monitor(&mut stream)?;
 
@@ -1109,12 +1161,13 @@ impl Monitor {
         std::mem::take(&mut *lock(&self.shared.events))
     }
 
-    /// Writes one document and its NUL terminator (§3.8).
+    /// Writes one document in the obfuscated form and its NUL terminator (§3.8,
+    /// §3.12).
     fn write(&self, document: &str) -> Result<(), ConduitError> {
         let mut writer = lock(&self.shared.writer);
         let stream = writer.as_mut().ok_or(ConduitError::Disconnected)?;
 
-        stream.write_all(document.as_bytes())?;
+        stream.write_all(obfuscate::encode(document).as_bytes())?;
         stream.write_all(&[0])?;
 
         Ok(())
@@ -1146,7 +1199,15 @@ fn monitor_reader(mut stream: TcpStream, shared: &Arc<MonitorState>) {
 
         match message::poll(&mut stream, &mut pending) {
             Ok(Progress::Message(document)) => {
-                let nodes = match message::parse_fragment(&document) {
+                let text = match obfuscate::decode(&document) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        log::debug!("a monitor received a document it cannot read: {error}");
+
+                        continue;
+                    }
+                };
+                let nodes = match message::parse_fragment(text.as_bytes()) {
                     Ok(nodes) => nodes,
                     Err(error) => {
                         log::debug!("a monitor received a document it cannot read: {error}");
@@ -1222,9 +1283,20 @@ fn connect(server: SocketAddr) -> Result<TcpStream, ConduitError> {
     Ok(stream)
 }
 
-/// Writes one document and its NUL terminator (§3.8).
+/// Writes one plain document and its NUL terminator (§3.8).
+///
+/// The finder and registration roles on this port are plain; the device roles use
+/// [`write_obfuscated`] instead (§3.12).
 fn write_message(stream: &mut TcpStream, document: &str) -> Result<(), ConduitError> {
     stream.write_all(document.as_bytes())?;
+    stream.write_all(&[0])?;
+
+    Ok(())
+}
+
+/// Writes one obfuscated document and its NUL terminator (§3.8, §3.12).
+fn write_obfuscated(stream: &mut TcpStream, document: &str) -> Result<(), ConduitError> {
+    stream.write_all(obfuscate::encode(document).as_bytes())?;
     stream.write_all(&[0])?;
 
     Ok(())

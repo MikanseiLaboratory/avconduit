@@ -79,6 +79,10 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | A source counter is sent only after a monitor asks for it by name, and then at most once every five seconds, with the period driven by a manual clock rather than five seconds of sleep | `discovery::tests::a_counter_is_sent_only_when_asked_and_at_most_once_every_five_seconds` |
 | A `<control_receiver>` reaches the advertised receiver byte for byte | `discovery::tests::a_control_receiver_reaches_the_advertiser_unchanged` |
 | A malformed advertisement after a valid monitoring hello closes only that connection | `discovery::tests::a_malformed_advertisement_closes_only_its_connection` |
+| The §3.12 obfuscation is the documented XOR-then-base64, with the key index wrapping at 125 and a known vector pinning both halves | `wire::obfuscate::tests::the_documented_short_vector_is_pinned`, `wire::obfuscate::tests::the_key_wraps_at_one_hundred_and_twenty_five`, `wire::obfuscate::tests::a_document_survives_a_round_trip`, `wire::obfuscate::tests::every_base64_padding_case_round_trips` |
+| An obfuscated advertisement hello is accepted in the obfuscated form with `<compatible/>` | `discovery::tests::an_obfuscated_advertisement_is_accepted_in_the_obfuscated_form` |
+| An obfuscated monitor hello is answered with a 63-character listener identifier, and a short one from a hostile server is refused | `discovery::tests::an_obfuscated_monitor_hello_gets_a_documented_listener_identifier`, `discovery::tests::a_hostile_servers_short_listener_identifier_is_refused` |
+| The plain finder role still works unchanged on the same server as the obfuscated device roles | `discovery::tests::a_plain_finder_works_beside_the_obfuscated_roles` |
 | A browse for one group lists only the sources in it, and no request lists all of them | `tests/facade.rs::browsing_one_group_lists_only_its_sources_through_a_server` |
 | Group names are compared trimmed and ASCII case folded, an absent group key means `public`, and an empty value means no group | `source::tests::group_membership_ignores_surrounding_whitespace_and_ascii_case`, `discovery::tests::txt_group_defaults_are_public_and_none` |
 | A source that advertises no group matches no requested group | `source::tests::a_source_that_advertises_no_group_matches_nothing` |
@@ -140,11 +144,16 @@ implementations are not redistributable. What is repeatable in this repository i
   exposed as a claim about the source and never changes the bytes: every picture is
   reconstructed at 8 bits per sample (§2.3), so a 10-bit source still arrives as 8-bit
   RGBA — a caller learns the depth, not the samples.
-- The extended feature set's trust role: the documents describe it and it is not
-  implemented.
-- The monitoring wire is plaintext: §3.12's keyless obfuscation is not applied to the
-  device documents, so the monitor path is verified only between this library's own
-  server and clients, never against a reference peer.
+- The extended feature set's trust role is **authentication**, and it is not
+  implemented. It is a different layer from the §3.12 obfuscation: the obfuscation is
+  implemented (the known vector and the discovery tests above pin it), but it only
+  XORs and base64-encodes the device documents. The key is in this repository's
+  source, so the obfuscation hides the XML from a casual reader; it proves nothing
+  about who sent a document, and a peer that wants to read or forge one can. The
+  trust handshake the documents describe elsewhere remains out of scope.
+- The monitoring wire is obfuscated but not authenticated, so the monitor path is
+  verified only between this library's own server and clients, never against a
+  reference peer.
 - The relay sender does not yet publish its session counters through an
   advertisement; the property values a monitor sees are the ones an application sets
   on its `Advertisement`, not values derived from a running sender.

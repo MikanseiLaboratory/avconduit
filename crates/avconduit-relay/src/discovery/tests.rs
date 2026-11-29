@@ -19,7 +19,7 @@ use super::server::Server;
 use super::{
     Advertisement, Monitor, MonitorEvent, SERVICE_TYPE, groups_from_txt, host_name, locator_of,
 };
-use crate::wire::names;
+use crate::wire::{names, obfuscate};
 
 /// A locator is stable across calls and distinct between names.
 #[test]
@@ -161,6 +161,27 @@ fn send(stream: &mut TcpStream, document: &str) {
         .write_all(document.as_bytes())
         .expect("write the document");
     stream.write_all(&[0]).expect("write the terminator");
+}
+
+/// Sends one document in the §3.12 obfuscated form with its NUL terminator.
+fn send_obfuscated(stream: &mut TcpStream, document: &str) {
+    stream
+        .write_all(obfuscate::encode(document).as_bytes())
+        .expect("write the obfuscated document");
+    stream.write_all(&[0]).expect("write the terminator");
+}
+
+/// Reads one message and decodes it from the §3.12 obfuscated form.
+fn read_obfuscated(stream: &mut TcpStream) -> String {
+    let message = read_message(stream);
+
+    assert!(
+        !message.starts_with(b"<"),
+        "the reply is plain XML, not obfuscated: {}",
+        String::from_utf8_lossy(&message)
+    );
+
+    obfuscate::decode(&message).expect("decode the obfuscated reply")
 }
 
 /// Reads one message, terminator removed.
@@ -799,4 +820,162 @@ fn a_malformed_advertisement_closes_only_its_connection() {
             .expect("register the source");
 
     wait_until(|| server.sources().len() == 1);
+}
+
+/// An obfuscated advertisement hello is accepted with an obfuscated `<compatible/>`,
+/// and the advertisement that follows it is held (`discovery.md` §3.12, §3.13).
+#[test]
+fn an_obfuscated_advertisement_is_accepted_in_the_obfuscated_form() {
+    let server = server();
+    let mut advertiser = TcpStream::connect(server.local_addr()).expect("connect the advertiser");
+    advertiser
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("set the read timeout");
+
+    send_obfuscated(
+        &mut advertiser,
+        &message::advertiser_hello(DeviceKind::Source),
+    );
+
+    let accepted = read_message(&mut advertiser);
+
+    assert!(
+        !accepted.starts_with(b"<"),
+        "the acceptance is plain text: {}",
+        String::from_utf8_lossy(&accepted)
+    );
+    assert_eq!(
+        obfuscate::decode(&accepted).expect("decode the acceptance"),
+        message::compatible(),
+        "the server did not accept the advertisement"
+    );
+
+    let device = Device::source("STUDIO (Main)", 5961);
+    let id = device.id().to_owned();
+
+    send_obfuscated(&mut advertiser, &message::advertisement(&device));
+
+    wait_until(|| server.devices().iter().any(|held| held.id() == id));
+}
+
+/// An obfuscated monitor hello is answered in the obfuscated form with the documented
+/// 63-character listener identifier (`discovery.md` §3.12).
+#[test]
+fn an_obfuscated_monitor_hello_gets_a_documented_listener_identifier() {
+    let server = server();
+    let mut monitor = TcpStream::connect(server.local_addr()).expect("connect the monitor");
+    monitor
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("set the read timeout");
+
+    send_obfuscated(&mut monitor, &message::monitor_hello(DeviceKind::Source));
+
+    let accepted = read_obfuscated(&mut monitor);
+    let nodes = message::parse_fragment(accepted.as_bytes()).expect("parse the acceptance");
+
+    assert!(
+        nodes.iter().any(|node| node.name() == names::COMPATIBLE),
+        "the monitor was not accepted: {accepted}"
+    );
+
+    let listener_id = nodes
+        .iter()
+        .find(|node| node.name() == names::LISTENER_ID)
+        .map(|node| node.text().trim())
+        .expect("the acceptance names no listener");
+
+    assert_eq!(listener_id.len(), names::LISTENER_ID_LENGTH);
+    assert!(
+        listener_id
+            .bytes()
+            .all(|byte| names::LISTENER_ID_ALPHABET.contains(&byte)),
+        "the listener id is outside the documented alphabet"
+    );
+}
+
+/// A monitor refuses an obfuscated acceptance whose listener identifier is not the
+/// documented 63 characters (`discovery.md` §3.12).
+#[test]
+fn a_hostile_servers_short_listener_identifier_is_refused() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the hostile server");
+    let address = listener.local_addr().expect("the hostile address");
+
+    let hostile = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept the monitor");
+
+        stream
+            .set_read_timeout(Some(TIMEOUT))
+            .expect("set the read timeout");
+
+        let hello = read_message(&mut stream);
+
+        assert!(
+            !hello.starts_with(b"<"),
+            "the client's monitor hello is plain text"
+        );
+        assert_eq!(
+            obfuscate::decode(&hello).expect("decode the hello"),
+            message::monitor_hello(DeviceKind::Source)
+        );
+
+        send(
+            &mut stream,
+            &obfuscate::encode(&message::compatible_with_listener("SHORT")),
+        );
+
+        // The refused client closes its end; this read just lets the thread finish.
+        let mut byte = [0u8; 1];
+
+        let _ = stream.read(&mut byte);
+    });
+
+    let refused = Monitor::connect(address, DeviceKind::Source);
+
+    match refused {
+        Err(avconduit_core::ConduitError::Invalid(reason)) => {
+            assert!(
+                reason.contains("listener"),
+                "the refusal does not say why: {reason}"
+            );
+        }
+        _ => panic!("a hostile server's short listener id was not refused"),
+    }
+
+    hostile.join().expect("the hostile server thread");
+}
+
+/// The plain finder role still speaks plain XML on the same server that answers the
+/// obfuscated device roles (`discovery.md` §3.9, §3.12).
+#[test]
+fn a_plain_finder_works_beside_the_obfuscated_roles() {
+    let server = server();
+    let mut finder = finder(&server);
+
+    let mut advertiser = TcpStream::connect(server.local_addr()).expect("connect the advertiser");
+    advertiser
+        .set_read_timeout(Some(TIMEOUT))
+        .expect("set the read timeout");
+
+    send_obfuscated(
+        &mut advertiser,
+        &message::advertiser_hello(DeviceKind::Source),
+    );
+    assert!(!read_message(&mut advertiser).starts_with(b"<"));
+
+    let _registration =
+        Registration::register(server.local_addr(), "STUDIO (Main)", 5961, &["public"])
+            .expect("register the source");
+
+    let added = read_message(&mut finder);
+
+    assert!(
+        added.starts_with(b"<"),
+        "the plain finder was answered in the obfuscated form: {}",
+        String::from_utf8_lossy(&added)
+    );
+    assert!(
+        is_wrapped(&added, names::ADD_SOURCE),
+        "the finder was not told about the source: {}",
+        String::from_utf8_lossy(&added)
+    );
 }
