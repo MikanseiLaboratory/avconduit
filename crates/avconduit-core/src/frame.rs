@@ -206,10 +206,45 @@ pub struct EncodedFrame {
     pub codec: Codec,
     /// Whether this unit starts a fresh picture.
     pub keyframe: bool,
+    /// The picture's width, which the container's header carries.
+    pub width: u32,
+    /// The picture's height.
+    pub height: u32,
     /// The compressed bytes.
     pub data: Arc<[u8]>,
     /// The presentation timestamp, if known.
     pub pts: Option<Duration>,
+}
+
+impl EncodedFrame {
+    /// Wraps one compressed access unit.
+    ///
+    /// The geometry is not in the codec's payload the way it is in a raw frame, so it
+    /// travels beside it: the container's header names the picture's size even when
+    /// the bytes are compressed.
+    pub fn new(
+        codec: Codec,
+        keyframe: bool,
+        width: u32,
+        height: u32,
+        data: impl Into<Arc<[u8]>>,
+    ) -> Self {
+        Self {
+            codec,
+            keyframe,
+            width,
+            height,
+            data: data.into(),
+            pts: None,
+        }
+    }
+
+    /// Sets the presentation timestamp.
+    #[must_use]
+    pub fn with_pts(mut self, pts: Duration) -> Self {
+        self.pts = Some(pts);
+        self
+    }
 }
 
 impl fmt::Debug for EncodedFrame {
@@ -217,6 +252,8 @@ impl fmt::Debug for EncodedFrame {
         f.debug_struct("EncodedFrame")
             .field("codec", &self.codec)
             .field("keyframe", &self.keyframe)
+            .field("width", &self.width)
+            .field("height", &self.height)
             .field("bytes", &self.data.len())
             .field("pts", &self.pts)
             .finish()

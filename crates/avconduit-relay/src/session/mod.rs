@@ -53,6 +53,12 @@
 //!   delivered as [`Event::Audio`](avconduit_core::Event), and a peer accepts ours once
 //!   the header is stamped.
 //!
+//! - **Compressed pictures pass through.** A caller that owns an encoder offers an
+//!   access unit with [`MediaSink::send_encoded`](avconduit_core::MediaSink::send_encoded)
+//!   and the transport only names its codec and size in the header; a receiver hands
+//!   the bytes back as [`Event::Encoded`](avconduit_core::Event). Nothing decodes or
+//!   re-encodes them, so the caller keeps control of the codec and the picture type.
+//!
 //! - **Only the inline carrier exists.** The multi-TCP, UDP unicast, multicast and
 //!   link carriers of `transport.md` are not built; media always shares the control
 //!   connection.
@@ -109,6 +115,12 @@
 //!   [`sender::Sender::local_addr`] is how a caller, a test or an embedding host
 //!   learns the port; the facade's announcement path is the discovery work that is
 //!   out of scope here.
+//! - **Compressed pictures pass through.** A caller that owns an encoder offers an
+//!   access unit with [`MediaSink::send_encoded`](avconduit_core::MediaSink::send_encoded)
+//!   and the transport only names its codec and size in the header; a receiver hands
+//!   the bytes back as [`Event::Encoded`](avconduit_core::Event). Nothing decodes or
+//!   re-encodes them, so the caller keeps control of the codec and the picture type.
+//!
 //! - **Only the inline carrier exists.** Multi-TCP, UDP unicast, multicast and the
 //!   QUIC link of `transport.md` §2 are not implemented; `ndi_enabled_streams` with
 //!   no transport attributes is the form this layer sends.

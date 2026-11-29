@@ -73,6 +73,29 @@ done; a row without a passing test is not done, however complete the code looks.
 | `no_std` core | Types build with `--no-default-features`; documented what an embedded host must supply | done |
 | Embedded path | A transport over a bare-metal network stack, using the same wakeup seam | designed, not built |
 
+
+## 4b. The extended feature set
+
+The reference bindings expose a second tier of operations that the base SDK does not
+have. The list below is taken from that API surface, not from licensed material; each
+row is implemented from public documentation and observed behaviour, the same way as
+everything else here.
+
+| Feature | Definition of done | State |
+|---|---|---|
+| Compressed picture, send | A caller-encoded H.264/HEVC access unit goes on the wire unchanged | done |
+| Compressed picture, receive | An access unit arrives without being decoded, with geometry and codec | done |
+| Compressed audio, send/receive | AAC access units passed through the same way | planned |
+| Caller-provided receive buffers | The caller lends buffers and the transport decodes into them, with no allocation per frame | planned |
+| Dynamic quality control | A receiver changes its requested quality mid-session and the source follows | planned |
+| Queued send with completion | A submission is acknowledged when its bytes reached the wire | planned |
+| Passthrough | A received compressed stream is re-sent without decoding or re-encoding | planned |
+| Audio/video sync | The caller receives audio and video paired on one clock, with a bounded queue | planned |
+| Extended source information | Discovery results carry more than a name and an address | planned |
+| KVM input | Keyboard and wheel/mouse events cross the connection | planned (needs captures; the framing is not in the documents) |
+
+Two of these are already covered by work recorded above: the compressed picture path
+in both directions, and the tally and capability exchange of section 3.
 ## 5. Interoperability matrix
 
 Senders × receivers, run as one script. "Address" means the receiver was given

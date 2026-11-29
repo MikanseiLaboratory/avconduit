@@ -14,7 +14,7 @@ use core::time::Duration;
 use crate::config::{ReceiverConfig, SenderConfig};
 use crate::error::ConduitError;
 use crate::event::Event;
-use crate::frame::{AudioFrame, VideoFrame};
+use crate::frame::{AudioFrame, EncodedFrame, VideoFrame};
 use crate::kinds::Kinds;
 use crate::metadata::Metadata;
 use crate::source::{Capabilities, PeerInfo, SourceId};
@@ -111,6 +111,17 @@ pub trait MediaSink: Send + Sync {
 
     /// Offers a block of audio.
     fn send_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError>;
+
+    /// Offers one compressed picture, already encoded by the caller.
+    ///
+    /// The transport wraps it as it is: nothing decodes or re-encodes it. A transport
+    /// that cannot carry compressed pictures reports
+    /// [`ConduitError::Unsupported`].
+    fn send_encoded(&self, frame: &EncodedFrame) -> Result<(), ConduitError> {
+        let _ = frame;
+
+        Err(ConduitError::Unsupported("compressed pictures"))
+    }
 
     /// Publishes metadata such as titles and tally.
     fn set_metadata(&self, metadata: &Metadata) -> Result<(), ConduitError>;

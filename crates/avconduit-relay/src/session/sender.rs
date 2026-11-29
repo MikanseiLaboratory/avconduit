@@ -30,14 +30,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioFrame, ConduitError, MediaSink, Metadata, Statistics, StreamStats, VideoFrame,
+    AudioFrame, Codec, ConduitError, EncodedFrame, MediaSink, Metadata, Statistics, StreamStats,
+    VideoFrame,
 };
 
 use super::audio;
 use super::encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
-use crate::wire::{Field, Kind, PictureHeader};
+use crate::wire::{Field, Kind, Layout, PictureHeader};
 
 /// The source's budget to read the receiver's first frame (`control.md` §2.2, §4.3, §5.3).
 pub const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(10);
@@ -519,6 +520,86 @@ impl MediaSink for Sender {
         self.shared.video_frames.fetch_add(1, Ordering::Relaxed);
         self.shared.video_bytes.fetch_add(
             (encoded.payload.len() as u64).saturating_mul(written),
+            Ordering::Relaxed,
+        );
+
+        Ok(())
+    }
+
+    fn send_encoded(&self, frame: &EncodedFrame) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        let _sending = lock(&self.shared.media);
+        let sessions = self.shared.active_sessions();
+
+        if sessions.is_empty() {
+            self.shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return Err(ConduitError::Backpressure);
+        }
+
+        // The caller encoded the picture; the transport names its codec and its size in
+        // the header and writes the bytes unchanged.
+        let layout = match frame.codec {
+            Codec::H264 => Layout::H264,
+            Codec::H265 => Layout::Hevc,
+        };
+        let index = self.shared.frame_index.fetch_add(1, Ordering::Relaxed);
+        let header = PictureHeader {
+            layout,
+            width: frame.width,
+            height: frame.height,
+            fps_numerator: FPS_NUMERATOR,
+            fps_denominator: FPS_DENOMINATOR,
+            display_aspect: if frame.height == 0 {
+                0.0
+            } else {
+                frame.width as f32 / frame.height as f32
+            },
+            field: Field::Progressive,
+            stream: FULL_QUALITY_STREAM,
+            timecode: i64::try_from(index)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(TIMECODE_STEP),
+            timestamp: wall_clock(),
+            metadata: String::new(),
+        };
+        let mut written = 0u64;
+
+        for session in sessions {
+            if !session.active.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let result = lock(&session.writer)
+                .as_mut()
+                .map(|connection| connection.write_picture(&header, &frame.data));
+
+            match result {
+                Some(Ok(())) => written += 1,
+                Some(Err(error)) => {
+                    log::debug!(
+                        "a compressed picture ended the session with {}: {error}",
+                        session.peer
+                    );
+
+                    self.shared.retire(&session);
+                }
+                None => {}
+            }
+        }
+
+        if written == 0 {
+            self.shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+
+            return Err(ConduitError::Backpressure);
+        }
+
+        self.shared.video_frames.fetch_add(1, Ordering::Relaxed);
+        self.shared.video_bytes.fetch_add(
+            (frame.data.len() as u64).saturating_mul(written),
             Ordering::Relaxed,
         );
 

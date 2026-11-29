@@ -688,6 +688,8 @@ fn handle_picture(frame: Frame, shared: &Shared) {
             let encoded = EncodedFrame {
                 codec,
                 keyframe: true,
+                width: header.width,
+                height: header.height,
                 data,
                 pts: None,
             };

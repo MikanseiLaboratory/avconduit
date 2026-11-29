@@ -5,8 +5,8 @@ use std::sync::Arc;
 #[cfg(feature = "tokio")]
 use avconduit_core::Notifier;
 use avconduit_core::{
-    AudioFrame, ConduitError, Kinds, MediaSink, Metadata, SenderConfig, Statistics, Transport,
-    VideoFrame,
+    AudioFrame, ConduitError, EncodedFrame, Kinds, MediaSink, Metadata, SenderConfig, Statistics,
+    Transport, VideoFrame,
 };
 
 /// Publishes one named source.
@@ -116,6 +116,20 @@ impl Sender {
     /// [`ConduitError::Unsupported`] when this transport does not carry audio.
     pub fn send_audio(&self, frame: AudioFrame) -> Result<(), ConduitError> {
         self.sink.send_audio(&frame)
+    }
+
+    /// Offers a compressed picture the caller has already encoded.
+    ///
+    /// The transport wraps it as it is: nothing decodes or re-encodes it, so a caller
+    /// that owns an encoder keeps control of the codec, the rate and the picture type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when this transport cannot carry
+    /// compressed pictures, and [`ConduitError::Backpressure`] when the network is
+    /// behind.
+    pub fn send_encoded(&self, frame: EncodedFrame) -> Result<(), ConduitError> {
+        self.sink.send_encoded(&frame)
     }
 
     /// Publishes metadata such as titles and tally.

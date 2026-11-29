@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioFrame, ConduitError, Event, MediaSink, MediaSource, Metadata, PixelFormat, ReceiverConfig,
-    ReconnectPolicy, SampleFormat, State, VideoFrame,
+    AudioFrame, Codec, ConduitError, EncodedFrame, Event, MediaSink, MediaSource, Metadata,
+    PixelFormat, ReceiverConfig, ReconnectPolicy, SampleFormat, State, VideoFrame,
 };
 
 use super::receiver::Receiver;
@@ -772,4 +772,65 @@ fn loopback_learns_the_peer_name_and_capabilities() {
 
         std::thread::sleep(POLL);
     }
+}
+/// A picture the caller encoded travels unchanged, and comes back as compressed bytes.
+#[test]
+fn loopback_carries_a_compressed_picture() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    // Not a real access unit: the transport must not care what the bytes mean.
+    let bytes: Arc<[u8]> = vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f].into();
+    let encoded = EncodedFrame::new(Codec::H264, true, 640, 360, Arc::clone(&bytes));
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        match sender.send_encoded(&encoded) {
+            Ok(()) => break,
+            Err(ConduitError::Backpressure) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never accepted the compressed picture"
+                );
+
+                std::thread::sleep(POLL);
+            }
+            Err(error) => panic!("the source could not send: {error}"),
+        }
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut received = None;
+
+    while received.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the receiver never delivered the compressed picture"
+        );
+
+        if let Some(Event::Encoded(frame)) = receiver.recv(remaining.min(POLL)) {
+            received = Some(frame);
+        }
+    }
+
+    let frame = received.expect("a compressed picture");
+
+    assert_eq!(frame.codec, Codec::H264);
+    assert_eq!((frame.width, frame.height), (640, 360));
+    assert_eq!(frame.data.as_ref(), bytes.as_ref());
 }
