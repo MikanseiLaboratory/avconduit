@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: formatting
+        run: cargo fmt --all --check
+      - name: lint
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: build
+        run: cargo build --workspace --all-targets
+      - name: build with every feature
+        run: cargo build --workspace --all-targets --all-features
+      - name: test
+        run: cargo test --workspace
+      - name: test with every feature
+        run: cargo test --workspace --all-features
+      - name: core without the standard library
+        run: cargo build -p avconduit-core --no-default-features
+      - name: name guard
+        run: cargo run -p xtask -- lint-names
+      - name: documentation
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings

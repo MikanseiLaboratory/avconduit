@@ -1,0 +1,135 @@
+# avconduit
+
+One library for media that travels over IP.
+
+`avconduit` puts video and audio that are carried on a network behind a single,
+small API: find what is out there, publish a named source, read from what you
+found. Which transport a source uses is a property of the source, not something
+the application has to track.
+
+```rust
+use avconduit::{Discovery, DiscoveryConfig, Receiver, ReceiverConfig};
+
+let discovery = Discovery::new(DiscoveryConfig::default())?;
+discovery.refresh()?;
+
+for source in discovery.sources() {
+    println!("{} ({})", source.name, source.kinds);
+}
+
+let source = discovery.sources().into_iter().find(|s| s.has_video()).unwrap();
+let receiver = Receiver::open(source.id, ReceiverConfig::default())?;
+```
+
+Publishing is the mirror image:
+
+```rust
+use avconduit::{Kinds, Sender, SenderConfig, VideoFrame};
+
+let sender = Sender::create("Program", Kinds::video(), SenderConfig::default())?;
+sender.send_video(frame)?;
+```
+
+## Design
+
+- **One facade.** Applications depend on `avconduit` only. The transports live
+  behind it and are selected with Cargo features.
+- **Opaque sources.** A `SourceId` carries the transport and its locator
+  privately. Nothing in the public API mentions a protocol.
+- **No copies in the hot path.** Frames are handed over as `Arc<[u8]>`. A
+  receive thread decodes and publishes; the caller's loop never blocks and never
+  allocates per frame.
+- **Errors are values.** Nothing in the library panics on network input, blocks
+  the caller's thread, or prints. State changes arrive as `Event::State`.
+- **Explicit discovery.** `refresh()` is a call you make, not a hidden timer, so
+  the cost of a sweep is visible at the call site.
+
+## Runtimes
+
+The choice of runtime never reaches the wire: the same transport code serves a
+blocking loop and an async task.
+
+| Build | What you get |
+|---|---|
+| default (`std`) | `Discovery`, `Sender`, `Receiver` — own threads, never blocking the caller |
+| `tokio` feature | `AsyncDiscovery`, `AsyncSender`, `AsyncReceiver` — the same objects behind futures |
+| `avconduit-core` with `--no-default-features` | `no_std` + `alloc` types, for an embedded host to build on |
+
+```rust
+use avconduit::{AsyncDiscovery, AsyncReceiver, DiscoveryConfig, ReceiverConfig};
+
+let mut discovery = AsyncDiscovery::new(DiscoveryConfig::default()).await?;
+discovery.refresh().await?;
+
+let source = discovery.sources().into_iter().find(|s| s.has_video()).unwrap();
+let receiver = AsyncReceiver::open(source.id, ReceiverConfig::default()).await?;
+let frame = receiver.recv_video(Duration::from_millis(500)).await;
+```
+
+The async wrappers do not poll. A transport that can wake a waiter says so, the
+wrapper hands it a `Notifier`, and the transport calls it from its own thread the
+moment an event is ready — so a receiver parked on a quiet source costs nothing.
+A transport that cannot is handled by `tokio`'s blocking pool instead. Bare-metal
+(`embassy`) is not supported today; [`docs/async.md`](docs/async.md) states
+exactly what stands in the way and what is already in place.
+
+## Crates
+
+| Crate | Role |
+|---|---|
+| `avconduit` | The facade an application uses |
+| `avconduit-core` | Frames, source identity, capabilities, statistics, colour kernels, vector detection, the interfaces the transports implement |
+| `avconduit-net` | Service discovery, sockets, the bounded hand-off between threads |
+| `avconduit-relay` | The local-network video transport |
+| `avconduit-endpoint` | The audio-network transport |
+| `avconduit-ptp` | The shared clock the audio transport depends on |
+
+## Status
+
+| Area | State |
+|---|---|
+| Public API, frames, statistics, configuration | done |
+| Colour conversion (RGBA ↔ 10-bit 4:2:2) with tests | done |
+| Vector path detection, bounded queues, sockets, discovery wrapper | done |
+| Async wrappers (`tokio` feature) with wakeup and blocking fallback | done |
+| `no_std` core (`avconduit-core`, no default features) | done |
+| Local-network video transport | interface in place, wire format next |
+| Audio-network transport | interface in place, wire format next |
+| Clock synchronisation | interface in place |
+
+The examples compile and run today; until a transport lands they report which
+operation is not yet available rather than failing obscurely.
+
+## Building
+
+Rust 1.97 or newer. Nothing outside the standard library is needed on Windows;
+the default build pulls no C dependencies.
+
+```sh
+cargo build --workspace --all-targets
+cargo test --workspace
+cargo test --workspace --all-features
+cargo run -p avconduit --example discover
+cargo run -p avconduit --example send
+cargo run -p avconduit --example receive
+cargo run -p avconduit --features tokio --example async_receive
+```
+
+## Checks
+
+```sh
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo run -p xtask -- lint-names
+cargo build -p avconduit-core --no-default-features
+```
+
+`lint-names` walks the shipped surface and fails if a name that identifies the
+protocol, its vendor or its origin has crept in. Strings the wire format
+requires live in a `wire` module and are exempt.
+
+## Specifications
+
+The wire formats are documented in [`docs/protocol`](docs/protocol/README.md),
+written from packet captures, public standards and observed behaviour of
+commercial peers. Each document separates what is confirmed from what is still
+an open question.

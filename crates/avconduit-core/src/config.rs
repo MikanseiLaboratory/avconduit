@@ -1,0 +1,126 @@
+//! Configuration for discovery, sending and receiving.
+
+use alloc::sync::Arc;
+use core::time::Duration;
+
+use crate::backend::Transport;
+use crate::frame::PixelFormat;
+use crate::kinds::Kinds;
+
+/// How discovery behaves.
+#[derive(Clone, Debug)]
+pub struct DiscoveryConfig {
+    /// Whether to look for sources on the local-network transport.
+    pub relay: bool,
+    /// Whether to look for sources on the audio-network transport.
+    pub endpoint: bool,
+    /// How often a background refresh runs.
+    pub interval: Duration,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            relay: true,
+            endpoint: true,
+            interval: Duration::from_secs(1),
+        }
+    }
+}
+
+/// How a sender behaves.
+#[derive(Clone, Debug)]
+pub struct SenderConfig {
+    /// Which transport to publish on. Defaults to the local-network video
+    /// transport.
+    pub transport: Option<Transport>,
+    /// Protects the session when the transport supports it.
+    pub passphrase: Option<Arc<str>>,
+    /// How many frames may wait for the network before sends fail with
+    /// [`crate::ConduitError::Backpressure`].
+    pub queue_depth: usize,
+}
+
+impl Default for SenderConfig {
+    fn default() -> Self {
+        Self {
+            transport: None,
+            passphrase: None,
+            queue_depth: 4,
+        }
+    }
+}
+
+/// What a receiver should do when the session drops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconnectPolicy {
+    /// Give up when the session ends.
+    None,
+    /// Retry with exponential backoff between the two bounds.
+    Always {
+        /// The first delay.
+        min: Duration,
+        /// The longest delay.
+        max: Duration,
+    },
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self::Always {
+            min: Duration::from_millis(200),
+            max: Duration::from_secs(5),
+        }
+    }
+}
+
+/// How a receiver behaves.
+#[derive(Clone, Debug)]
+pub struct ReceiverConfig {
+    /// Which media to accept.
+    pub kinds: Kinds,
+    /// Requests a pixel layout. When set, the transport converts; when unset,
+    /// frames arrive in whatever layout the transport decodes natively.
+    pub preferred_format: Option<PixelFormat>,
+    /// The largest amount of audio that may be queued before old blocks are
+    /// dropped.
+    pub audio_max_latency: Duration,
+    /// What to do when the session drops.
+    pub reconnect: ReconnectPolicy,
+    /// Opens a protected session when the transport supports it.
+    pub passphrase: Option<Arc<str>>,
+}
+
+impl Default for ReceiverConfig {
+    fn default() -> Self {
+        Self {
+            kinds: Kinds::VIDEO | Kinds::AUDIO,
+            preferred_format: None,
+            audio_max_latency: Duration::from_millis(100),
+            reconnect: ReconnectPolicy::default(),
+            passphrase: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_defaults_accept_both_media() {
+        let config = ReceiverConfig::default();
+
+        assert!(config.kinds.contains(Kinds::VIDEO));
+        assert!(config.kinds.contains(Kinds::AUDIO));
+        assert!(!config.kinds.contains(Kinds::METADATA));
+    }
+
+    #[test]
+    fn audio_budget_is_a_useful_default() {
+        assert_eq!(
+            ReceiverConfig::default().audio_max_latency,
+            Duration::from_millis(100)
+        );
+    }
+}

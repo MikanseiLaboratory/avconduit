@@ -1,0 +1,13 @@
+[package]
+name = "avconduit-endpoint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Audio-network transport for avconduit"
+
+[dependencies]
+avconduit-core.workspace = true
+avconduit-net.workspace = true
+avconduit-ptp.workspace = true
+log.workspace = true

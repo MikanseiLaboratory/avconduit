@@ -1,0 +1,13 @@
+[package]
+name = "avconduit-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Sockets and queues shared by the avconduit transports"
+
+[dependencies]
+avconduit-core.workspace = true
+socket2.workspace = true
+mdns-sd.workspace = true
+log.workspace = true

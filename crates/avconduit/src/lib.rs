@@ -1,0 +1,63 @@
+//! A unified library for IP media transports.
+//!
+//! One [`Discovery`] lists every source visible on the network, one [`Sender`]
+//! publishes a named source, and one [`Receiver`] reads from anything the
+//! discovery found. Which transport a source uses is a property of the source,
+//! not something the caller has to track.
+//!
+//! ```
+//! use avconduit::{Discovery, DiscoveryConfig, Receiver, ReceiverConfig};
+//! use std::time::Duration;
+//!
+//! # fn run() -> Result<(), avconduit::ConduitError> {
+//! let discovery = Discovery::new(DiscoveryConfig::default())?;
+//! discovery.refresh()?;
+//!
+//! for source in discovery.sources() {
+//!     println!("{} ({})", source.name, source.kinds);
+//! }
+//!
+//! if let Some(source) = discovery.sources().into_iter().find(|s| s.has_video()) {
+//!     let receiver = Receiver::open(source.id, ReceiverConfig::default())?;
+//!
+//!     if let Some(frame) = receiver.recv_video(Duration::from_millis(500)) {
+//!         println!("{}x{} {}", frame.width(), frame.height(), frame.format());
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Threading
+//!
+//! Every transport runs its own threads. Nothing in this crate blocks the
+//! caller's loop, panics on bad network input, or prints: errors come back as
+//! values and state changes arrive as [`Event::State`].
+
+#![warn(missing_docs)]
+
+mod discovery;
+mod receiver;
+mod registry;
+mod sender;
+
+#[cfg(feature = "tokio")]
+mod asynchronous;
+
+#[cfg(feature = "tokio")]
+pub use asynchronous::{AsyncDiscovery, AsyncReceiver, AsyncSender};
+
+pub use avconduit_core::{
+    AudioFrame, Capabilities, Codec, ColorMatrix, ColorRange, ConduitError, DiscoveryConfig,
+    EncodedFrame, Event, Frame, Kinds, Metadata, PixelFormat, ReceiverConfig, ReconnectPolicy,
+    SampleFormat, SenderConfig, SimdCaps, SourceId, SourceInfo, State, Statistics, StreamStats,
+    Transport, VideoFrame, simd_capabilities,
+};
+pub use discovery::{Discovery, DiscoveryEvent};
+pub use receiver::Receiver;
+pub use sender::Sender;
+
+/// The transports compiled into this build.
+pub fn available_transports() -> Vec<Transport> {
+    registry::available()
+}

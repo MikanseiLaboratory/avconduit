@@ -1,0 +1,51 @@
+//! Shared types and kernels for the `avconduit` stack.
+//!
+//! This crate holds what every layer needs: frames, source identifiers,
+//! capabilities, configuration, statistics, the transport interfaces that the
+//! backend crates implement, and the pixel and audio kernels they share.
+//!
+//! The public surface of this crate is deliberately transport-agnostic. Which
+//! transport a [`SourceId`] belongs to is an implementation detail carried
+//! privately inside the identifier.
+//!
+//! # Runtime
+//!
+//! The types here are runtime-agnostic: nothing in this crate spawns a thread,
+//! touches a socket or waits on a clock. That is what lets the same frames be
+//! used from a blocking loop, from a `tokio` task, and — with the `std` feature
+//! turned off — from a bare-metal target that only provides an allocator.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+
+mod backend;
+mod color;
+mod config;
+mod error;
+mod event;
+mod frame;
+mod kinds;
+mod metadata;
+mod simd;
+mod source;
+mod stats;
+
+pub use backend::{
+    BackendFactory, BackendSource, MediaSink, MediaSource, Notifier, SourceBrowser, SourceEvent,
+    Transport,
+};
+pub use color::{
+    ColorMatrix, ColorRange, PlanarPicture, PlaneView, planes_to_rgba8, rgba_to_yuv422p10,
+    yuv422p10_to_rgba,
+};
+pub use config::{DiscoveryConfig, ReceiverConfig, ReconnectPolicy, SenderConfig};
+pub use error::ConduitError;
+pub use event::{Event, Frame, State};
+pub use frame::{AudioFrame, Codec, EncodedFrame, PixelFormat, SampleFormat, VideoFrame};
+pub use kinds::Kinds;
+pub use metadata::Metadata;
+pub use simd::{SimdCaps, simd_capabilities};
+pub use source::{Capabilities, SourceId, SourceInfo};
+pub use stats::{Statistics, StreamStats};

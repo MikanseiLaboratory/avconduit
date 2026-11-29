@@ -1,0 +1,150 @@
+//! Publishing a named source.
+
+use std::sync::Arc;
+
+#[cfg(feature = "tokio")]
+use avconduit_core::Notifier;
+use avconduit_core::{
+    AudioFrame, ConduitError, Kinds, MediaSink, Metadata, SenderConfig, Statistics, Transport,
+    VideoFrame,
+};
+
+/// Publishes one named source.
+///
+/// A sender owns the network side of the source; dropping it ends the session.
+/// Sending never blocks: when the network cannot keep up the call returns
+/// [`ConduitError::Backpressure`] and the caller decides whether to drop the
+/// frame.
+pub struct Sender {
+    sink: Arc<dyn MediaSink>,
+    name: String,
+    kinds: Kinds,
+    transport: Transport,
+}
+
+impl Sender {
+    /// Creates a source with the given name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Config`] for an empty name or an empty set of
+    /// media kinds, and [`ConduitError::BackendUnavailable`] when the requested
+    /// transport is not compiled in.
+    pub fn create(name: &str, kinds: Kinds, config: SenderConfig) -> Result<Self, ConduitError> {
+        if name.is_empty() {
+            return Err(ConduitError::config("a source needs a name"));
+        }
+
+        if kinds.is_empty() {
+            return Err(ConduitError::config(
+                "a source must carry at least one media kind",
+            ));
+        }
+
+        let transport = config.transport.unwrap_or(Transport::Relay);
+        let sink = crate::registry::factory(transport)?.create_sink(name, kinds, &config)?;
+
+        Ok(Self {
+            sink,
+            name: name.to_owned(),
+            kinds,
+            transport,
+        })
+    }
+
+    /// Builds a sender around an already-open transport sink.
+    ///
+    /// This is how a transport, a test or an embedding host publishes through a
+    /// sink it opened itself without going through the registry.
+    #[doc(hidden)]
+    pub fn from_parts(
+        sink: Arc<dyn MediaSink>,
+        name: impl Into<String>,
+        kinds: Kinds,
+        transport: Transport,
+    ) -> Self {
+        Self {
+            sink,
+            name: name.into(),
+            kinds,
+            transport,
+        }
+    }
+
+    /// Registers the wakeup a transport calls when a full send queue has room.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn set_notifier(&self, notifier: Arc<dyn Notifier>) -> bool {
+        if self.sink.supports_notifier() {
+            self.sink.set_notifier(notifier);
+
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The name other machines see.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The media this source carries.
+    pub fn kinds(&self) -> Kinds {
+        self.kinds
+    }
+
+    /// The transport this source is published on.
+    pub fn transport(&self) -> Transport {
+        self.transport
+    }
+
+    /// Offers a picture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Backpressure`] when the network is behind,
+    /// [`ConduitError::Unsupported`] when this transport does not carry video.
+    pub fn send_video(&self, frame: VideoFrame) -> Result<(), ConduitError> {
+        self.sink.send_video(&frame)
+    }
+
+    /// Offers a block of audio.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Backpressure`] when the network is behind,
+    /// [`ConduitError::Unsupported`] when this transport does not carry audio.
+    pub fn send_audio(&self, frame: AudioFrame) -> Result<(), ConduitError> {
+        self.sink.send_audio(&frame)
+    }
+
+    /// Publishes metadata such as titles and tally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when this transport carries no
+    /// metadata.
+    pub fn set_metadata(&self, metadata: &Metadata) -> Result<(), ConduitError> {
+        self.sink.set_metadata(metadata)
+    }
+
+    /// The counters for this source.
+    pub fn statistics(&self) -> Statistics {
+        self.sink.statistics()
+    }
+
+    /// Ends the session now rather than when the value is dropped.
+    pub fn close(&self) {
+        self.sink.shutdown();
+    }
+}
+
+impl std::fmt::Debug for Sender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sender")
+            .field("name", &self.name)
+            .field("kinds", &self.kinds)
+            .field("transport", &self.transport)
+            .finish_non_exhaustive()
+    }
+}

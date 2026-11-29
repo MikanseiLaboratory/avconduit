@@ -1,0 +1,189 @@
+//! The interface each transport implements.
+//!
+//! These traits are the seam between the facade and the transport crates. They
+//! are public only because the transports live in their own crates; nothing in
+//! here is part of the documented surface, and a caller never names a
+//! transport-specific type.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use crate::config::{ReceiverConfig, SenderConfig};
+use crate::error::ConduitError;
+use crate::event::Event;
+use crate::frame::{AudioFrame, VideoFrame};
+use crate::kinds::Kinds;
+use crate::metadata::Metadata;
+use crate::source::{Capabilities, SourceId};
+use crate::stats::Statistics;
+
+/// Which transport a source or sink belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transport {
+    /// The local-network video transport.
+    Relay,
+    /// The audio-network transport.
+    Endpoint,
+}
+
+impl Transport {
+    /// A short name, for logs and diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relay => "relay",
+            Self::Endpoint => "endpoint",
+        }
+    }
+}
+
+/// A source as a transport reports it, before the facade wraps it.
+#[derive(Clone, Debug)]
+pub struct BackendSource {
+    /// The transport's own handle for the source.
+    pub locator: u64,
+    /// The display name.
+    pub label: String,
+    /// The media the source carries.
+    pub kinds: Kinds,
+    /// What the source reports about itself.
+    pub caps: Capabilities,
+}
+
+/// A change in the set of visible sources.
+#[derive(Clone, Debug)]
+pub enum SourceEvent {
+    /// A source became visible.
+    Added(BackendSource),
+    /// A source disappeared; the locator identifies it.
+    Removed(u64),
+}
+
+/// A transport's view of the sources on the network.
+///
+/// One browser per transport per process; the facade owns it and fans the
+/// results out to every listener.
+pub trait SourceBrowser: Send + Sync {
+    /// Which transport this browser watches.
+    fn kind(&self) -> Transport;
+
+    /// Starts watching. Called once, before the first refresh.
+    fn start(&self) -> Result<(), ConduitError>;
+
+    /// Asks for a fresh sweep. Implementations may answer from a cache.
+    fn refresh(&self) -> Result<(), ConduitError>;
+
+    /// The sources visible right now.
+    fn sources(&self) -> Vec<BackendSource>;
+
+    /// Changes since the previous call.
+    fn poll(&self) -> Vec<SourceEvent>;
+
+    /// Stops watching and releases sockets.
+    fn stop(&self) {}
+}
+
+/// Something to nudge when a transport has news for a waiting consumer.
+///
+/// The wakeup is deliberately runtime-agnostic: the transport does not know
+/// whether the other end is a blocking loop, a `tokio` task or something else.
+/// A transport calls [`Notifier::notify`] from its own thread, right after it has
+/// made data available or space in a send queue; the wait side turns that into
+/// whatever its runtime understands.
+///
+/// `notify` must not block and must be safe to call spuriously: the consumer
+/// always re-checks its queue after waking.
+pub trait Notifier: Send + Sync {
+    /// Says "look again". Never blocks.
+    fn notify(&self);
+}
+
+/// A destination the caller writes media into.
+pub trait MediaSink: Send + Sync {
+    /// Offers a picture. Returns [`ConduitError::Backpressure`] when the network
+    /// cannot keep up.
+    fn send_video(&self, frame: &VideoFrame) -> Result<(), ConduitError>;
+
+    /// Offers a block of audio.
+    fn send_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError>;
+
+    /// Publishes metadata such as titles and tally.
+    fn set_metadata(&self, metadata: &Metadata) -> Result<(), ConduitError>;
+
+    /// The counters for this destination.
+    fn statistics(&self) -> Statistics;
+
+    /// Whether this transport calls back through a [`Notifier`] once a full send
+    /// queue has room again.
+    fn supports_notifier(&self) -> bool {
+        false
+    }
+
+    /// Registers the callback used to wake a producer waiting out backpressure.
+    ///
+    /// Only called when [`MediaSink::supports_notifier`] is true.
+    fn set_notifier(&self, notifier: Arc<dyn Notifier>) {
+        drop(notifier);
+    }
+
+    /// Ends the session.
+    fn shutdown(&self) {}
+}
+
+/// A source the caller reads media from.
+pub trait MediaSource: Send + Sync {
+    /// Waits up to `timeout` for the next event.
+    fn recv(&self, timeout: Duration) -> Option<Event>;
+
+    /// Takes the next event if one is already waiting.
+    fn try_recv(&self) -> Option<Event> {
+        self.recv(Duration::ZERO)
+    }
+
+    /// Signals tally to the source.
+    fn set_tally(&self, on: bool) -> Result<(), ConduitError>;
+
+    /// The counters for this source.
+    fn statistics(&self) -> Statistics;
+
+    /// Whether this transport calls back through a [`Notifier`] when an event
+    /// becomes ready.
+    fn supports_notifier(&self) -> bool {
+        false
+    }
+
+    /// Registers the callback used to wake a waiting consumer.
+    ///
+    /// Only called when [`MediaSource::supports_notifier`] is true.
+    fn set_notifier(&self, notifier: Arc<dyn Notifier>) {
+        drop(notifier);
+    }
+
+    /// Ends the session.
+    fn shutdown(&self) {}
+}
+
+/// Everything a transport crate hands to the facade.
+pub trait BackendFactory: Send + Sync + 'static {
+    /// Which transport this factory builds.
+    fn kind(&self) -> Transport;
+
+    /// Builds the source browser for this transport.
+    fn browser(&self) -> Result<Arc<dyn SourceBrowser>, ConduitError>;
+
+    /// Publishes a named destination.
+    fn create_sink(
+        &self,
+        name: &str,
+        kinds: Kinds,
+        config: &SenderConfig,
+    ) -> Result<Arc<dyn MediaSink>, ConduitError>;
+
+    /// Opens a source.
+    fn open_source(
+        &self,
+        id: &SourceId,
+        config: &ReceiverConfig,
+    ) -> Result<Arc<dyn MediaSource>, ConduitError>;
+}

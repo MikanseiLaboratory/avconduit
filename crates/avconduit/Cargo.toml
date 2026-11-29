@@ -1,0 +1,28 @@
+[package]
+name = "avconduit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Unified library for IP media transports"
+readme = "../../README.md"
+
+[dependencies]
+avconduit-core.workspace = true
+avconduit-relay = { workspace = true, optional = true }
+avconduit-endpoint = { workspace = true, optional = true }
+log.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[features]
+default = ["relay", "endpoint"]
+relay = ["dep:avconduit-relay"]
+endpoint = ["dep:avconduit-endpoint"]
+tokio = ["dep:tokio"]
+
+[[example]]
+name = "async_receive"
+required-features = ["tokio"]

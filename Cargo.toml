@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/avconduit-core",
+    "crates/avconduit-net",
+    "crates/avconduit-relay",
+    "crates/avconduit-endpoint",
+    "crates/avconduit-ptp",
+    "crates/avconduit",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[workspace.dependencies]
+avconduit-core = { path = "crates/avconduit-core" }
+avconduit-net = { path = "crates/avconduit-net" }
+avconduit-relay = { path = "crates/avconduit-relay" }
+avconduit-endpoint = { path = "crates/avconduit-endpoint" }
+avconduit-ptp = { path = "crates/avconduit-ptp" }
+
+mdns-sd = { version = "0.22", default-features = false, features = ["logging"] }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+log = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
