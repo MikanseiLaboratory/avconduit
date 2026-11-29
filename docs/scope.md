@@ -28,23 +28,23 @@ done; a row without a passing test is not done, however complete the code looks.
 |---|---|---|
 | Publish named sources, many per process | Two sources from one process are both visible and independent | done |
 | Video, 8-bit 4:4:4 RGB orders | RGBA, BGRA, RGBX, BGRX accepted and converted without a visible colour error | picture conversion done, transport planned |
-| Video, 8-bit 4:2:2 and 4:2:0 | UYVY, UYVA, P216, PA16 | planned |
+| Video, 8-bit 4:2:2 and 4:2:0 | UYVY, UYVA, P216, PA16 | not accepted at the API. A caller hands over RGBA, BGRA or 10-bit 4:2:2 and the transport encodes that; a source with packed 4:2:2 must convert once, and doing the conversion here would only move the copy. The receive side does accept planar 4:2:0, 4:2:2 and 4:4:4 |
 | Alpha | Keyed layouts carry alpha end to end | codec done, transport planned |
 | Frame rate, aspect, timecode, scan | Carried in the header and visible to a peer | header done, transport planned |
 | Interlace | A field picture is accepted by a peer | header done, transport planned |
-| 10-bit and HDR signalling | Colour description sent and understood by a peer that supports it | planned |
+| 10-bit and HDR signalling | Colour description sent and understood by a peer that supports it | not implemented: a picture carries no colour description, incoming or outgoing, so both sides assume the same matrix and range. The documents describe the fields; the work is to write and parse them and to expose the choice |
 | Audio, float and 16-bit | Sample-accurate round trip, with channel count and rate | done (both directions, verified against a peer) |
 | Audio, lossless float payload | A caller can ask for the bit-exact float payload instead of the block-scaled one, and the samples cross the wire unchanged | done (`MediaSink::send_lossless_audio` and `Sender::send_lossless_audio` select the `audio.md` §3.4 payload through the header's tag; a channel of pure `+0.0` costs no sample bytes and everything else, `-0.0` and NaN included, comes back bit for bit; `wire::audio::tests::the_lossless_payload_round_trips_bit_for_bit`, `session::tests::loopback_carries_a_lossless_audio_block_bit_for_bit`) |
 | Per-frame metadata | A peer receives the XML we attach | done in-library; peer path open |
-| Connection metadata | A peer's connection metadata reaches us and ours reaches it | planned |
+| Connection metadata | A peer's connection metadata reaches us and ours reaches it | done (`PeerInfo`: the name, the advertised capabilities and the tally a source sends while opening, read through `Receiver::peer_info`) |
 | Tally aggregation | Tally from every receiver is combined and echoed | done |
 | Zero-copy send | A frame is sent without a copy of the picture bytes | done (the header, the extension and the caller's buffer are written in sequence; the payload is no longer staged in a `Vec` first. The encoding itself still produces its own bytes, which is the codec's cost, not the transport's) |
-| Queued send | A full queue reports backpressure instead of blocking | planned |
+| Queued send | A full queue reports backpressure instead of blocking | done (`QueuedSender`: bounded queue, a submission number per frame, `wait` reporting whether it reached the wire, covering pictures, compressed pictures and both audio payloads) |
 | PTZ | Pan/tilt/zoom commands reach a camera and its position comes back | **not implemented, and cannot be from the documents this repository has.** The protocol documents here were written from captures, public standards and observed behaviour; none of them describes a pan/tilt/zoom message, its element name, its attribute names or its units. Writing one would be invention, and a peer would not understand it. What it would take: a capture of a real camera being moved, and the same for the position it reports back |
 | Routing | A receiver follows the source a router switches it to | done (a source configured with `SenderConfig::routing`, or `session::Sender::bind_router`, carries no media and sends the `ndi_routing` message of `control.md` §3.7 to every receiver; the receiver answers with the all-false enabled-streams element, shuts that session down and opens the one the message names through the connection loop that already reconnects. Hops are bounded by `session::MAX_ROUTING_HOPS` (8, a local choice the documents do not fix) and every redirect is logged; a receiver configured with `ReceiverConfig::follow_routing = false` records the message in `Receiver::last_routing` and stays where it is, which is the documented choice of a receiver that does not follow routing. A router's TXT record carries the bare `routing` key and a browser exposes it as `SourceInfo::routing`/`is_router`. `session::tests::a_receiver_follows_a_router_to_the_real_source`, `session::tests::a_chain_of_two_routers_ends_at_the_real_source`, `session::tests::two_routers_that_point_at_each_other_stop_at_the_hop_limit`, `session::tests::a_receiver_that_does_not_follow_routing_keeps_the_router`, `discovery::tests::a_routing_source_advertises_the_bare_routing_key`, `discovery::tests::the_browser_keeps_the_groups_and_attributes_of_a_txt_record`, `tests/facade.rs::a_facade_router_points_at_a_real_source`) |
 | Genlock | Frames carry a shared timestamp a peer can align to | done (a stamp the caller supplies is written into both the timecode and the timestamp, for pictures, compressed pictures and audio; `session::tests::a_caller_supplied_stamp_is_what_the_peer_sees`) |
 | KVM | Keyboard and mouse events cross the connection | **not implemented for the same reason.** No document here describes the input framing; the only statement is that the input protocol rides its own connection, which is not enough to write bytes a peer would accept. What it would take: a capture of a keyboard and a pointer being sent to a real peer |
-| Passthrough | A received frame is re-sent without re-encoding | planned |
+| Passthrough | A received frame is re-sent without re-encoding | done (`forward_one` passes a compressed picture or audio unit on as it arrived; a decoded picture is re-encoded because nothing else can be done with it) |
 
 ## 3. Receiving
 
@@ -53,9 +53,9 @@ done; a row without a passing test is not done, however complete the code looks.
 | Video | Pictures from every sender in the matrix decode to the right size and content | decoder done, transport in progress |
 | Audio | Blocks arrive with the right rate and channel count | done (peer to us verified; both float payloads decode to the same caller block — block-scaled and lossless — and a lossless payload whose length disagrees with its own bitmap is dropped and counted, `session::receiver::tests::a_lossless_block_that_disagrees_with_its_bitmap_is_counted_as_dropped`) |
 | Metadata | Per-frame XML reaches the caller | done in-library |
-| Tally to the source | The sender sees our tally | planned |
+| Tally to the source | The sender sees our tally | done: a source reads each receiver's tally, combines them, and pushes the result back to every receiver |
 | Frame sync | Video and audio are presented aligned, with a bounded queue and drop policy | done (a `SyncedReceiver` holds each picture for a target latency and pairs it with the audio at or before the next picture's timestamp; pictures and audio are each capped, and the oldest is dropped and counted; a stream that sends no picture has each block released alone once it has waited its latency, so an audio-only source is delivered instead of waiting forever; `tests/sync.rs`) |
-| Audio conversion | float ↔ 16-bit, and resampling to the device rate | planned |
+| Audio conversion | float ↔ 16-bit, and resampling to the device rate | float ↔ 16-bit is done (`AudioFrame::to_i16`/`to_f32`, saturating rather than wrapping). Resampling is not: a caller whose device runs at another rate converts itself |
 | Video conversion | Any supported input layout to RGBA, on request | 8-bit planar done |
 | Status | Per-connection counters and state, without polling races | statistics type done |
 | Capabilities | What the source says it can do, exposed to the caller | done (name, capabilities, tally) |
@@ -69,8 +69,8 @@ done; a row without a passing test is not done, however complete the code looks.
 |---|---|---|
 | Blocking | The default; own threads, caller never blocks | done |
 | tokio | Async wrappers with wakeup, no polling, backpressure aware | done |
-| async-std | Same wrappers over that runtime | planned |
-| smol | Same wrappers over that runtime | planned |
+| async-std | Same wrappers over that runtime | done (one implementation for every executor; `cargo test -p avconduit --features async-std`) |
+| smol | Same wrappers over that runtime | done (same implementation; `cargo test -p avconduit --features smol`) |
 | `no_std` core | Types build with `--no-default-features`; documented what an embedded host must supply | done |
 | Embedded path | A transport over a bare-metal network stack, using the same wakeup seam | designed, not built |
 
