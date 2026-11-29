@@ -26,6 +26,12 @@
 //! `latency` is what gives the block that arrives a moment late the chance to be
 //! attached before the picture goes out.
 //!
+//! A stream that carries audio and no picture at all would wait for a picture that is
+//! never coming, so it has a way out: while no picture has been seen, a block that has
+//! waited its `latency` on the clock is released on its own in a
+//! [`SyncedFrame::AudioOnly`]. As soon as a picture does arrive, the pairing rule above
+//! takes over again unchanged.
+//!
 //! # Bounds
 //!
 //! Pictures and audio blocks each have a cap ([`SyncedReceiver::MAX_PICTURES`] and
@@ -33,9 +39,11 @@
 //! and counted. Once pictures have started, audio that falls more than `latency`
 //! behind the clock can no longer belong to a picture still to come and is also
 //! dropped and counted, so a stalled consumer costs a bounded amount of memory and a
-//! visible counter rather than an unbounded queue. Before the first picture arrives
-//! the audio simply waits for one, up to its own cap. [`SyncedReceiver::statistics`]
-//! reports the delivered pairs and the counts of what was dropped.
+//! visible counter rather than an unbounded queue. With no picture at all, audio that
+//! reaches its `latency` is delivered alone instead of being dropped, so an audio-only
+//! stream keeps every block until its own cap forces the oldest out.
+//! [`SyncedReceiver::statistics`] reports the delivered pairs, the released blocks and
+//! the counts of what was dropped.
 //!
 //! Compressed pictures, compressed audio (already encoded by the sender) and metadata
 //! documents are passed through in a [`SyncedFrame`] without being paired with audio,
@@ -84,6 +92,16 @@ pub enum SyncedFrame {
         audio: Vec<AudioFrame>,
     },
 
+    /// Audio released on its own, because no picture has arrived to pair it with.
+    ///
+    /// This is how a stream that carries audio and no picture at all delivers its
+    /// blocks, and how a stream whose pictures start later delivers the blocks that
+    /// waited their `latency` before the first picture came. The blocks are in the
+    /// order they arrived; a stamped block is released once it is at least `latency`
+    /// old on the clock, and an unstamped one goes out at once, as an unstamped
+    /// picture does.
+    AudioOnly(Vec<AudioFrame>),
+
     /// A compressed access unit, passed through without pairing.
     Encoded(EncodedFrame),
 
@@ -106,11 +124,20 @@ impl SyncedFrame {
         }
     }
 
-    /// The audio paired with the picture; empty for anything else.
+    /// The audio carried by this frame: the blocks paired with a picture, or the
+    /// blocks released on their own; empty for anything else.
     pub fn audio(&self) -> &[AudioFrame] {
         match self {
-            Self::Picture { audio, .. } => audio,
+            Self::Picture { audio, .. } | Self::AudioOnly(audio) => audio,
             _ => &[],
+        }
+    }
+
+    /// The audio released on its own, when this frame is audio-only.
+    pub fn audio_only(&self) -> Option<&[AudioFrame]> {
+        match self {
+            Self::AudioOnly(audio) => Some(audio),
+            _ => None,
         }
     }
 
@@ -167,6 +194,11 @@ impl SyncedFrame {
 /// that runs faster than real time is aged out by the local clock instead of waiting
 /// for timestamps that will never catch up.
 ///
+/// A stream that never sends a picture would leave its blocks waiting forever, so
+/// while no picture has been seen, a block that has waited its `latency` on that same
+/// clock is released on its own as [`SyncedFrame::AudioOnly`]. Once a picture does
+/// arrive, the pairing rule above is what holds again, unchanged.
+///
 /// # Bounds
 ///
 /// Pictures and audio blocks are each capped ([`MAX_PICTURES`](Self::MAX_PICTURES)
@@ -174,8 +206,10 @@ impl SyncedFrame {
 /// counted when a cap is reached. Once pictures have started, audio that is more
 /// than `latency` behind the clock can no longer belong to a picture still to come
 /// and is dropped and counted as well, so a stalled consumer costs a bounded amount
-/// of memory and a visible counter. [`statistics`](Self::statistics) reports the
-/// delivered pairs and both drop counts.
+/// of memory and a visible counter. With no picture at all the audio is released
+/// instead of dropped, so an audio-only stream keeps what it sends until its own cap
+/// is reached. [`statistics`](Self::statistics) reports the delivered pairs, the
+/// released blocks and both drop counts.
 ///
 /// Compressed pictures, compressed audio and metadata documents pass through without
 /// being paired with audio, and connection state changes pass through the same way,
@@ -228,8 +262,9 @@ impl SyncedReceiver {
 
     /// Waits up to `timeout` for the next synchronised frame.
     ///
-    /// Returns a picture with its audio as soon as one is due, a compressed picture
-    /// or metadata document as soon as it arrives, or the next state change.
+    /// Returns a picture with its audio as soon as one is due, audio released on its
+    /// own once it has waited its `latency` with no picture in sight, a compressed
+    /// picture or metadata document as soon as it arrives, or the next state change.
     /// `None` means the timeout expired.
     pub fn recv(&self, timeout: Duration) -> Option<SyncedFrame> {
         // Hand out anything already released before reading more: a caller that is
@@ -298,9 +333,10 @@ impl SyncedReceiver {
     /// The counters for the synchroniser's own deliveries and drops.
     ///
     /// A delivered pair counts once under `video.frames`, and the audio attached to
-    /// it counts under `audio.frames`. What the buffer had to drop counts under the
-    /// matching `dropped` fields. The transport's own counters stay available
-    /// through [`SyncedReceiver::receiver`].
+    /// it counts under `audio.frames`; audio released on its own counts under
+    /// `audio.frames` too. What the buffer had to drop counts under the matching
+    /// `dropped` fields. The transport's own counters stay available through
+    /// [`SyncedReceiver::receiver`].
     pub fn statistics(&self) -> Statistics {
         lock(&self.buffer).statistics()
     }
@@ -410,6 +446,10 @@ impl Buffer {
     }
 
     /// Releases every picture that is `latency` old on the clock.
+    ///
+    /// While no picture has ever been seen, the waiting audio cannot be paired with
+    /// anything, so it is released on its own once it is due rather than held for a
+    /// picture that may never come.
     fn release(&mut self, latency: Duration, wall: Duration) {
         let clock = self.clock(wall);
 
@@ -459,14 +499,15 @@ impl Buffer {
             });
         }
 
-        // Audio further behind the clock than the holding time can no longer belong
-        // to a picture that is still to come; keeping it would only grow the buffer.
-        // Before the first picture arrives nothing can be judged stale: that audio is
-        // waiting for the picture it will be paired with.
+        // No picture has ever arrived, so no block can be paired: each one waits only
+        // for its own latency and then goes out alone.
         if !self.seen_picture {
+            self.release_audio_alone(latency, clock);
             return;
         }
 
+        // Audio further behind the clock than the holding time can no longer belong
+        // to a picture that is still to come; keeping it would only grow the buffer.
         while let Some(front) = self.audio.front() {
             let stale = match front.pts {
                 Some(pts) => pts.saturating_add(latency) < clock,
@@ -483,26 +524,75 @@ impl Buffer {
         }
     }
 
+    /// Releases the audio that has waited its `latency` while no picture has been
+    /// seen, in one frame, in the order the blocks arrived.
+    ///
+    /// The comparison is the one a picture uses: a stamped block is due once its
+    /// timestamp plus `latency` is at or behind the clock, and an unstamped block
+    /// cannot be aged, so it is due at once — the same way an unstamped picture is.
+    fn release_audio_alone(&mut self, latency: Duration, clock: Duration) {
+        let mut released = Vec::new();
+
+        while let Some(front) = self.audio.front() {
+            let due = match front.pts {
+                Some(pts) => pts.saturating_add(latency) <= clock,
+                None => true,
+            };
+
+            if !due {
+                break;
+            }
+
+            let Some(block) = self.audio.pop_front() else {
+                break;
+            };
+
+            released.push(block.frame);
+        }
+
+        if !released.is_empty() {
+            self.output.push_back(SyncedFrame::AudioOnly(released));
+        }
+    }
+
     /// Takes the next finished frame, counting what it means for the statistics.
     fn pop(&mut self) -> Option<SyncedFrame> {
         let frame = self.output.pop_front()?;
 
-        if let SyncedFrame::Picture { audio, .. } = &frame {
-            self.delivered_pictures += 1;
-            self.delivered_audio += audio.len() as u64;
+        match &frame {
+            SyncedFrame::Picture { audio, .. } => {
+                self.delivered_pictures += 1;
+                self.delivered_audio += audio.len() as u64;
+            }
+            SyncedFrame::AudioOnly(audio) => self.delivered_audio += audio.len() as u64,
+            _ => {}
         }
 
         Some(frame)
     }
 
-    /// How long until the oldest picture is due, when one is waiting.
+    /// How long until the oldest picture, or with no picture yet the oldest block, is
+    /// due, when one is waiting.
     fn until_due(&self, latency: Duration, wall: Duration) -> Option<Duration> {
-        let front = self.pictures.front()?;
-        let Some(pts) = front.pts else {
-            return Some(Duration::ZERO);
+        let clock = self.clock(wall);
+
+        let picture = self.pictures.front().map(|front| match front.pts {
+            Some(pts) => pts.saturating_add(latency).saturating_sub(clock),
+            None => Duration::ZERO,
+        });
+
+        // Before the first picture it is the oldest block that is due next, because
+        // the buffer releases it alone once its latency has passed.
+        let audio = if self.seen_picture {
+            None
+        } else {
+            self.audio.front().map(|front| match front.pts {
+                Some(pts) => pts.saturating_add(latency).saturating_sub(clock),
+                None => Duration::ZERO,
+            })
         };
 
-        Some(pts.saturating_add(latency).saturating_sub(self.clock(wall)))
+        picture.or(audio)
     }
 
     /// The clock the buffer compares media against.

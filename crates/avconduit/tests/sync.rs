@@ -1,6 +1,10 @@
 //! The synchroniser pairs audio with pictures, bounds its buffers and accounts for
 //! everything that arrived.
 //!
+//! A stream that never sends a picture must not leave its audio waiting, so the
+//! synchroniser also releases a block on its own once it has waited its latency with
+//! no picture in sight.
+//!
 //! The source here is a loopback one: a [`MediaSource`] that hands the scripted
 //! events straight to a [`Receiver`], so the pairing rules are checked without a
 //! socket, a decoder or a clock in the way.
@@ -405,4 +409,196 @@ fn compressed_pictures_and_metadata_pass_through_unpaired() {
         1
     );
     assert!(frames.iter().all(|frame| frame.audio().is_empty()));
+}
+
+/// Collects `count` blocks released on their own before the deadline, refusing any
+/// other kind of frame.
+fn collect_audio_only(synced: &SyncedReceiver, count: usize) -> Vec<AudioFrame> {
+    let mut blocks = Vec::with_capacity(count);
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    while blocks.len() < count {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "only {} of {count} blocks came out on their own",
+            blocks.len()
+        );
+
+        let Some(frame) = synced.recv(remaining.min(Duration::from_millis(50))) else {
+            continue;
+        };
+
+        assert!(
+            frame.picture().is_none(),
+            "no picture was sent, so none may come out"
+        );
+
+        let released = frame
+            .audio_only()
+            .expect("a block with no picture belongs in an audio-only frame");
+
+        assert_eq!(
+            frame.audio().len(),
+            released.len(),
+            "the general accessor must expose the same blocks"
+        );
+
+        blocks.extend(released.iter().cloned());
+    }
+
+    blocks
+}
+
+#[test]
+fn an_audio_only_stream_delivers_every_block_and_drops_none() {
+    let start = moment(-5);
+    let sent = 24u64;
+    let mut events = Vec::new();
+    let mut expected = Vec::new();
+
+    for index in 0..sent {
+        let pts = start + Duration::from_millis(index * 10);
+        // A mix of block sizes, so the buffer is not only ever offered one shape.
+        let samples = 16 + (index as usize % 4) * 16;
+
+        events.push(Event::Audio(audio(samples, Some(pts))));
+        expected.push(pts);
+    }
+
+    let source = Arc::new(LoopbackSource::new(events));
+    let synced = SyncedReceiver::new(receiver(&source), Duration::from_millis(100));
+    let released = collect_audio_only(&synced, expected.len());
+
+    let released: Vec<_> = released
+        .iter()
+        .map(|block| block.pts().expect("a stamped block"))
+        .collect();
+
+    assert_eq!(
+        released, expected,
+        "the blocks came out changed or out of order"
+    );
+
+    let statistics = synced.statistics();
+
+    assert_eq!(statistics.video.frames, 0);
+    assert_eq!(statistics.audio.frames, sent);
+    assert_eq!(statistics.audio.dropped, 0);
+    assert_eq!(
+        statistics.audio.frames + statistics.audio.dropped,
+        sent,
+        "every block sent must be delivered or counted as dropped"
+    );
+}
+
+#[test]
+fn audio_before_the_first_picture_goes_out_alone_and_the_later_blocks_pair() {
+    let start = moment(-5);
+    let early = [
+        start,
+        start + Duration::from_millis(10),
+        start + Duration::from_millis(20),
+    ];
+    let first = start + Duration::from_millis(40);
+    let second = start + Duration::from_millis(80);
+    let after_first = start + Duration::from_millis(50);
+    let after_second = start + Duration::from_millis(90);
+
+    let source = Arc::new(LoopbackSource::new(
+        early
+            .iter()
+            .map(|pts| Event::Audio(audio(24, Some(*pts))))
+            .collect(),
+    ));
+    let synced = SyncedReceiver::new(receiver(&source), Duration::from_millis(100));
+
+    // No picture has been sent and every block is already older than the latency, so
+    // they take the way out instead of waiting for a picture that may never come.
+    let released: Vec<_> = collect_audio_only(&synced, early.len())
+        .iter()
+        .map(|block| block.pts().expect("a stamped block"))
+        .collect();
+
+    assert_eq!(released, early);
+
+    // Pictures arrive now, and the old pairing rule takes over: a block belongs to the
+    // latest picture at or before it, and the last picture takes what follows it.
+    source.push(Event::Video(picture(1, 4, Some(first))));
+    source.push(Event::Audio(audio(32, Some(after_first))));
+    source.push(Event::Video(picture(2, 4, Some(second))));
+    source.push(Event::Audio(audio(32, Some(after_second))));
+
+    let pairs = collect_pictures(&synced, 2);
+
+    assert_eq!(
+        pairs[0].1.len(),
+        1,
+        "the block after the first picture must pair with it"
+    );
+    assert_eq!(pairs[0].1[0].pts(), Some(after_first));
+    assert_eq!(
+        pairs[1].1.len(),
+        1,
+        "the last picture takes the block after it"
+    );
+    assert_eq!(pairs[1].1[0].pts(), Some(after_second));
+
+    let statistics = synced.statistics();
+    let sent = early.len() as u64 + 2;
+
+    assert_eq!(statistics.video.frames, 2);
+    assert_eq!(statistics.audio.frames, sent);
+    assert_eq!(statistics.audio.dropped, 0);
+    assert_eq!(
+        statistics.audio.frames + statistics.audio.dropped,
+        sent,
+        "every block sent must be delivered or counted as dropped"
+    );
+}
+
+#[test]
+fn audio_waits_its_latency_when_no_picture_has_come() {
+    // The media clock is an hour ahead of the local one, as in the stalled-consumer
+    // test, so only the clock rule decides what is due and a slow machine cannot age
+    // the blocks out by itself.
+    let latency = Duration::from_secs(10);
+    let start = moment(3_600);
+    let source = Arc::new(LoopbackSource::new(vec![
+        Event::Audio(audio(16, Some(start))),
+        Event::Audio(audio(24, Some(start + Duration::from_millis(1)))),
+    ]));
+    let synced = SyncedReceiver::new(receiver(&source), latency);
+
+    // Both blocks are younger than the latency on the clock: nothing may be released
+    // and nothing may be dropped.
+    assert!(synced.recv(Duration::from_millis(20)).is_none());
+
+    let statistics = synced.statistics();
+
+    assert_eq!(statistics.video.frames, 0);
+    assert_eq!(statistics.audio.frames, 0, "audio must wait its latency");
+    assert_eq!(statistics.audio.dropped, 0, "waiting is not dropping");
+
+    // A later block moves the clock past both blocks' latency: they are due together,
+    // while the block that moved the clock is the one still waiting.
+    source.push(Event::Audio(audio(
+        32,
+        Some(start + Duration::from_secs(20)),
+    )));
+
+    let frame = synced
+        .recv(Duration::from_millis(50))
+        .expect("the aged blocks are due");
+    let released = frame.audio_only().expect("no picture has arrived");
+
+    assert_eq!(released.len(), 2);
+    assert_eq!(released[0].pts(), Some(start));
+    assert_eq!(released[1].pts(), Some(start + Duration::from_millis(1)));
+
+    let statistics = synced.statistics();
+
+    assert_eq!(statistics.audio.frames, 2);
+    assert_eq!(statistics.audio.dropped, 0);
 }
