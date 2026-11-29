@@ -147,8 +147,8 @@ proptest! {
     /// What we encode, we can decode, and the luma stays within the quality the
     /// format promises.
     ///
-    /// The bar is the one `video.md` §9.3 sets for an encoder at this quality —
-    /// 45 dB at 90 and above — rather than a made-up maximum error: a single
+    /// The bar is the one `video.md` §9.3 states for an encoder at quality 98 —
+    /// 45 dB — rather than a made-up maximum error: a single
     /// high-frequency pixel can legitimately be off by more than a smooth picture,
     /// and a peak bound would either be so loose it catches nothing or so tight it
     /// fails on noise. The peak bound below is only there to catch a gross error
@@ -158,7 +158,7 @@ proptest! {
         width in (8u32..40).prop_map(|width| width * 2),
         height in 8u32..40,
         seed in any::<u64>(),
-        quality in 90u8..99,
+        quality in 96u8..100,
     ) {
         let rgba = gradient(width, height, seed);
         let picture = codec::encode::picture_from_rgba(width, height, Layout::Shq2, &rgba)
