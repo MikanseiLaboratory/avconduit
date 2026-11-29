@@ -543,8 +543,16 @@ impl MediaSink for Sender {
         let channels = usize::from(frame.channels());
         let samples = frame.samples();
         let payload = audio::encode_block_scaled(&floats, channels, samples)?;
-        let header =
-            audio::AudioHeader::fowt(samples as u32, u32::from(frame.channels()), frame.rate());
+        // The header carries the block's place on the clock: the reference source puts
+        // the frame's timecode and timestamp here, and a peer pairs audio to video by
+        // them. All-zeroes reads as epoch-old audio, which a receiver discards as stale
+        // rather than playing.
+        let now = wall_clock();
+        let header = audio::AudioHeader {
+            timecode: now,
+            timestamp: now,
+            ..audio::AudioHeader::fowt(samples as u32, u32::from(frame.channels()), frame.rate())
+        };
         let mut written = 0u64;
 
         for session in sessions {
@@ -943,9 +951,24 @@ fn picture_header(frame: &VideoFrame, encoded: &EncodedPicture, index: u64) -> P
         field: Field::Progressive,
         stream: FULL_QUALITY_STREAM,
         timecode,
-        timestamp: 0,
+        // A receiver lines sources up by this, and an all-zero timestamp reads as
+        // epoch-old media. The reference source sends the frame's own timestamp here.
+        timestamp: wall_clock(),
         metadata: String::new(),
     }
+}
+
+/// The current time in 100 ns units since the Unix epoch, or zero when the clock is
+/// before it.
+fn wall_clock() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| {
+            let nanos = since.as_nanos();
+
+            i64::try_from(nanos / 100).unwrap_or(i64::MAX)
+        })
+        .unwrap_or(0)
 }
 
 /// Locks a mutex, recovering from a poisoned lock rather than panicking.

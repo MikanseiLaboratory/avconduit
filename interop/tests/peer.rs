@@ -26,7 +26,7 @@ use avconduit::{
 };
 use grafton_ndi::{
     AudioFrame as PeerAudio, Finder, FinderOptions, Ndi, PixelFormat as PeerFormat,
-    Receiver as PeerReceiver, ReceiverColorFormat, ReceiverOptions,
+    Receiver as PeerReceiver, ReceiverBandwidth, ReceiverColorFormat, ReceiverOptions,
     Sender as PeerSender, SenderOptions, VideoFrame as PeerFrame,
 };
 
@@ -140,7 +140,8 @@ fn the_peer_receives_our_media() {
         .expect("the peer must find our source through discovery");
     eprintln!("the peer found {source}");
 
-    let options = ReceiverOptions::new(source).color_format(ReceiverColorFormat::RgbxRgba);
+    let options =
+        ReceiverOptions::new(source.clone()).color_format(ReceiverColorFormat::RgbxRgba);
     let receiver = PeerReceiver::new(&ndi, &options).expect("a peer receiver");
 
     let picture = receiver
@@ -151,14 +152,25 @@ fn the_peer_receives_our_media() {
     assert_eq!((picture.width(), picture.height()), (WIDTH, HEIGHT));
     assert_grey(picture.data().expect("packed pixels"));
 
-    // Audio towards the peer is still open. Our frames carry version 1 and the
-    // scrambling the reference source uses, the peer accepts the session and decodes
-    // the picture, and a receiver asked for audio alone still hands out no block.
-    // Recorded in docs/scope.md with what has been ruled out, rather than papered
-    // over: the format is proven by the loopback and by the other direction.
+    // The peer captures audio with a second receiver, both sessions open at once. Our
+    // audio header must carry the block's place on the clock: a receiver pairs audio to
+    // video by the timecode and timestamp, and all-zeroes reads as epoch-old audio.
+    // The same source, not a second lookup: the peer's finder picks a different link on
+    // some runs, and resolving again is the flakiest step in this test.
+    let audio_options = ReceiverOptions::new(source).bandwidth(ReceiverBandwidth::AudioOnly);
+    let audio_receiver = PeerReceiver::new(&ndi, &audio_options).expect("a peer audio receiver");
+
+    let audio = audio_receiver
+        .capture_audio_ref(Duration::from_secs(20))
+        .expect("capture")
+        .expect("an audio block");
+
+    assert_eq!(audio.sample_rate(), 48_000);
+    assert_eq!(audio.num_channels(), 2);
+
     drop(picture);
 
-    eprintln!("the peer decoded our {WIDTH}x{HEIGHT} picture");
+    eprintln!("the peer decoded our {WIDTH}x{HEIGHT} picture and its audio");
 }
 
 #[test]

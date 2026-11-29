@@ -33,7 +33,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Frame rate, aspect, timecode, scan | Carried in the header and visible to a peer | header done, transport planned |
 | Interlace | A field picture is accepted by a peer | header done, transport planned |
 | 10-bit and HDR signalling | Colour description sent and understood by a peer that supports it | planned |
-| Audio, float and 16-bit | Sample-accurate round trip, with channel count and rate | done in-library; a peer accepts our audio: open |
+| Audio, float and 16-bit | Sample-accurate round trip, with channel count and rate | done (both directions, verified against a peer) |
 | Per-frame metadata | A peer receives the XML we attach | planned |
 | Connection metadata | A peer's connection metadata reaches us and ours reaches it | planned |
 | Tally aggregation | Tally from every receiver is combined and echoed | done |
@@ -101,6 +101,11 @@ What it took, and what is worth remembering:
   receiver left; a source now drops the frame and keeps serving.
 - The peer's finder sometimes listens on a different link on each run, so the
   discovery cells are retried in the harness rather than judged on one attempt.
+- **Audio is paired by the clock.** A header whose timecode and timestamp are zero
+  is epoch-old media to a receiver, which discards it rather than plays it; the
+  picture and the block both carry their place on the clock now. This cost a round to
+  find because the session looked healthy: pictures arrived and only the audio was
+  silently dropped.
 
 
 

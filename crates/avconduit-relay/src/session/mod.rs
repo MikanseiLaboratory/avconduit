@@ -46,13 +46,11 @@
 //!   every extension message (`x_idn_ping`, `stats/1`, `color`, and so on) is ignored
 //!   as §4.6 requires when the extension is inactive. `x_idn_routing` is logged and
 //!   not followed: reconnecting by name is discovery's job.
-//! - **Audio towards a peer is still open.** Audio works in both directions between
-//!   two of our own sessions and from a peer into ours. Towards a peer, our frames
-//!   carry the version the reference source uses (1) and the same scrambling, the peer
-//!   accepts the session and decodes the picture, and a receiver asked for audio alone
-//!   still hands out no block. `docs/scope.md` records it as open together with what
-//!   has been ruled out. A kind-5 frame is decoded and delivered as
-//!   [`Event::Audio`](avconduit_core::Event).
+//! - **Audio frames carry the clock.** The header's timecode and timestamp are what a
+//!   receiver pairs audio to video by; all-zeroes reads as epoch-old media and is
+//!   discarded rather than played. Both directions work: a kind-5 frame is decoded and
+//!   delivered as [`Event::Audio`](avconduit_core::Event), and a peer accepts ours once
+//!   the header is stamped.
 //!
 //! - **Only the inline carrier exists.** The multi-TCP, UDP unicast, multicast and
 //!   link carriers of `transport.md` are not built; media always shares the control
