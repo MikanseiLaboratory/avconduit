@@ -40,10 +40,10 @@ done; a row without a passing test is not done, however complete the code looks.
 | Tally aggregation | Tally from every receiver is combined and echoed | done |
 | Zero-copy send | A frame is sent without a copy of the picture bytes | done (the header, the extension and the caller's buffer are written in sequence; the payload is no longer staged in a `Vec` first. The encoding itself still produces its own bytes, which is the codec's cost, not the transport's) |
 | Queued send | A full queue reports backpressure instead of blocking | planned |
-| PTZ | Pan/tilt/zoom commands reach a camera and its position comes back | planned |
+| PTZ | Pan/tilt/zoom commands reach a camera and its position comes back | **not implemented, and cannot be from the documents this repository has.** The protocol documents here were written from captures, public standards and observed behaviour; none of them describes a pan/tilt/zoom message, its element name, its attribute names or its units. Writing one would be invention, and a peer would not understand it. What it would take: a capture of a real camera being moved, and the same for the position it reports back |
 | Routing | A receiver follows the source a router switches it to | done (a source configured with `SenderConfig::routing`, or `session::Sender::bind_router`, carries no media and sends the `ndi_routing` message of `control.md` §3.7 to every receiver; the receiver answers with the all-false enabled-streams element, shuts that session down and opens the one the message names through the connection loop that already reconnects. Hops are bounded by `session::MAX_ROUTING_HOPS` (8, a local choice the documents do not fix) and every redirect is logged; a receiver configured with `ReceiverConfig::follow_routing = false` records the message in `Receiver::last_routing` and stays where it is, which is the documented choice of a receiver that does not follow routing. A router's TXT record carries the bare `routing` key and a browser exposes it as `SourceInfo::routing`/`is_router`. `session::tests::a_receiver_follows_a_router_to_the_real_source`, `session::tests::a_chain_of_two_routers_ends_at_the_real_source`, `session::tests::two_routers_that_point_at_each_other_stop_at_the_hop_limit`, `session::tests::a_receiver_that_does_not_follow_routing_keeps_the_router`, `discovery::tests::a_routing_source_advertises_the_bare_routing_key`, `discovery::tests::the_browser_keeps_the_groups_and_attributes_of_a_txt_record`, `tests/facade.rs::a_facade_router_points_at_a_real_source`) |
 | Genlock | Frames carry a shared timestamp a peer can align to | done (a stamp the caller supplies is written into both the timecode and the timestamp, for pictures, compressed pictures and audio; `session::tests::a_caller_supplied_stamp_is_what_the_peer_sees`) |
-| KVM | Keyboard and mouse events cross the connection | planned |
+| KVM | Keyboard and mouse events cross the connection | **not implemented for the same reason.** No document here describes the input framing; the only statement is that the input protocol rides its own connection, which is not enough to write bytes a peer would accept. What it would take: a capture of a keyboard and a pointer being sent to a real peer |
 | Passthrough | A received frame is re-sent without re-encoding | planned |
 
 ## 3. Receiving
@@ -61,7 +61,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Capabilities | What the source says it can do, exposed to the caller | done (name, capabilities, tally) |
 | Concurrent receivers | Many receivers in one process, each independent | done (64 sessions, 16 per address) |
 | Reconnection | A source that restarts is found again and the session resumes | done (by address, with backoff) |
-| PTZ receive | A camera's position and status arrive | planned |
+| PTZ receive | A camera's position and status arrive | **not implemented**; see the sending row for why |
 
 ## 4. Runtimes
 
@@ -93,7 +93,7 @@ everything else here.
 | Passthrough | A received compressed stream is re-sent without decoding or re-encoding | done |
 | Audio/video sync | The caller receives audio and video paired on one clock, with a bounded queue | done (`SyncedReceiver` in the facade: pictures and blocks carry the source's 100 ns timestamp, audio is paired by that clock, and the buffer reports delivered pairs and dropped media; with no picture at all, a block that has waited its latency is delivered alone as `SyncedFrame::AudioOnly`, and the pairing rule returns as soon as a picture arrives; `tests/sync.rs`) |
 | Extended source information | Discovery results carry more than a name and an address | done (`SourceInfo` carries the source's groups and every attribute its record advertised, key and value exactly as they arrived; `source::tests::advertised_attributes_are_kept_as_they_arrived`, `discovery::tests::the_browser_keeps_the_groups_and_attributes_of_a_txt_record`) |
-| KVM input | Keyboard and wheel/mouse events cross the connection | planned (needs captures; the framing is not in the documents) |
+| KVM input | Keyboard and wheel/mouse events cross the connection | **not implemented**; see the sending row for why |
 
 Some of these are already covered by work recorded above: the compressed picture and
 audio paths in both directions, and the tally and capability exchange of section 3.

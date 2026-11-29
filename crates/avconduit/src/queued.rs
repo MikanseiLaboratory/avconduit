@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use avconduit_core::{AudioFrame, ConduitError, EncodedFrame, VideoFrame};
+use avconduit_core::{AudioFrame, ConduitError, EncodedAudio, EncodedFrame, VideoFrame};
 
 use crate::sender::Sender;
 
@@ -41,6 +41,8 @@ enum Work {
     Picture(VideoFrame),
     Encoded(EncodedFrame),
     Audio(AudioFrame),
+    EncodedAudio(EncodedAudio),
+    LosslessAudio(AudioFrame),
 }
 
 impl Work {
@@ -49,6 +51,8 @@ impl Work {
             Self::Picture(frame) => sender.send_video(frame.clone()),
             Self::Encoded(frame) => sender.send_encoded(frame.clone()),
             Self::Audio(frame) => sender.send_audio(frame.clone()),
+            Self::EncodedAudio(unit) => sender.send_encoded_audio(unit.clone()),
+            Self::LosslessAudio(frame) => sender.send_lossless_audio(frame.clone()),
         }
     }
 }
@@ -175,6 +179,24 @@ impl QueuedSender {
     /// The same as [`QueuedSender::submit_video`].
     pub fn submit_audio(&self, frame: AudioFrame) -> Result<Submission, ConduitError> {
         self.shared.submit(Work::Audio(frame))
+    }
+
+    /// Queues a compressed audio unit.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`QueuedSender::submit_video`].
+    pub fn submit_encoded_audio(&self, unit: EncodedAudio) -> Result<Submission, ConduitError> {
+        self.shared.submit(Work::EncodedAudio(unit))
+    }
+
+    /// Queues a block for the lossless payload.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`QueuedSender::submit_video`].
+    pub fn submit_lossless_audio(&self, frame: AudioFrame) -> Result<Submission, ConduitError> {
+        self.shared.submit(Work::LosslessAudio(frame))
     }
 
     /// Waits for a submission to finish.

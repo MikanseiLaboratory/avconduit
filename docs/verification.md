@@ -35,6 +35,7 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | Pictures are written into one buffer the caller reuses, and the bytes match the ordinary frame path for the same picture | `session::tests::several_pictures_are_delivered_into_one_reused_buffer`, `tests/facade.rs::the_facade_delivers_pictures_into_a_reused_buffer` |
 | A receive buffer too small for the picture is refused before a byte is written, and the receiver carries on | `session::tests::a_receive_buffer_too_small_is_refused_and_the_receiver_carries_on` |
 | A picture larger than the caller's buffer is reported with the size it needs, not truncated | `session::tests::a_picture_larger_than_the_buffer_is_reported_not_truncated` |
+| A compressed audio unit can be queued and is confirmed | `tests/queued.rs::a_queued_audio_unit_is_confirmed_and_delivered` |
 | Frames can be queued and are confirmed on the wire | `tests/queued.rs::queued_frames_are_confirmed_and_delivered` |
 | Several receivers are served at once | `session::tests::two_receivers_receive_the_same_picture` |
 | The per-address limit is enforced | `session::tests::the_seventeenth_receiver_from_one_address_is_closed` |
