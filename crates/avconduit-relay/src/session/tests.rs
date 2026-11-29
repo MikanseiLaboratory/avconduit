@@ -1529,3 +1529,31 @@ fn a_picture_larger_than_the_buffer_is_reported_not_truncated() {
 
     assert_eq!((info.width, info.height), (width, height));
 }
+/// A stamp the caller supplies is the stamp the peer sees.
+///
+/// A caller whose timing comes from an external clock must be able to say so; the
+/// source's own wall clock is only right when the caller has no timeline of its own.
+#[test]
+fn a_caller_supplied_stamp_is_what_the_peer_sees() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    // Whole seconds survive the 100 ns unit exactly, so the comparison is exact.
+    let stamp = Duration::from_secs(1_700_000_000);
+
+    send_picture(&sender, &mid_grey(64, 16).with_pts(stamp));
+
+    assert_eq!(next_picture(&receiver).pts(), Some(stamp));
+}

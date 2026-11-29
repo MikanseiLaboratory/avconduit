@@ -551,7 +551,7 @@ impl Sender {
         // the frame's timecode and timestamp here, and a peer pairs audio to video by
         // them. All-zeroes reads as epoch-old audio, which a receiver discards as stale
         // rather than playing.
-        let now = wall_clock();
+        let now = stamp_for(frame.pts());
         let header = audio::AudioHeader {
             fourcc: audio::tag_for(codec),
             timecode: now,
@@ -712,10 +712,13 @@ impl MediaSink for Sender {
             // The caller encoded these bytes; the transport cannot halve or re-encode
             // them, so a compressed picture is always offered as the full stream.
             stream: StreamQuality::Full.stream_code(),
-            timecode: i64::try_from(index)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(TIMECODE_STEP),
-            timestamp: wall_clock(),
+            timecode: match frame.pts {
+                Some(_) => stamp_for(frame.pts),
+                None => i64::try_from(index)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(TIMECODE_STEP),
+            },
+            timestamp: stamp_for(frame.pts),
             metadata: String::new(),
         };
         let mut written = 0u64;
@@ -1234,6 +1237,17 @@ fn send_tally_echo(shared: &Shared, on_program: bool, on_preview: bool) {
 // choices; video.md §3.2 gives examples, not sender policy. The size and the `stream`
 // field follow the quality the source chose, which `control.md` §3.7 lets a receiver
 // ask for.
+/// The caller's own stamp in the wire's unit, or the source's clock when it gave none.
+///
+/// A caller that takes its timing from an external clock must be able to say so; the
+/// source's wall clock is right only when the caller has no timeline of its own.
+fn stamp_for(frame_pts: Option<std::time::Duration>) -> i64 {
+    match frame_pts {
+        Some(pts) => i64::try_from(pts.as_nanos() / 100).unwrap_or(i64::MAX),
+        None => wall_clock(),
+    }
+}
+
 fn picture_header(
     frame: &VideoFrame,
     encoded: &EncodedPicture,
@@ -1249,9 +1263,15 @@ fn picture_header(
     } else {
         frame.width() as f32 / frame.height() as f32
     };
-    let timecode = i64::try_from(index)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(TIMECODE_STEP);
+    // A stamp the caller supplied is used for both the media timecode and the wall
+    // stamp: it is the caller's timeline, not the source's, and mixing the two would
+    // make the pair disagree.
+    let timecode = match frame.pts() {
+        Some(_) => stamp_for(frame.pts()),
+        None => i64::try_from(index)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(TIMECODE_STEP),
+    };
 
     PictureHeader {
         layout: encoded.layout,
@@ -1265,7 +1285,7 @@ fn picture_header(
         timecode,
         // A receiver lines sources up by this, and an all-zero timestamp reads as
         // epoch-old media. The reference source sends the frame's own timestamp here.
-        timestamp: wall_clock(),
+        timestamp: stamp_for(frame.pts()),
         metadata: String::new(),
     }
 }

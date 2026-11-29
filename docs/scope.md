@@ -42,7 +42,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Queued send | A full queue reports backpressure instead of blocking | planned |
 | PTZ | Pan/tilt/zoom commands reach a camera and its position comes back | planned |
 | Routing | A receiver follows the source a router switches it to | planned |
-| Genlock | Frames carry a shared timestamp a peer can align to | planned |
+| Genlock | Frames carry a shared timestamp a peer can align to | done (a stamp the caller supplies is written into both the timecode and the timestamp, for pictures, compressed pictures and audio; `session::tests::a_caller_supplied_stamp_is_what_the_peer_sees`) |
 | KVM | Keyboard and mouse events cross the connection | planned |
 | Passthrough | A received frame is re-sent without re-encoding | planned |
 

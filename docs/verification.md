@@ -49,6 +49,7 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The quality a receiver asked for survives a reconnect | `session::tests::the_requested_quality_survives_a_reconnect` |
 | A clean end is reported as such | `session::tests::a_closed_source_is_reported_as_a_clean_end` |
 | A published source advertises the groups it was given | `discovery::tests::a_source_advertises_the_groups_it_publishes_into` |
+| A stamp the caller supplies is the stamp the peer sees | `session::tests::a_caller_supplied_stamp_is_what_the_peer_sees` |
 | A subscriber is told when a source appears and leaves | `tests/monitor.rs::a_subscriber_is_told_when_a_source_appears_and_leaves` |
 | A browse for one group lists only the sources in it, and no request lists all of them | `tests/facade.rs::browsing_one_group_lists_only_its_sources_through_a_server` |
 | Group names are compared trimmed and ASCII case folded, an absent group key means `public`, and an empty value means no group | `source::tests::group_membership_ignores_surrounding_whitespace_and_ascii_case`, `discovery::tests::txt_group_defaults_are_public_and_none` |
