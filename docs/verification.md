@@ -38,6 +38,7 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The facade exposes the quality request and the reduced size reaches the caller | `tests/facade.rs::a_receiver_can_ask_for_the_reduced_stream_over_the_facade` |
 | The quality a receiver asked for survives a reconnect | `session::tests::the_requested_quality_survives_a_reconnect` |
 | A clean end is reported as such | `session::tests::a_closed_source_is_reported_as_a_clean_end` |
+| A published source advertises the groups it was given | `discovery::tests::a_source_advertises_the_groups_it_publishes_into` |
 | A subscriber is told when a source appears and leaves | `tests/monitor.rs::a_subscriber_is_told_when_a_source_appears_and_leaves` |
 | A browse for one group lists only the sources in it, and no request lists all of them | `tests/facade.rs::browsing_one_group_lists_only_its_sources_through_a_server` |
 | Group names are compared trimmed and ASCII case folded, an absent group key means `public`, and an empty value means no group | `source::tests::group_membership_ignores_surrounding_whitespace_and_ascii_case`, `discovery::tests::txt_group_defaults_are_public_and_none` |
@@ -88,8 +89,6 @@ implementations are not redistributable. What is repeatable in this repository i
   connection-leak claims rest on the code's shape rather than on measurement.
 
 ## Not verified
-
-- Publishing our own source into a group of our own: the announcement still advertises the one public group, so a browser can filter but a publisher cannot yet choose.
 
 ## Keeping this honest
 

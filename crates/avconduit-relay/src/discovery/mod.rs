@@ -242,6 +242,7 @@ impl Announcement {
     pub fn publish(
         name: &str,
         port: u16,
+        groups: &[String],
         interface: Option<Ipv4Addr>,
     ) -> Result<Self, ConduitError> {
         let daemon = daemon()?;
@@ -253,7 +254,7 @@ impl Announcement {
             port,
             // `discovery.md` §3.4: the group a receiver must share, and the listing
             // service this process does not run.
-            txt: vec![(TXT_GROUPS.to_owned(), GROUP_PUBLIC.to_owned())],
+            txt: group_txt(groups),
             addresses: local_addresses(interface),
         };
 
@@ -317,4 +318,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+/// The TXT pair that advertises a source's groups (`discovery.md` §3.4).
+///
+/// A source with no groups advertises the key with an empty value, which a browser
+/// reads as "in none" — not as the absent key, which means the public group.
+fn group_txt(groups: &[String]) -> Vec<(String, String)> {
+    let joined = groups
+        .iter()
+        .map(|group| group.trim())
+        .filter(|group| !group.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    vec![(TXT_GROUPS.to_owned(), joined)]
 }

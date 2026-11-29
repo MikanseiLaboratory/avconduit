@@ -64,6 +64,7 @@ impl BackendFactory for Relay {
         let announcement = match discovery::Announcement::publish(
             name,
             sender.local_addr().port(),
+            &config.groups,
             config.interface,
         ) {
             Ok(announcement) => Some(announcement),

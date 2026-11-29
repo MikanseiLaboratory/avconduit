@@ -427,3 +427,17 @@ fn a_requery_is_answered_once_per_second() {
         String::from_utf8_lossy(&again)
     );
 }
+/// A published source advertises the groups it was configured with.
+///
+/// An empty list is not the same as the absent key: it advertises the key with an empty
+/// value, which a browser reads as "belongs to no group" (`discovery.md` §3.4).
+#[test]
+fn a_source_advertises_the_groups_it_publishes_into() {
+    assert_eq!(super::group_txt(&[])[0].1, "");
+    assert_eq!(super::group_txt(&["studio".to_owned()])[0].1, "studio");
+    assert_eq!(
+        super::group_txt(&["studio".to_owned(), " green ".to_owned()])[0].1,
+        "studio,green"
+    );
+    assert_eq!(super::group_txt(&["  ".to_owned()])[0].1, "");
+}

@@ -64,6 +64,13 @@ pub struct SenderConfig {
     /// How many frames may wait for the network before sends fail with
     /// [`crate::ConduitError::Backpressure`].
     pub queue_depth: usize,
+
+    /// The groups this source publishes into.
+    ///
+    /// A browser that asks for one of these finds the source; one that asks for a group
+    /// the source is not in does not. Empty means the source belongs to no group, which
+    /// is not the same as the default.
+    pub groups: Vec<String>,
 }
 
 impl Default for SenderConfig {
@@ -73,6 +80,7 @@ impl Default for SenderConfig {
             interface: None,
             passphrase: None,
             queue_depth: 4,
+            groups: alloc::vec![String::from("public")],
         }
     }
 }
@@ -134,6 +142,18 @@ impl Default for ReceiverConfig {
     }
 }
 
+impl SenderConfig {
+    /// Publishes the source into these groups instead of the public one.
+    #[must_use]
+    pub fn with_groups<I, S>(mut self, groups: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.groups = groups.into_iter().map(Into::into).collect();
+        self
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
