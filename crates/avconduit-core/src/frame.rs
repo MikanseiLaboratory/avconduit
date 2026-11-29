@@ -6,6 +6,7 @@ use core::fmt;
 use core::time::Duration;
 
 use crate::color::ColorDescription;
+use crate::depth::BitDepth;
 use crate::error::ConduitError;
 
 /// Pixel layout of an image frame.
@@ -56,6 +57,7 @@ pub struct VideoFrame {
     data: Arc<[u8]>,
     pts: Option<Duration>,
     color: Option<ColorDescription>,
+    depth: Option<BitDepth>,
 }
 
 impl VideoFrame {
@@ -123,6 +125,7 @@ impl VideoFrame {
             data,
             pts: None,
             color: None,
+            depth: None,
         })
     }
 
@@ -159,6 +162,40 @@ impl VideoFrame {
     /// documented default rather than something the source stated.
     pub fn declared_color(&self) -> Option<ColorDescription> {
         self.color
+    }
+
+    /// Sets the bit depth of the pictures the source works in.
+    ///
+    /// This is how a sender states that its pictures came from a source deeper than the
+    /// eight bits they are reconstructed at: ten, twelve or sixteen bits per sample, the
+    /// depths `video.md` §2.3 fixes. The depth belongs to the picture, so one session can
+    /// carry footage of more than one depth. A transport that carries it writes it into
+    /// the same metadata document as the colour description; a transport that does not
+    /// ignores it. A frame whose depth is never set carries none, which a receiver reads
+    /// as the documented 8-bit default and can tell apart from a source that said eight.
+    #[must_use]
+    pub fn with_bit_depth(mut self, depth: BitDepth) -> Self {
+        self.depth = Some(depth);
+
+        self
+    }
+
+    /// The depth of the pictures the source works in.
+    ///
+    /// A picture that came with no depth reports [`BitDepth::DEFAULT`], the eight bits
+    /// per sample the documents assume when the metadata says nothing (`video.md`
+    /// §2.3). A caller that needs to know whether the source actually claimed this uses
+    /// [`VideoFrame::declared_bit_depth`].
+    pub fn bit_depth(&self) -> BitDepth {
+        self.depth.unwrap_or_default()
+    }
+
+    /// The depth the picture's source claimed, if it claimed one.
+    ///
+    /// `None` means the picture stated no depth and [`VideoFrame::bit_depth`] is the
+    /// documented default rather than something the source stated.
+    pub fn declared_bit_depth(&self) -> Option<BitDepth> {
+        self.depth
     }
 
     /// Sets the presentation timestamp.
@@ -226,6 +263,7 @@ impl fmt::Debug for VideoFrame {
             .field("bytes", &self.data.len())
             .field("pts", &self.pts)
             .field("color", &self.color)
+            .field("depth", &self.depth)
             .finish()
     }
 }
@@ -262,6 +300,18 @@ pub struct PictureInfo {
     /// The colour description the conversion used, on the same terms as
     /// [`VideoFrame::color`].
     pub color: ColorDescription,
+
+    /// The depth of the source the picture came from, on the same terms as
+    /// [`VideoFrame::bit_depth`]: the documented 8-bit default when the source stated
+    /// nothing (`video.md` §2.3).
+    pub bit_depth: BitDepth,
+
+    /// The depth the picture's source claimed, on the same terms as
+    /// [`VideoFrame::declared_bit_depth`].
+    ///
+    /// `None` means the source stated no depth and [`PictureInfo::bit_depth`] is the
+    /// documented default rather than something the source stated.
+    pub declared_bit_depth: Option<BitDepth>,
 }
 
 /// A compressed video codec carried inside an [`EncodedFrame`].

@@ -51,11 +51,12 @@ mod asynchronous;
 pub use asynchronous::{AsyncDiscovery, AsyncReceiver, AsyncSender};
 
 pub use avconduit_core::{
-    AudioCodec, AudioFrame, Capabilities, Codec, ColorDescription, ColorMatrix, ColorMatrixKind,
-    ColorPrimaries, ColorRange, ColorTransfer, ConduitError, DiscoveryConfig, EncodedAudio,
-    EncodedFrame, Event, Frame, Kinds, Metadata, PictureInfo, PixelFormat, ReceiverConfig,
-    ReconnectPolicy, RoutingTarget, SampleFormat, SenderConfig, SimdCaps, SourceId, SourceInfo,
-    State, Statistics, StreamQuality, StreamStats, Transport, VideoFrame, simd_capabilities,
+    AudioCodec, AudioFrame, BitDepth, Capabilities, Codec, ColorDescription, ColorMatrix,
+    ColorMatrixKind, ColorPrimaries, ColorRange, ColorTransfer, ConduitError, DiscoveryConfig,
+    EncodedAudio, EncodedFrame, Event, Frame, Kinds, Metadata, PictureInfo, PixelFormat,
+    ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, SenderConfig, SimdCaps, SourceId,
+    SourceInfo, State, Statistics, StreamQuality, StreamStats, Transport, VideoFrame,
+    simd_capabilities,
 };
 pub use discovery::{Discovery, DiscoveryEvent};
 

@@ -102,6 +102,15 @@
 //!   read, is converted with the documented Rec. 709, limited-range default and logged.
 //!   The transfer function is carried and exposed but is not applied: there is no tone
 //!   mapping here.
+//! - **The source depth rides beside the colour description.** `video.md` §2.3 fixes the
+//!   declared depths and §2.4 gives the depth its own attribute of the same companion
+//!   element. A caller states it with
+//!   [`VideoFrame::with_bit_depth`](avconduit_core::VideoFrame::with_bit_depth); the
+//!   source writes the attribute only when the caller stated one, the receiver reports
+//!   it on the delivered picture and on the caller-buffer
+//!   [`PictureInfo`](avconduit_core::PictureInfo), and a picture that states none is the
+//!   documented 8-bit default with no claim. The depth is a statement about the source:
+//!   the delivered bytes remain 8-bit RGBA.
 //! - **`Encoded` frames have no keyframe flag.** The video extension header of
 //!   `video.md` §3.2 carries none, so every H.264/HEVC access unit is reported with
 //!   `keyframe: true`. `AV01` and `IDNR` payloads are not representable in

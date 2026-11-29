@@ -47,8 +47,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioCodec, Codec, ColorDescription, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds,
-    MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture, PlaneView,
+    AudioCodec, BitDepth, Codec, ColorDescription, ConduitError, EncodedAudio, EncodedFrame, Event,
+    Kinds, MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture, PlaneView,
     ReceiverConfig, ReconnectPolicy, State, Statistics, StreamQuality, StreamStats, VideoFrame,
     planes_to_rgba8,
 };
@@ -151,6 +151,13 @@ struct Decoded {
     /// `None` is the documented default of §2.4 (Rec. 709, limited range); the
     /// conversion falls back to it rather than failing the picture.
     color: Option<ColorDescription>,
+
+    /// The source depth the picture's metadata claimed, when it claimed one.
+    ///
+    /// `None` is the documented 8-bit default of §2.3, which is the depth the
+    /// reconstructed picture has anyway; the distinction is what lets a caller tell a
+    /// source that said eight from one that said nothing.
+    depth: Option<BitDepth>,
 }
 
 /// Everything the reading thread and the caller share.
@@ -1153,13 +1160,15 @@ fn handle_picture(frame: Frame, shared: &Shared) {
         // did not stamp this picture", which must not become 1970. The stamp travels
         // beside the planes so that both delivery paths report it.
         //
-        // The colour description comes out of the same extension header's metadata
-        // (§2.4). A missing or unreadable one is the documented default; the parse
-        // logs the unreadable case and never refuses the picture.
+        // The colour description and the source depth come out of the same extension
+        // header's metadata (§2.3, §2.4). A missing or unreadable one is the documented
+        // default; the parse logs the unreadable case and never refuses the picture.
+        let described = crate::wire::color::parse_description(&header.metadata);
         let decoded = Decoded {
             picture,
             pts: wire_time(header.timestamp),
-            color: crate::wire::color::parse(&header.metadata),
+            color: described.color,
+            depth: described.depth,
         };
 
         shared.video_frames.fetch_add(1, Ordering::Relaxed);
@@ -1240,7 +1249,8 @@ fn push_event(shared: &Shared, event: Event) -> bool {
 ///
 /// The conversion uses the matrix and range of the description the picture's metadata
 /// carried; a picture that carried none is converted with the documented Rec. 709,
-/// limited-range default (`video.md` §2.4).
+/// limited-range default (`video.md` §2.4). The frame also carries the source depth the
+/// metadata stated, or the documented 8-bit default when it stated none (§2.3).
 fn to_video(decoded: &Decoded) -> Result<VideoFrame, ConduitError> {
     let planar = planar(&decoded.picture);
     let width = planar.luma.width;
@@ -1267,6 +1277,13 @@ fn to_video(decoded: &Decoded) -> Result<VideoFrame, ConduitError> {
         None => frame,
     };
 
+    // The same distinction for the depth of §2.3: a source that stated ten bits is not
+    // the same as one that stated nothing, even though both were converted to RGBA8.
+    let frame = match decoded.depth {
+        Some(declared) => frame.with_bit_depth(declared),
+        None => frame,
+    };
+
     Ok(match decoded.pts {
         Some(pts) => frame.with_pts(pts),
         None => frame,
@@ -1279,7 +1296,7 @@ fn to_video(decoded: &Decoded) -> Result<VideoFrame, ConduitError> {
 /// writes RGBA straight into `out`. A slice that cannot hold the whole picture is
 /// refused before a single byte is written, so the caller's memory is never cropped
 /// into or overrun. The matrix and range come from the picture's own description, on
-/// the same terms as [`to_video`].
+/// the same terms as [`to_video`], and so does the reported source depth.
 fn picture_into(decoded: &Decoded, out: &mut [u8]) -> Result<PictureInfo, ConduitError> {
     let planar = planar(&decoded.picture);
     let width = planar.luma.width;
@@ -1305,6 +1322,8 @@ fn picture_into(decoded: &Decoded, out: &mut [u8]) -> Result<PictureInfo, Condui
         stride: width as usize * PixelFormat::Rgba8.bytes_per_pixel(),
         pts: decoded.pts,
         color,
+        bit_depth: decoded.depth.unwrap_or_default(),
+        declared_bit_depth: decoded.depth,
     })
 }
 
@@ -1514,6 +1533,56 @@ mod tests {
 
         assert_eq!(frame.color(), ColorDescription::DEFAULT);
         assert_eq!(frame.declared_color(), Some(ColorDescription::DEFAULT));
+    }
+
+    /// The source depth is read from the same element as the range: a picture that states
+    /// it reports it, and one that states nothing reports the documented default without
+    /// a claim (`video.md` §2.3).
+    #[test]
+    fn a_stated_depth_reaches_the_delivered_picture_and_an_absent_one_is_the_default() {
+        let stated = format!(
+            "<{group}><{companion} {range}=\"full\" {bits}=\"10\"/></{group}>",
+            group = names::METADATA_GROUP,
+            companion = names::COLOR_COMPANION,
+            range = names::COLOR_RANGE,
+            bits = names::COLOR_BITS,
+        );
+
+        let frame = deliver(&stated);
+
+        assert_eq!(frame.bit_depth(), BitDepth::Ten);
+        assert_eq!(frame.declared_bit_depth(), Some(BitDepth::Ten));
+
+        let frame = deliver("<title>no depth here</title>");
+
+        assert_eq!(frame.bit_depth(), BitDepth::Eight);
+        assert_eq!(frame.declared_bit_depth(), None);
+    }
+
+    /// An unknown depth is the documented 8-bit default with a log line; the rest of the
+    /// description arrives and the picture is still delivered (`video.md` §2.3).
+    #[test]
+    fn an_unknown_depth_falls_back_without_failing_the_picture() {
+        let metadata = format!(
+            "<{group}><{info} {matrix}=\"bt_601\"/><{companion} {range}=\"full\" \
+             {bits}=\"18\"/></{group}>",
+            group = names::METADATA_GROUP,
+            info = names::COLOR_INFO,
+            matrix = names::COLOR_MATRIX,
+            companion = names::COLOR_COMPANION,
+            range = names::COLOR_RANGE,
+            bits = names::COLOR_BITS,
+        );
+
+        let frame = deliver(&metadata);
+
+        assert_eq!(frame.bit_depth(), BitDepth::Eight);
+        assert_eq!(frame.declared_bit_depth(), Some(BitDepth::Eight));
+        assert_eq!(
+            frame.color().matrix,
+            avconduit_core::ColorMatrixKind::Bt601,
+            "the colour description must still arrive"
+        );
     }
 
     /// A description that cannot be read at all is logged and treated as absent; it

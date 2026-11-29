@@ -1438,13 +1438,11 @@ fn picture_header(
         // A receiver lines sources up by this, and an all-zero timestamp reads as
         // epoch-old media. The reference source sends the frame's own timestamp here.
         timestamp: stamp_for(frame.pts()),
-        // The caller's own description of its pictures, when it stated one. A caller
-        // that never called `VideoFrame::with_color` sends no element, exactly as
-        // before, and the receiver reads that as the documented default (§2.4).
-        metadata: frame
-            .declared_color()
-            .map(color::metadata)
-            .unwrap_or_default(),
+        // The caller's own description of its pictures and the depth it stated, when it
+        // stated either. A caller that never called `VideoFrame::with_color` or
+        // `VideoFrame::with_bit_depth` sends no element, exactly as before, and the
+        // receiver reads that as the documented defaults (§2.3, §2.4).
+        metadata: color::metadata_for(frame.declared_color(), frame.declared_bit_depth()),
     }
 }
 

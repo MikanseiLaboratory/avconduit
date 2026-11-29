@@ -54,7 +54,8 @@ pub fn split_picture(container: &[u8]) -> Result<(PictureHeader, &[u8]), Conduit
 ///
 /// The conversion uses the colour description the picture's metadata carries, and the
 /// documented Rec. 709, limited-range default when it carries none (`video.md` §2.2,
-/// §2.4).
+/// §2.4). The frame also reports the source depth the metadata stated (§2.3), or the
+/// documented 8-bit default when it stated none.
 ///
 /// # Errors
 ///
@@ -62,8 +63,8 @@ pub fn split_picture(container: &[u8]) -> Result<(PictureHeader, &[u8]), Conduit
 /// [`split_picture`], [`codec::decode`] and [`planes_to_rgba8`].
 pub fn decode_picture(container: &[u8]) -> Result<VideoFrame, ConduitError> {
     let (header, payload) = split_picture(container)?;
-    let declared = crate::wire::color::parse(&header.metadata);
-    let color = declared.unwrap_or_default();
+    let described = crate::wire::color::parse_description(&header.metadata);
+    let color = described.color.unwrap_or_default();
     let (matrix, range) = color.coefficients();
     let picture = codec::decode(
         payload,
@@ -74,10 +75,15 @@ pub fn decode_picture(container: &[u8]) -> Result<VideoFrame, ConduitError> {
     )?;
     let frame = to_rgba(&picture, matrix, range)?;
 
-    // Keep whether the container claimed a description apart from the effective one,
-    // on the same terms as the session receiver.
-    Ok(match declared {
+    // Keep whether the container claimed a description or a depth apart from what they
+    // were read as, on the same terms as the session receiver.
+    let frame = match described.color {
         Some(declared) => frame.with_color(declared),
+        None => frame,
+    };
+
+    Ok(match described.depth {
+        Some(declared) => frame.with_bit_depth(declared),
         None => frame,
     })
 }
@@ -157,7 +163,7 @@ fn view(plane: &Plane) -> PlaneView<'_> {
 mod tests {
     use super::*;
     use crate::wire::{Field, Layout};
-    use avconduit_core::{ColorDescription, ColorMatrixKind};
+    use avconduit_core::{BitDepth, ColorDescription, ColorMatrixKind};
 
     /// Builds the flat 64 × 16 picture documented in `video.md` §3.5: one row of
     /// skipped macroblocks, every sample mid-grey.
@@ -281,6 +287,27 @@ mod tests {
 
         assert_eq!(frame.data().as_ref(), direct.data().as_ref());
         assert_ne!(direct.data().as_ref(), default.data().as_ref());
+    }
+
+    /// The source depth of §2.3 rides in the same document and is reported on the frame
+    /// the container decodes to; a container that states none reports the documented
+    /// 8-bit default without a claim.
+    #[test]
+    fn decodes_a_picture_that_states_its_source_depth() {
+        let container = colour_container(&crate::wire::color::metadata_with_depth(
+            ColorDescription::DEFAULT,
+            Some(BitDepth::Twelve),
+        ));
+        let frame = decode_picture(&container).expect("decode");
+
+        assert_eq!(frame.bit_depth(), BitDepth::Twelve);
+        assert_eq!(frame.declared_bit_depth(), Some(BitDepth::Twelve));
+
+        let plain = colour_container("");
+        let frame = decode_picture(&plain).expect("decode");
+
+        assert_eq!(frame.bit_depth(), BitDepth::Eight);
+        assert_eq!(frame.declared_bit_depth(), None);
     }
 
     #[test]

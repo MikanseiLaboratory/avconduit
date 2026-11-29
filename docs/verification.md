@@ -30,6 +30,10 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | A picture whose description says Rec. 601 is converted with Rec. 601 coefficients, and the same picture with Rec. 709 differs in the direction the coefficients predict | `session::tests::a_rec_601_picture_is_converted_with_rec_601_coefficients`, `color::tests::rec_601_is_converted_with_rec_601_coefficients`, `container::tests::decodes_a_picture_with_the_matrix_its_metadata_names` |
 | A picture with no description sends no colour element and gets the documented Rec. 709, limited-range defaults | `session::tests::a_picture_without_a_description_uses_the_documented_defaults`, `color::tests::the_documented_defaults_are_rec_709_limited` |
 | An unknown or malformed colour description falls back to the documented defaults without failing the picture | `wire::color::tests::an_unknown_value_falls_back_to_its_documented_default`, `wire::color::tests::a_malformed_element_is_read_as_no_description`, `wire::color::tests::malformed_attributes_are_read_as_their_documented_defaults`, `session::receiver::tests::an_unknown_colour_description_falls_back_without_failing_the_picture`, `session::receiver::tests::a_malformed_colour_description_is_read_as_absent` |
+| A source depth a caller states is written into the picture metadata beside the colour description, arrives intact, and is reported on both delivery paths | `session::tests::a_source_depth_arrives_intact_and_is_readable_on_the_other_side`, `container::tests::decodes_a_picture_that_states_its_source_depth`, `tests/facade.rs::the_facade_reports_the_depth_and_colour_the_source_stated` |
+| A picture that states no depth sends the metadata it always sent and reports the documented 8-bit default without a claim | `session::tests::a_picture_without_a_depth_reports_the_documented_eight_bit_default`, `session::tests::a_picture_without_a_description_uses_the_documented_defaults`, `wire::color::tests::a_picture_that_states_no_depth_is_byte_identical_to_the_old_document`, `session::receiver::tests::a_stated_depth_reaches_the_delivered_picture_and_an_absent_one_is_the_default` |
+| An unknown depth falls back to the documented 8-bit default without failing the picture | `wire::color::tests::an_unknown_depth_falls_back_to_the_documented_default`, `wire::color::tests::an_absent_depth_is_the_documented_default_not_a_claim`, `session::receiver::tests::an_unknown_depth_falls_back_without_failing_the_picture`, `depth::tests::an_unknown_depth_is_not_accepted` |
+| The depth uses the documented attribute of the colour companion element, and a depth alone still writes the colour defaults | `wire::color::tests::the_depth_rides_in_the_companion_element_and_comes_back`, `wire::color::tests::a_depth_only_document_writes_the_colour_defaults_too`, `names::tests::the_vocabulary_is_the_documented_one` |
 | The colour metadata uses the documented element and attribute names, and the reader accepts both the wrapped and the direct form | `wire::color::tests::the_metadata_has_the_documented_elements_and_attributes`, `wire::color::tests::reads_a_direct_element_without_the_group` |
 | The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
 | A caller-encoded picture crosses unchanged | `session::tests::loopback_carries_a_compressed_picture` |
@@ -126,13 +130,16 @@ implementations are not redistributable. What is repeatable in this repository i
   row of `scope.md` still has no peer to compare with. It waits for a captured
   container, the reference picture it must decode to, and a measured PSNR floor;
   one directory under `fixtures/captures/` is all it takes.
-- The colour description is verified only between this library's own sender and
-  receiver. No peer has been observed reading our `ndi_color_info`/`x_idn_color`
-  metadata or writing either element into a picture we decode, so the element names follow
-  the documents but not a capture. The transfer function is carried and exposed and has
-  no effect on the conversion, because no tone mapping is implemented; a picture whose
-  samples really are HDR is therefore rendered as if its transfer function were SDR.
-  The source bit depth is not signalled at all.
+- The colour description and the source depth are verified only between this library's
+  own sender and receiver. No peer has been observed reading our
+  `ndi_color_info`/`x_idn_color` metadata or writing either element into a picture we
+  decode, so the element and attribute names follow the documents but not a capture. The
+  transfer function is carried and exposed and has no effect on the conversion, because
+  no tone mapping is implemented; a picture whose samples really are HDR is therefore
+  rendered as if its transfer function were SDR. The depth is likewise carried and
+  exposed as a claim about the source and never changes the bytes: every picture is
+  reconstructed at 8 bits per sample (§2.3), so a 10-bit source still arrives as 8-bit
+  RGBA — a caller learns the depth, not the samples.
 - The extended feature set's trust role: the documents describe it and it is not
   implemented.
 - The monitoring wire is plaintext: §3.12's keyless obfuscation is not applied to the

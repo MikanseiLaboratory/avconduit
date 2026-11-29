@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioCodec, AudioFrame, Codec, ColorDescription, ColorMatrix, ColorMatrixKind, ColorPrimaries,
-    ColorRange, ColorTransfer, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds, MediaSink,
-    MediaSource, Metadata, PictureInfo, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig,
-    ReconnectPolicy, RoutingTarget, SampleFormat, State, StreamQuality, VideoFrame,
+    AudioCodec, AudioFrame, BitDepth, Codec, ColorDescription, ColorMatrix, ColorMatrixKind,
+    ColorPrimaries, ColorRange, ColorTransfer, ConduitError, EncodedAudio, EncodedFrame, Event,
+    Kinds, MediaSink, MediaSource, Metadata, PictureInfo, PixelFormat, PlanarPicture, PlaneView,
+    ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, State, StreamQuality, VideoFrame,
     planes_to_rgba8,
 };
 
@@ -572,6 +572,105 @@ fn a_colour_description_arrives_intact_and_guides_the_conversion() {
     );
 }
 
+/// A depth the caller states rides in the same document as the colour description and
+/// arrives on both delivery paths, without changing the 8-bit bytes this library
+/// delivers (`video.md` §2.3, §2.4).
+#[test]
+fn a_source_depth_arrives_intact_and_is_readable_on_the_other_side() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    let description = ColorDescription {
+        primaries: ColorPrimaries::Bt2020,
+        matrix: ColorMatrixKind::Bt2020,
+        ..ColorDescription::DEFAULT
+    };
+    let base = gradient(64, 32, 50);
+    let sent = base
+        .clone()
+        .with_color(description)
+        .with_bit_depth(BitDepth::Ten);
+
+    send_picture(&sender, &sent);
+
+    let delivered = next_picture(&receiver);
+
+    assert_eq!(delivered.declared_color(), Some(description));
+    assert_eq!(delivered.bit_depth(), BitDepth::Ten);
+    assert_eq!(
+        delivered.declared_bit_depth(),
+        Some(BitDepth::Ten),
+        "the source stated ten bits and the delivered picture must say so"
+    );
+
+    // The depth describes the source; the delivered pixels are still the 8-bit
+    // conversion, with the matrix the description named.
+    assert_eq!(
+        delivered.data().as_ref(),
+        expected_rgba(&base, ColorMatrix::BT2020, ColorRange::Limited).as_slice()
+    );
+
+    let header = receiver
+        .last_picture_header()
+        .expect("the source sent a picture header");
+
+    assert_eq!(
+        header.metadata,
+        crate::wire::color::metadata_with_depth(description, Some(BitDepth::Ten)),
+        "the depth must ride in the metadata document beside the colour description"
+    );
+
+    // The caller-buffer path reports the same claim.
+    send_picture(&sender, &sent);
+
+    let mut buffer = vec![0u8; 64 * 32 * 4];
+    let info = next_into(&receiver, &mut buffer);
+
+    assert_eq!(info.color, description);
+    assert_eq!(info.bit_depth, BitDepth::Ten);
+    assert_eq!(info.declared_bit_depth, Some(BitDepth::Ten));
+}
+
+/// A caller that never states a depth sends exactly the metadata it always sent, and the
+/// receiver reports the documented 8-bit default without pretending the source claimed
+/// it (`video.md` §2.3).
+#[test]
+fn a_picture_without_a_depth_reports_the_documented_eight_bit_default() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    let description = ColorDescription {
+        range: ColorRange::Full,
+        ..ColorDescription::DEFAULT
+    };
+    let frame = gradient(64, 32, 60);
+    let sent = frame.clone().with_color(description);
+
+    send_picture(&sender, &sent);
+
+    let delivered = next_picture(&receiver);
+
+    assert_eq!(delivered.declared_color(), Some(description));
+    assert_eq!(delivered.bit_depth(), BitDepth::Eight);
+    assert_eq!(delivered.declared_bit_depth(), None);
+
+    let header = receiver
+        .last_picture_header()
+        .expect("the source sent a picture header");
+
+    // Byte for byte what the writer produced before the depth was carried at all.
+    assert_eq!(header.metadata, crate::wire::color::metadata(description));
+    assert!(
+        !header.metadata.contains(names::COLOR_BITS),
+        "a caller that says nothing about the depth must not write one: {:?}",
+        header.metadata
+    );
+}
+
 /// The same picture sent twice with different matrices decodes differently, and the
 /// difference is exactly the one the coefficients predict: the receiver uses Rec. 601
 /// coefficients for a picture whose description says Rec. 601, not the Rec. 709 default.
@@ -661,6 +760,12 @@ fn a_picture_without_a_description_uses_the_documented_defaults() {
 
     assert_eq!(delivered.declared_color(), None);
     assert_eq!(delivered.color(), ColorDescription::DEFAULT);
+    assert_eq!(delivered.bit_depth(), BitDepth::Eight);
+    assert_eq!(
+        delivered.declared_bit_depth(),
+        None,
+        "a caller that says nothing must not look like a source that said eight"
+    );
     assert_eq!(
         delivered.data().as_ref(),
         expected_rgba(&frame, ColorMatrix::BT709, ColorRange::Limited).as_slice()

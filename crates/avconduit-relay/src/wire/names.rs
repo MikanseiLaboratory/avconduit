@@ -140,6 +140,10 @@ pub const COLOR_COMPANION: &str = "x_idn_color";
 /// (`video.md` §2.2, §2.4).
 pub const COLOR_RANGE: &str = "range";
 
+/// Attribute of [`COLOR_COMPANION`] naming how many bits per sample the source had
+/// (`video.md` §2.3, §2.4).
+pub const COLOR_BITS: &str = "bits";
+
 // ------------------------------------------------------------ multicast announcement
 
 /// Root element of the multicast announcement (`control.md` §3.7).
@@ -482,6 +486,7 @@ mod tests {
             (COLOR_MATRIX, "matrix"),
             (COLOR_COMPANION, "x_idn_color"),
             (COLOR_RANGE, "range"),
+            (COLOR_BITS, "bits"),
             (MULTICAST_ANNOUNCEMENT, "ndi_multicast_v2"),
             (STREAM, "stream"),
             (TYPE, "type"),

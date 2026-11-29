@@ -362,6 +362,8 @@ fn frame_into(frame: &VideoFrame, out: &mut [u8]) -> Result<PictureInfo, Conduit
         stride,
         pts: frame.pts(),
         color: frame.color(),
+        bit_depth: frame.bit_depth(),
+        declared_bit_depth: frame.declared_bit_depth(),
     })
 }
 

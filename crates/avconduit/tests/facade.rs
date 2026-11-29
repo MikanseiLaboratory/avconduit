@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit::{
-    AudioFrame, ConduitError, Discovery, DiscoveryConfig, Kinds, PictureInfo, PixelFormat,
-    Receiver, ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, Sender, SenderConfig,
-    StreamQuality, Transport, VideoFrame, available_transports,
+    AudioFrame, BitDepth, ColorDescription, ColorMatrixKind, ConduitError, Discovery,
+    DiscoveryConfig, Kinds, PictureInfo, PixelFormat, Receiver, ReceiverConfig, ReconnectPolicy,
+    RoutingTarget, SampleFormat, Sender, SenderConfig, StreamQuality, Transport, VideoFrame,
+    available_transports,
 };
 
 #[test]
@@ -290,6 +291,32 @@ fn the_facade_delivers_pictures_into_a_reused_buffer() {
             "the caller's buffer was replaced between pictures"
         );
     }
+}
+
+/// The facade's caller-buffer path reports the depth and the colour description the
+/// source stated (`video.md` §2.3, §2.4).
+#[cfg(feature = "relay")]
+#[test]
+fn the_facade_reports_the_depth_and_colour_the_source_stated() {
+    let (sender, receiver) = loopback_source();
+
+    let (width, height) = (64, 16);
+    let needed = width as usize * PixelFormat::Rgba8.bytes_per_pixel() * height as usize;
+    let mut buffer = vec![0u8; needed];
+
+    let description = ColorDescription {
+        matrix: ColorMatrixKind::Bt601,
+        ..ColorDescription::DEFAULT
+    };
+    let frame = grey(width, height)
+        .with_color(description)
+        .with_bit_depth(BitDepth::Ten);
+
+    let info = round_trip_into(&sender, &receiver, &frame, &mut buffer);
+
+    assert_eq!(info.color, description);
+    assert_eq!(info.bit_depth, BitDepth::Ten);
+    assert_eq!(info.declared_bit_depth, Some(BitDepth::Ten));
 }
 
 /// The facade exposes the quality request, the source follows it, and the pictures come

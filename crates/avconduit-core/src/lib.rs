@@ -23,6 +23,7 @@ extern crate alloc;
 mod backend;
 mod color;
 mod config;
+mod depth;
 mod error;
 mod event;
 mod frame;
@@ -42,6 +43,7 @@ pub use color::{
     PlanarPicture, PlaneView, planes_to_rgba8, rgba_to_yuv422p10, yuv422p10_to_rgba,
 };
 pub use config::{DiscoveryConfig, ReceiverConfig, ReconnectPolicy, RoutingTarget, SenderConfig};
+pub use depth::BitDepth;
 pub use error::ConduitError;
 pub use event::{Event, Frame, State};
 pub use frame::{
