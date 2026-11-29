@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, Event, MediaSink,
-    MediaSource, Metadata, PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy, SampleFormat,
-    State, StreamQuality, VideoFrame,
+    AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds,
+    MediaSink, MediaSource, Metadata, PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy,
+    SampleFormat, State, StreamQuality, VideoFrame,
 };
 
 use super::receiver::Receiver;
@@ -1556,4 +1556,70 @@ fn a_caller_supplied_stamp_is_what_the_peer_sees() {
     send_picture(&sender, &mid_grey(64, 16).with_pts(stamp));
 
     assert_eq!(next_picture(&receiver).pts(), Some(stamp));
+}
+/// A source that carries audio and nothing else still works.
+#[test]
+fn a_source_may_carry_audio_only() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let receiver = Receiver::connect_with(
+        &sender.local_addr().to_string(),
+        &ReceiverConfig {
+            kinds: Kinds::AUDIO,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    let mut data = Vec::new();
+
+    for frame in 0..48usize {
+        let value = (frame as f32 / 48.0) * 0.5;
+
+        data.extend_from_slice(&value.to_le_bytes());
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+
+    let block = AudioFrame::new(48_000, 2, SampleFormat::F32, data.into()).expect("an audio block");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        match sender.send_audio(&block) {
+            Ok(()) => break,
+            Err(ConduitError::Backpressure) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never accepted the block"
+                );
+
+                std::thread::sleep(POLL);
+            }
+            Err(error) => panic!("the source could not send: {error}"),
+        }
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut received = false;
+
+    while !received {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(!remaining.is_zero(), "no audio arrived without a picture");
+
+        if let Some(Event::Audio(block)) = receiver.recv(remaining.min(POLL)) {
+            assert_eq!(block.samples(), 48);
+            received = true;
+        }
+    }
 }

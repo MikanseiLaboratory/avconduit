@@ -49,6 +49,7 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The quality a receiver asked for survives a reconnect | `session::tests::the_requested_quality_survives_a_reconnect` |
 | A clean end is reported as such | `session::tests::a_closed_source_is_reported_as_a_clean_end` |
 | A published source advertises the groups it was given | `discovery::tests::a_source_advertises_the_groups_it_publishes_into` |
+| A source that carries audio and no video works | `session::tests::a_source_may_carry_audio_only` |
 | A stamp the caller supplies is the stamp the peer sees | `session::tests::a_caller_supplied_stamp_is_what_the_peer_sees` |
 | A subscriber is told when a source appears and leaves | `tests/monitor.rs::a_subscriber_is_told_when_a_source_appears_and_leaves` |
 | A browse for one group lists only the sources in it, and no request lists all of them | `tests/facade.rs::browsing_one_group_lists_only_its_sources_through_a_server` |
@@ -92,6 +93,8 @@ implementations are not redistributable. What is repeatable in this repository i
 
 - Zero-copy send: the claim is code shape. No test counts allocations, and the codec still builds the bytes it encodes; what is gone is the transport copying a finished payload into a staging buffer before writing it.
 
+- What a discovered source says it carries: the TXT record announces the groups but not the stream kinds, so a browser reports the default pair for every source. An audio-only source is therefore reachable by address and by name, but not described as audio-only.
+
 ## Not verified
 
 - Anything about hardware capture: no capture fixtures are committed, so the
@@ -107,6 +110,8 @@ implementations are not redistributable. What is repeatable in this repository i
   for every picture.
 
 - Zero-copy send: the claim is code shape. No test counts allocations, and the codec still builds the bytes it encodes; what is gone is the transport copying a finished payload into a staging buffer before writing it.
+
+- What a discovered source says it carries: the TXT record announces the groups but not the stream kinds, so a browser reports the default pair for every source. An audio-only source is therefore reachable by address and by name, but not described as audio-only.
 
 ## Not verified
 

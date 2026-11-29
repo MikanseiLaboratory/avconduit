@@ -47,8 +47,10 @@ impl BackendFactory for Relay {
         kinds: Kinds,
         config: &SenderConfig,
     ) -> Result<Arc<dyn MediaSink>, ConduitError> {
-        if !kinds.contains(Kinds::VIDEO) {
-            return Err(ConduitError::Unsupported("sources without video"));
+        if kinds.is_empty() {
+            return Err(ConduitError::Invalid(
+                "a source must carry video, audio or both (control.md §3.2)",
+            ));
         }
 
         let interface = config.interface.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
