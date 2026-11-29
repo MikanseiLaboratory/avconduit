@@ -18,19 +18,146 @@ pub enum PixelFormat {
     Bgra8,
     /// 10-bit Y'CbCr 4:2:2, 2 bytes per sample in a 16-bit word, 4 bytes per pixel.
     Yuv422p10,
+    /// 8-bit RGB with a padding byte, in memory order red, green, blue, pad.
+    ///
+    /// Four bytes per pixel. The fourth byte is padding, not alpha: the layout says
+    /// the picture is opaque, so it is ignored and the converted picture is opaque.
+    Rgbx8,
+    /// 8-bit BGR with a padding byte, in memory order blue, green, red, pad.
+    ///
+    /// Four bytes per pixel, otherwise as [`PixelFormat::Rgbx8`].
+    Bgrx8,
+    /// 8-bit packed Y'CbCr 4:2:2: one macro-pixel `U0 Y0 V0 Y1` per two pixels.
+    ///
+    /// Two bytes per pixel. The width must be even, because a macro-pixel always
+    /// describes two pixels.
+    Uyvy8,
+    /// 8-bit packed Y'CbCr 4:2:2 followed by an 8-bit alpha plane.
+    ///
+    /// Three bytes per pixel. The colour plane is [`PixelFormat::Uyvy8`], `stride`
+    /// bytes per row; the alpha plane has one byte per pixel, its rows are `width`
+    /// bytes, and it starts `stride × height` bytes after the colour plane.
+    Uyva8,
+    /// 16-bit semi-planar Y'CbCr 4:2:2: a Y plane, then interleaved U,V pairs.
+    ///
+    /// Four bytes per pixel. Each sample is a little-endian 16-bit word carrying the
+    /// 8-bit code `v` as `v << 8`, the packing `video.md` §2.3 describes; the low
+    /// byte is therefore below the depth a picture is reconstructed at and is
+    /// ignored. Both planes have the same row stride (`2 × width` when tightly
+    /// packed), and the U,V plane starts `stride × height` bytes after the Y plane.
+    /// The width must be even.
+    P216,
+    /// 16-bit semi-planar Y'CbCr 4:2:2 followed by a 16-bit alpha plane.
+    ///
+    /// Six bytes per pixel. The colour planes are [`PixelFormat::P216`]; the alpha
+    /// plane is one 16-bit word per pixel with the same row stride, and it starts
+    /// `2 × stride × height` bytes after the Y plane. The width must be even.
+    Pa16,
 }
 
 impl PixelFormat {
-    /// Bytes occupied by one pixel.
+    /// Bytes a tightly packed frame spends per pixel, with chroma shared by a pair.
+    ///
+    /// A layout whose buffer holds more than one plane (`Uyva8`, `P216`, `Pa16`) reports
+    /// its total over the whole frame; when tightly packed, the colour plane's row is
+    /// `2 × width` bytes and an 8-bit alpha plane's row is `width` bytes.
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
-            Self::Rgba8 | Self::Bgra8 | Self::Yuv422p10 => 4,
+            Self::Rgba8
+            | Self::Bgra8
+            | Self::Yuv422p10
+            | Self::Rgbx8
+            | Self::Bgrx8
+            | Self::P216 => 4,
+            Self::Uyvy8 => 2,
+            Self::Uyva8 => 3,
+            Self::Pa16 => 6,
         }
     }
 
     /// Whether the layout carries an alpha channel.
+    ///
+    /// `RGBX` and `BGRX` say the picture is opaque rather than carrying an alpha
+    /// value, so they report `false` even though their padding byte occupies the
+    /// fourth position.
     pub const fn has_alpha(self) -> bool {
-        matches!(self, Self::Rgba8 | Self::Bgra8)
+        matches!(self, Self::Rgba8 | Self::Bgra8 | Self::Uyva8 | Self::Pa16)
+    }
+
+    /// Whether one chroma sample covers two horizontally adjacent pixels.
+    ///
+    /// The layouts this is true for need an even width; the frame constructors
+    /// refuse an odd one for the packed and 16-bit layouts, and the conversion
+    /// kernels refuse it for the 10-bit one, which has always accepted an odd width
+    /// in a frame.
+    pub(crate) const fn chroma_subsampled(self) -> bool {
+        matches!(
+            self,
+            Self::Yuv422p10 | Self::Uyvy8 | Self::Uyva8 | Self::P216 | Self::Pa16
+        )
+    }
+
+    /// Bytes in one tightly packed row of `plane`, or `None` when there is no such
+    /// plane.
+    ///
+    /// For a row that is a whole number of macro-pixels, this is the length the
+    /// buffer must have before the row may be padded to a stride. A caller that
+    /// pads rows uses this as the minimum stride.
+    pub(crate) fn plane_row_bytes(self, plane: usize, width: u32) -> Option<usize> {
+        let width = width as usize;
+
+        // Two pixels per macro-pixel, rounded up so the arithmetic also works for a
+        // width the conversion will later refuse.
+        let macro_pixels = width.div_ceil(2);
+
+        match self {
+            Self::Rgba8 | Self::Bgra8 | Self::Rgbx8 | Self::Bgrx8 | Self::Yuv422p10 => {
+                if plane != 0 {
+                    return None;
+                }
+
+                width.checked_mul(4)
+            }
+            Self::Uyvy8 => {
+                if plane != 0 {
+                    return None;
+                }
+
+                macro_pixels.checked_mul(4)
+            }
+            Self::Uyva8 => match plane {
+                0 => macro_pixels.checked_mul(4),
+                1 => Some(width),
+                _ => None,
+            },
+            Self::P216 => {
+                if plane > 1 {
+                    return None;
+                }
+
+                width.checked_mul(2)
+            }
+            Self::Pa16 => {
+                if plane > 2 {
+                    return None;
+                }
+
+                width.checked_mul(2)
+            }
+        }
+    }
+
+    /// Bytes a frame of this layout occupies with rows `stride` bytes apart.
+    pub(crate) fn frame_bytes(self, width: u32, height: u32, stride: usize) -> Option<usize> {
+        let height = height as usize;
+        let rows = stride.checked_mul(height)?;
+
+        match self {
+            Self::Uyva8 => rows.checked_add((width as usize).checked_mul(height)?),
+            Self::P216 => rows.checked_mul(2),
+            Self::Pa16 => rows.checked_mul(3),
+            _ => Some(rows),
+        }
     }
 }
 
@@ -40,6 +167,12 @@ impl fmt::Display for PixelFormat {
             Self::Rgba8 => "rgba8",
             Self::Bgra8 => "bgra8",
             Self::Yuv422p10 => "yuv422p10",
+            Self::Rgbx8 => "rgbx8",
+            Self::Bgrx8 => "bgrx8",
+            Self::Uyvy8 => "uyvy8",
+            Self::Uyva8 => "uyva8",
+            Self::P216 => "p216",
+            Self::Pa16 => "pa16",
         })
     }
 }
@@ -73,8 +206,8 @@ impl VideoFrame {
         height: u32,
         data: Arc<[u8]>,
     ) -> Result<Self, ConduitError> {
-        let stride = (width as usize)
-            .checked_mul(format.bytes_per_pixel())
+        let stride = format
+            .plane_row_bytes(0, width)
             .ok_or(ConduitError::Invalid("frame row size overflows"))?;
 
         Self::with_stride(format, width, height, stride, data)
@@ -84,8 +217,9 @@ impl VideoFrame {
     ///
     /// # Errors
     ///
-    /// Returns [`ConduitError::Invalid`] when a dimension is zero, the stride is
-    /// narrower than one row, the buffer is too small, or the size overflows.
+    /// Returns [`ConduitError::Invalid`] when a dimension is zero, a packed or
+    /// 16-bit 4:2:2 layout is given an odd width, the stride is narrower than one
+    /// row, the buffer is too small, or the size overflows.
     pub fn with_stride(
         format: PixelFormat,
         width: u32,
@@ -97,8 +231,23 @@ impl VideoFrame {
             return Err(ConduitError::Invalid("frame has a zero dimension"));
         }
 
-        let row = (width as usize)
-            .checked_mul(format.bytes_per_pixel())
+        // A packed or chroma-subsampled 16-bit row is a whole number of macro-pixels,
+        // each describing two pixels, so a one-pixel-wide picture has no luma for its
+        // missing neighbour and is refused rather than invented. The 10-bit
+        // interleaved layout keeps the behaviour it has always had; its conversion
+        // refuses an odd width when it runs.
+        if matches!(
+            format,
+            PixelFormat::Uyvy8 | PixelFormat::Uyva8 | PixelFormat::P216 | PixelFormat::Pa16
+        ) && !width.is_multiple_of(2)
+        {
+            return Err(ConduitError::Invalid(
+                "a packed or 16-bit 4:2:2 layout needs an even width",
+            ));
+        }
+
+        let row = format
+            .plane_row_bytes(0, width)
             .ok_or(ConduitError::Invalid("frame row size overflows"))?;
 
         if stride < row {
@@ -107,13 +256,13 @@ impl VideoFrame {
             ));
         }
 
-        let needed = stride
-            .checked_mul(height as usize)
+        let needed = format
+            .frame_bytes(width, height, stride)
             .ok_or(ConduitError::Invalid("frame size overflows"))?;
 
         if data.len() < needed {
             return Err(ConduitError::Invalid(
-                "frame buffer is smaller than stride times height",
+                "frame buffer is smaller than its geometry",
             ));
         }
 
@@ -246,10 +395,151 @@ impl VideoFrame {
     }
 
     /// The buffer for one row, without padding.
+    ///
+    /// For a layout with more than one plane this is that row of the first plane: the
+    /// luma samples of `Uyva8`, `P216` and `Pa16`, and the whole packed row of the
+    /// single-plane layouts. The remaining planes begin `stride × height` bytes later
+    /// (twice that for the alpha plane of `Pa16`).
     pub fn row(&self, y: u32) -> &[u8] {
-        let row_bytes = self.width as usize * self.format.bytes_per_pixel();
+        let row_bytes = self
+            .format
+            .plane_row_bytes(0, self.width)
+            .unwrap_or_default();
         let start = y as usize * self.stride;
+
         &self.data[start..start + row_bytes]
+    }
+
+    /// The same picture as tightly packed 8-bit RGBA.
+    ///
+    /// Y′CbCr layouts are converted with the matrix and range the frame carries
+    /// ([`VideoFrame::color`]); a frame that states none is converted with the
+    /// documented Rec. 709, limited-range defaults, exactly as a receiver converts the
+    /// planes it decodes. `RGBX` and `BGRX` are copied and reordered, their padding
+    /// byte ignored; alpha is copied where the layout carries it and set to 255 where
+    /// it does not.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Invalid`] when a dimension is zero, the layout needs an
+    /// even width and the frame has an odd one, or a buffer is smaller than the
+    /// geometry the frame declares. The frame constructors already refuse these, so a
+    /// frame that exists converts.
+    pub fn to_rgba(&self) -> Result<Vec<u8>, ConduitError> {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let row = width
+            .checked_mul(4)
+            .ok_or(ConduitError::Invalid("frame row size overflows"))?;
+        let needed = row
+            .checked_mul(height)
+            .ok_or(ConduitError::Invalid("frame size overflows"))?;
+        let mut rgba = alloc::vec![0u8; needed];
+        let (matrix, range) = self.color().coefficients();
+
+        match self.format {
+            PixelFormat::Rgba8 => {
+                for y in 0..self.height {
+                    rgba[y as usize * row..][..row].copy_from_slice(self.row(y));
+                }
+            }
+            PixelFormat::Bgra8 => {
+                for y in 0..self.height {
+                    let start = y as usize * row;
+                    let source = self.row(y);
+                    let target = &mut rgba[start..start + row];
+
+                    for (pixel, channel) in source
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(target.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        channel.copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                    }
+                }
+            }
+            PixelFormat::Yuv422p10 => {
+                // The 10-bit kernel works on tightly packed rows; a padded frame is
+                // gathered once first.
+                let tight = if self.stride == row {
+                    None
+                } else {
+                    let mut bytes = Vec::with_capacity(needed);
+
+                    for y in 0..self.height {
+                        bytes.extend_from_slice(self.row(y));
+                    }
+
+                    Some(bytes)
+                };
+                let source: &[u8] = match tight {
+                    Some(ref bytes) => bytes,
+                    None => self.data().as_ref(),
+                };
+
+                crate::color::yuv422p10_to_rgba(
+                    source,
+                    &mut rgba,
+                    self.width,
+                    self.height,
+                    matrix,
+                    range,
+                )?;
+            }
+            PixelFormat::Rgbx8 => crate::color::rgbx8_to_rgba(
+                self.data().as_ref(),
+                &mut rgba,
+                self.width,
+                self.height,
+                self.stride,
+            )?,
+            PixelFormat::Bgrx8 => crate::color::bgrx8_to_rgba(
+                self.data().as_ref(),
+                &mut rgba,
+                self.width,
+                self.height,
+                self.stride,
+            )?,
+            PixelFormat::Uyvy8 => crate::color::uyvy8_to_rgba(
+                self.data().as_ref(),
+                &mut rgba,
+                self.width,
+                self.height,
+                self.stride,
+                matrix,
+                range,
+            )?,
+            PixelFormat::Uyva8 => crate::color::uyva8_to_rgba(
+                self.data().as_ref(),
+                &mut rgba,
+                self.width,
+                self.height,
+                self.stride,
+                matrix,
+                range,
+            )?,
+            PixelFormat::P216 => crate::color::p216_to_rgba(
+                self.data().as_ref(),
+                &mut rgba,
+                self.width,
+                self.height,
+                self.stride,
+                matrix,
+                range,
+            )?,
+            PixelFormat::Pa16 => crate::color::pa16_to_rgba(
+                self.data().as_ref(),
+                &mut rgba,
+                self.width,
+                self.height,
+                self.stride,
+                matrix,
+                range,
+            )?,
+        }
+
+        Ok(rgba)
     }
 }
 
@@ -287,7 +577,8 @@ pub struct PictureInfo {
 
     /// Bytes from the start of one row to the start of the next.
     ///
-    /// The rows are packed tightly, so this is [`PictureInfo::width`] times
+    /// The rows are packed tightly, so for `RGBA8` — the only layout this path
+    /// writes — this is [`PictureInfo::width`] times
     /// [`PixelFormat::bytes_per_pixel`]. It is reported rather than assumed so a
     /// caller that reuses one buffer can check what it actually received.
     pub stride: usize,
@@ -706,11 +997,145 @@ mod tests {
     }
 
     #[test]
+    fn a_one_pixel_wide_422_picture_is_refused_with_a_reason() {
+        // A packed or 16-bit 4:2:2 row is whole macro-pixels, each describing two
+        // pixels, so a one-pixel-wide picture has no luma for its missing neighbour.
+        for format in [
+            PixelFormat::Uyvy8,
+            PixelFormat::Uyva8,
+            PixelFormat::P216,
+            PixelFormat::Pa16,
+        ] {
+            let error = VideoFrame::new(format, 1, 1, vec![0u8; 64].into())
+                .expect_err("a one-pixel-wide 4:2:2 picture");
+
+            match error {
+                ConduitError::Invalid(reason) => {
+                    assert!(reason.contains("even width"), "{format}: {reason}");
+                }
+                other => panic!("{format} was refused for the wrong reason: {other:?}"),
+            }
+        }
+
+        // RGBX has no chroma and describes one pixel in four bytes, so a narrow
+        // picture is legal there.
+        assert!(VideoFrame::new(PixelFormat::Rgbx8, 1, 1, vec![0u8; 4].into()).is_ok());
+    }
+
+    #[test]
+    fn the_16_bit_planes_are_counted_before_a_sample_is_read() {
+        // 4 × 2: P216 needs a Y plane and a UV plane of 8 bytes each per row, PA16 a
+        // third plane of the same size, and UYVA an 8-byte colour row plus a 4-byte
+        // alpha row per line.
+        for (format, needed) in [
+            (PixelFormat::P216, 32usize),
+            (PixelFormat::Pa16, 48),
+            (PixelFormat::Uyva8, 24),
+        ] {
+            let frame = VideoFrame::new(format, 4, 2, vec![0u8; needed].into())
+                .expect("exactly enough is enough");
+
+            assert_eq!(frame.stride(), 8, "{format}");
+            assert_eq!(frame.row(0).len(), 8, "{format}");
+
+            let short: Arc<[u8]> = vec![0u8; needed - 1].into();
+
+            assert!(
+                VideoFrame::new(format, 4, 2, short).is_err(),
+                "{format} accepted one byte too few"
+            );
+        }
+    }
+
+    #[test]
     fn accepts_padded_rows() {
         let frame = VideoFrame::with_stride(PixelFormat::Rgba8, 2, 2, 16, vec![0; 32].into())
             .expect("padded frame");
 
         assert_eq!(frame.row(1).len(), 8);
+    }
+
+    #[test]
+    fn padded_planes_keep_their_own_offsets() {
+        // P216 with two bytes of padding per row: the UV plane still begins after
+        // stride × height bytes, not after the tight row length.
+        let frame = VideoFrame::with_stride(PixelFormat::P216, 4, 2, 10, vec![0; 40].into())
+            .expect("padded planes");
+
+        assert_eq!(frame.stride(), 10);
+        assert_eq!(frame.row(1).len(), 8);
+    }
+
+    #[test]
+    fn to_rgba_tightens_padded_rows_and_reorders_the_other_444_layouts() {
+        let pixels = [
+            10u8, 20, 30, 0xFF, 40, 50, 60, 0xFF, 0xEE, 0xEE, 0xEE, 0xEE, 70, 80, 90, 0xFF, 100,
+            110, 120, 0xFF, 0xEE, 0xEE, 0xEE, 0xEE,
+        ];
+        let frame = VideoFrame::with_stride(PixelFormat::Rgba8, 2, 2, 12, pixels.to_vec().into())
+            .expect("a padded frame");
+
+        assert_eq!(
+            frame.to_rgba().expect("convert"),
+            vec![
+                10u8, 20, 30, 0xFF, 40, 50, 60, 0xFF, 70, 80, 90, 0xFF, 100, 110, 120, 0xFF
+            ]
+        );
+
+        let bgrx = VideoFrame::new(
+            PixelFormat::Bgrx8,
+            2,
+            2,
+            vec![
+                30u8, 20, 10, 0xAA, 60, 50, 40, 0xBB, 90, 80, 70, 0xCC, 120, 110, 100, 0xDD,
+            ]
+            .into(),
+        )
+        .expect("a BGRX frame");
+
+        assert_eq!(
+            bgrx.to_rgba().expect("convert"),
+            vec![
+                10u8, 20, 30, 0xFF, 40, 50, 60, 0xFF, 70, 80, 90, 0xFF, 100, 110, 120, 0xFF
+            ]
+        );
+    }
+
+    #[test]
+    fn to_rgba_converts_the_ten_bit_layout_that_has_always_been_accepted() {
+        // A flat colour: 4:2:2's pair-averaged chroma loses nothing, so the round trip
+        // measures the conversion, not the subsampling.
+        let rgba: Vec<u8> = [40u8, 120, 200, 0xFF].repeat(4);
+        let mut yuv = vec![0u8; rgba.len()];
+
+        crate::color::rgba_to_yuv422p10(
+            &rgba,
+            &mut yuv,
+            2,
+            2,
+            crate::color::ColorMatrix::BT709,
+            crate::color::ColorRange::Limited,
+        )
+        .expect("encode the 10-bit layout");
+
+        let frame = VideoFrame::new(PixelFormat::Yuv422p10, 2, 2, yuv.into()).expect("a frame");
+        let back = frame.to_rgba().expect("convert");
+
+        for (original, converted) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(back.as_chunks::<4>().0.iter())
+        {
+            for channel in 0..3 {
+                assert!(
+                    original[channel].abs_diff(converted[channel]) <= 3,
+                    "{original:?} came back as {converted:?}"
+                );
+            }
+
+            assert_eq!(converted[3], 0xFF);
+        }
     }
 
     #[test]

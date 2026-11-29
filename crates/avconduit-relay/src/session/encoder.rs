@@ -1,4 +1,4 @@
-//! Turning an RGBA picture into the payload of a video container.
+//! Turning a caller's picture into the payload of a video container.
 //!
 //! The encoding itself belongs to the codec: `codec::picture_from_rgba` converts
 //! RGBA to the planes one layout needs, and `codec::encode` writes the new-format
@@ -6,6 +6,10 @@
 //! sender has to be generic over *how* a picture becomes a payload — the encoder
 //! lives in the codec crate area and is still being extended there, and a test can
 //! substitute its own implementation without a socket or a codec.
+//!
+//! A caller's frame does not have to be RGBA: [`ShqEncoder`] reads every input layout
+//! `VideoFrame::to_rgba` converts, so a capture API's packed, 16-bit or BGRA buffer
+//! reaches the codec as the picture it holds.
 //!
 //! [`ShqEncoder`] is the implementation the session uses: SHQ2, quality 98, which
 //! is the layout and quality of the worked examples in `video.md` §3.4 and §3.5.
@@ -54,7 +58,7 @@ pub struct EncodedPicture {
 ///
 /// Implementations must be usable from the sending thread, hence `Send + Sync`.
 pub trait PictureEncoder: Send + Sync {
-    /// Encodes one RGBA frame.
+    /// Encodes one frame.
     ///
     /// # Errors
     ///
@@ -68,9 +72,12 @@ pub trait PictureEncoder: Send + Sync {
     /// The default implementation halves the geometry for
     /// [`StreamQuality::Reduced`] with a 2 × 2 box average and then calls [`encode`],
     /// so a substituted encoder still follows a receiver's request at least in size.
-    /// It handles RGBA frames only. An implementation with a quality knob of its own
-    /// should override this so that the reduced stream is also encoded at a lower
-    /// quality than the full one, which is what [`ShqEncoder`] does.
+    /// It reads the frame as tightly packed RGBA through
+    /// [`VideoFrame::to_rgba`](avconduit_core::VideoFrame::to_rgba), so every input
+    /// layout the core converts has a reduced stream too. An implementation with a
+    /// quality knob of its own should override this so that the reduced stream is also
+    /// encoded at a lower quality than the full one, which is what [`ShqEncoder`]
+    /// does.
     ///
     /// [`encode`]: PictureEncoder::encode
     ///
@@ -100,21 +107,20 @@ pub trait PictureEncoder: Send + Sync {
     }
 }
 
-/// Averages each 2 × 2 block of an RGBA frame into one pixel, halving both sides.
+/// Averages each 2 × 2 block of a frame into one RGBA pixel, halving both sides.
 ///
 /// This is the size half of the reduced stream: `width / 2` × `height / 2` pixels, each
 /// the rounded average of the four source pixels at its position. A trailing row or
-/// column is outside the reduced picture when a dimension is odd.
+/// column is outside the reduced picture when a dimension is odd. The frame is read as
+/// tightly packed RGBA whatever layout it arrived in, so the reduced stream follows a
+/// receiver's request for every input layout.
 ///
 /// # Errors
 ///
-/// Returns [`ConduitError::Unsupported`] for a frame that is not RGBA, and
-/// [`ConduitError::Invalid`] when the reduced size would be zero.
+/// Returns [`ConduitError::Invalid`] when the reduced size would be zero, or when the
+/// frame's own layout and geometry cannot be converted (which the frame constructor
+/// already refuses).
 fn reduced_rgba(frame: &VideoFrame) -> Result<(u32, u32, Vec<u8>), ConduitError> {
-    if frame.format() != PixelFormat::Rgba8 {
-        return Err(ConduitError::Unsupported("non-RGBA frames"));
-    }
-
     let (width, height) = StreamQuality::Reduced.size_for(frame.width(), frame.height());
 
     if width == 0 || height == 0 {
@@ -123,11 +129,13 @@ fn reduced_rgba(frame: &VideoFrame) -> Result<(u32, u32, Vec<u8>), ConduitError>
         ));
     }
 
+    let tight = tight_rgba(frame)?;
+    let source_row = frame.width() as usize * 4;
     let mut reduced = vec![0u8; width as usize * height as usize * 4];
 
     for y in 0..height {
-        let top = frame.row(2 * y);
-        let bottom = frame.row(2 * y + 1);
+        let top = &tight[2 * y as usize * source_row..];
+        let bottom = &tight[(2 * y as usize + 1) * source_row..];
 
         for x in 0..width {
             let left = 2 * x as usize * 4;
@@ -148,7 +156,7 @@ fn reduced_rgba(frame: &VideoFrame) -> Result<(u32, u32, Vec<u8>), ConduitError>
     Ok((width, height, reduced))
 }
 
-/// Encodes RGBA frames with the intra codec's own `codec::encode`.
+/// Encodes frames with the intra codec's own `codec::encode`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShqEncoder;
 
@@ -168,32 +176,36 @@ impl ShqEncoder {
             payload,
         })
     }
+}
 
-    /// Reads a caller's frame as tightly packed RGBA, copying padded rows once.
-    fn tight_rgba<'a>(frame: &'a VideoFrame) -> Result<Cow<'a, [u8]>, ConduitError> {
-        if frame.format() != PixelFormat::Rgba8 {
-            return Err(ConduitError::Unsupported("non-RGBA frames"));
+/// Reads a caller's frame as tightly packed RGBA.
+///
+/// `RGBA8` with tight rows is borrowed; any other supported input layout is converted
+/// once into an owned buffer with the matrix and range the frame carries. A padded
+/// `RGBA8` frame is copied once.
+fn tight_rgba(frame: &VideoFrame) -> Result<Cow<'_, [u8]>, ConduitError> {
+    let width = frame.width();
+    let height = frame.height();
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or(ConduitError::Invalid("picture row size overflows"))?;
+
+    if frame.format() != PixelFormat::Rgba8 {
+        return Ok(Cow::Owned(frame.to_rgba()?));
+    }
+
+    // A `VideoFrame::new` frame is already tight and is borrowed; one whose rows
+    // are padded is copied once.
+    if frame.stride() == row_bytes {
+        Ok(Cow::Borrowed(frame.data().as_ref()))
+    } else {
+        let mut tight = Vec::with_capacity(row_bytes.saturating_mul(height as usize));
+
+        for row in 0..height {
+            tight.extend_from_slice(frame.row(row));
         }
 
-        let width = frame.width();
-        let height = frame.height();
-        let row_bytes = (width as usize)
-            .checked_mul(4)
-            .ok_or(ConduitError::Invalid("picture row size overflows"))?;
-
-        // A `VideoFrame::new` frame is already tight and is borrowed; one whose rows
-        // are padded is copied once.
-        if frame.stride() == row_bytes {
-            Ok(Cow::Borrowed(frame.data().as_ref()))
-        } else {
-            let mut tight = Vec::with_capacity(row_bytes.saturating_mul(height as usize));
-
-            for row in 0..height {
-                tight.extend_from_slice(frame.row(row));
-            }
-
-            Ok(Cow::Owned(tight))
-        }
+        Ok(Cow::Owned(tight))
     }
 }
 
@@ -201,7 +213,7 @@ impl PictureEncoder for ShqEncoder {
     fn encode(&self, frame: &VideoFrame) -> Result<EncodedPicture, ConduitError> {
         let width = frame.width();
         let height = frame.height();
-        let rgba = Self::tight_rgba(frame)?;
+        let rgba = tight_rgba(frame)?;
 
         Self::encode_rgba(width, height, rgba.as_ref(), ENCODED_QUALITY)
     }
@@ -344,13 +356,91 @@ mod tests {
     }
 
     #[test]
-    fn rejects_frames_that_are_not_rgba() {
-        let pixels: Arc<[u8]> = vec![0u8; 64 * 4 * 16].into();
-        let frame = VideoFrame::new(PixelFormat::Bgra8, 64, 16, pixels).expect("well formed frame");
+    fn a_reduced_picture_from_a_packed_layout_is_the_reduced_rgba_picture() {
+        // RGBX keeps every channel exactly, so the box average of the packed frame and
+        // of the same picture in RGBA must produce the same payload at the same
+        // quality.
+        let width = 16;
+        let height = 8;
+        let rgba: Vec<u8> = (0..width * height)
+            .flat_map(|pixel| {
+                let x = pixel % width;
+                let y = pixel / width;
 
-        assert!(matches!(
-            ShqEncoder.encode(&frame),
-            Err(ConduitError::Unsupported(_))
-        ));
+                [(x * 12) as u8, (y * 20) as u8, ((x + y) * 6) as u8, 0xFF]
+            })
+            .collect();
+
+        let reference = VideoFrame::new(
+            PixelFormat::Rgba8,
+            width,
+            height,
+            Arc::from(rgba.clone().into_boxed_slice()),
+        )
+        .expect("an RGBA frame");
+        let packed = VideoFrame::new(
+            PixelFormat::Rgbx8,
+            width,
+            height,
+            Arc::from(rgba.into_boxed_slice()),
+        )
+        .expect("an RGBX frame");
+
+        assert_eq!(
+            ShqEncoder
+                .encode_stream(&reference, StreamQuality::Reduced)
+                .expect("RGBA reduced"),
+            ShqEncoder
+                .encode_stream(&packed, StreamQuality::Reduced)
+                .expect("RGBX reduced")
+        );
+    }
+
+    #[test]
+    fn converts_a_bgra_frame_to_the_same_picture_as_its_rgba_equivalent() {
+        // The source no longer refuses a layout it can convert: BGRA is the same
+        // picture with red and blue exchanged, and the payload must be identical to
+        // the one the same picture in RGBA produces.
+        let width = 16;
+        let height = 4;
+        let rgba: Vec<u8> = (0..width * height)
+            .flat_map(|pixel| {
+                let x = pixel % width;
+                let y = pixel / width;
+
+                [
+                    (x * 16) as u8,
+                    (y * 60) as u8,
+                    ((x + y) * 8) as u8,
+                    (pixel * 3) as u8,
+                ]
+            })
+            .collect();
+        let bgra: Vec<u8> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+            .collect();
+
+        let rgba = VideoFrame::new(
+            PixelFormat::Rgba8,
+            width,
+            height,
+            Arc::from(rgba.into_boxed_slice()),
+        )
+        .expect("an RGBA frame");
+        let bgra = VideoFrame::new(
+            PixelFormat::Bgra8,
+            width,
+            height,
+            Arc::from(bgra.into_boxed_slice()),
+        )
+        .expect("a BGRA frame");
+
+        assert_eq!(
+            ShqEncoder.encode(&rgba).expect("RGBA"),
+            ShqEncoder.encode(&bgra).expect("BGRA")
+        );
     }
 }

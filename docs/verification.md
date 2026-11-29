@@ -35,6 +35,13 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | An unknown depth falls back to the documented 8-bit default without failing the picture | `wire::color::tests::an_unknown_depth_falls_back_to_the_documented_default`, `wire::color::tests::an_absent_depth_is_the_documented_default_not_a_claim`, `session::receiver::tests::an_unknown_depth_falls_back_without_failing_the_picture`, `depth::tests::an_unknown_depth_is_not_accepted` |
 | The depth uses the documented attribute of the colour companion element, and a depth alone still writes the colour defaults | `wire::color::tests::the_depth_rides_in_the_companion_element_and_comes_back`, `wire::color::tests::a_depth_only_document_writes_the_colour_defaults_too`, `names::tests::the_vocabulary_is_the_documented_one` |
 | The colour metadata uses the documented element and attribute names, and the reader accepts both the wrapped and the direct form | `wire::color::tests::the_metadata_has_the_documented_elements_and_attributes`, `wire::color::tests::reads_a_direct_element_without_the_group` |
+| A picture in any accepted input layout reaches the codec as the same picture as an equivalent RGBA frame | `session::tests::rgbx_reaches_the_codec_as_the_rgba_picture`, `session::tests::bgrx_reaches_the_codec_as_the_rgba_picture`, `session::tests::uyvy_reaches_the_codec_as_the_rgba_picture`, `session::tests::uyva_reaches_the_codec_as_the_rgba_picture`, `session::tests::p216_reaches_the_codec_as_the_rgba_picture`, `session::tests::pa16_reaches_the_codec_as_the_rgba_picture` (each sends the pattern as RGBA and in the layout over one loopback session; RGBX/BGRX are byte-identical, the four Y′CbCr layouts agree within a tolerance of 8, against a measured worst of 2) |
+| The memory order, the padding byte and the chroma pairing of each new layout are pinned by exact bytes, not by a round trip | `color::layout_tests::rgbx_copies_the_channels_and_ignores_the_padding_byte`, `color::layout_tests::bgrx_swaps_red_and_blue_and_ignores_the_padding_byte`, `color::layout_tests::uyvy_pins_the_macro_pixel_order_and_the_chroma_pairing`, `color::layout_tests::uyva_copies_the_alpha_plane_through`, `color::layout_tests::p216_reads_the_high_byte_of_each_sixteen_bit_sample`, `color::layout_tests::pa16_copies_the_sixteen_bit_alpha_plane_through` |
+| A packed 4:2:2 conversion produces exactly what the planar decoder produces from the same codes | `color::layout_tests::the_packed_conversion_matches_the_planar_decoder` |
+| The 16-bit layouts are counted as two bytes per sample and four bytes per pixel (six with alpha) before a sample is read, and a packed or 16-bit 4:2:2 frame one pixel wide is refused with the reason | `frame::tests::the_16_bit_planes_are_counted_before_a_sample_is_read`, `frame::tests::a_one_pixel_wide_422_picture_is_refused_with_a_reason`, `session::tests::a_one_pixel_wide_422_frame_is_refused_by_the_sender`, `color::layout_tests::sizes_and_widths_are_checked_before_any_indexing`, `color::layout_tests::the_smallest_422_picture_converts` |
+| A padded frame is read row by row, and a padded multi-plane frame keeps each plane at `stride × height` | `frame::tests::to_rgba_tightens_padded_rows_and_reorders_the_other_444_layouts`, `frame::tests::padded_planes_keep_their_own_offsets`, `color::layout_tests::padded_rows_are_accepted` |
+| The reduced stream also follows a non-RGBA input layout, at the same payload as the RGBA picture when the conversion is exact | `session::encoder::tests::a_reduced_picture_from_a_packed_layout_is_the_reduced_rgba_picture` |
+| The 10-bit 4:2:2 layout the core already converted is reachable through the sender | `frame::tests::to_rgba_converts_the_ten_bit_layout_that_has_always_been_accepted` |
 | The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
 | A caller-encoded picture crosses unchanged | `session::tests::loopback_carries_a_compressed_picture` |
 | A received compressed picture is relayed without decoding | `tests/forward.rs::a_compressed_picture_crosses_a_relay_unchanged` |
@@ -148,6 +155,16 @@ implementations are not redistributable. What is repeatable in this repository i
   exposed as a claim about the source and never changes the bytes: every picture is
   reconstructed at 8 bits per sample (§2.3), so a 10-bit source still arrives as 8-bit
   RGBA — a caller learns the depth, not the samples.
+- The packed, RGBX/BGRX and 16-bit input layouts are verified against synthetic buffers
+  built from the same Y′CbCr codes the codec's own RGB conversion derives, never against
+  a capture API. In particular the 16-bit `P216`/`PA16` samples are read at their 8-bit
+  code, the high byte of `v << 8` (§2.3): precision below the eight bits this library
+  reconstructs at is not retained, and a buffer that is not MSB-aligned 8-bit content is
+  outside what these tests cover. The 16-bit word is read little-endian, the byte order
+  the existing 10-bit kernel and the wire use; `video.md` states the `v << 8` scaling but
+  not the byte order, so that choice is unconfirmed against a capture. The alpha plane
+  of `UYVA` is read with `width` bytes per row, the tight layout; a capture API that pads
+  that plane to the colour stride is not exercised.
 - The extended feature set's trust role is **authentication**, and it is not
   implemented. It is a different layer from the §3.12 obfuscation: the obfuscation is
   implemented (the known vector and the discovery tests above pin it), but it only

@@ -1,10 +1,11 @@
-//! Colour conversion between 8-bit RGBA and 10-bit 4:2:2.
+//! Colour conversion between the picture layouts a caller hands over and 8-bit RGBA.
 //!
 //! The kernels here are the reference implementation: plain, safe Rust that
 //! every vector path must match. They are written to be easy to verify against
 //! a capture, not to be the last word on speed.
 
 use crate::error::ConduitError;
+use crate::frame::PixelFormat;
 
 /// The primaries a picture's samples are defined in (`video.md` §2.4).
 ///
@@ -427,6 +428,383 @@ fn rgba_at(bytes: &[u8], at: usize) -> (f32, f32, f32) {
         f32::from(bytes[at + 1]) / 255.0,
         f32::from(bytes[at + 2]) / 255.0,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Packed, 16-bit and 4:4:4 input layouts
+//
+// A capture API often hands over the picture in one of these layouts already, so
+// the sender should not have to convert it first. Each kernel below produces the
+// same 8-bit RGBA the planar decoder produces from the same samples, using the
+// protocol's fixed-point arithmetic (`video.md` §6.6), so a packed picture and an
+// equivalent planar one reach the codec as the same bytes.
+// ---------------------------------------------------------------------------
+
+/// Converts 8-bit `RGBX` to 8-bit RGBA.
+///
+/// The fourth byte of each pixel is padding, not alpha: it is ignored and the
+/// resulting picture is opaque.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] when a dimension is zero, the stride is narrower
+/// than one row, or either buffer is too small.
+pub fn rgbx8_to_rgba(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<(), ConduitError> {
+    let (width, height) = validate_frame(PixelFormat::Rgbx8, src, dst, width, height, stride)?;
+    let row_bytes = width * 4;
+
+    for row in 0..height {
+        let start = row * stride;
+        let source = &src[start..start + row_bytes];
+        let target = &mut dst[row * row_bytes..][..row_bytes];
+
+        for (pixel, channel) in source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(target.as_chunks_mut::<4>().0.iter_mut())
+        {
+            channel.copy_from_slice(&[pixel[0], pixel[1], pixel[2], 0xFF]);
+        }
+    }
+
+    Ok(())
+}
+
+/// Converts 8-bit `BGRX` to 8-bit RGBA.
+///
+/// The fourth byte of each pixel is padding, not alpha: it is ignored and the
+/// resulting picture is opaque.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] when a dimension is zero, the stride is narrower
+/// than one row, or either buffer is too small.
+pub fn bgrx8_to_rgba(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<(), ConduitError> {
+    let (width, height) = validate_frame(PixelFormat::Bgrx8, src, dst, width, height, stride)?;
+    let row_bytes = width * 4;
+
+    for row in 0..height {
+        let start = row * stride;
+        let source = &src[start..start + row_bytes];
+        let target = &mut dst[row * row_bytes..][..row_bytes];
+
+        for (pixel, channel) in source
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(target.as_chunks_mut::<4>().0.iter_mut())
+        {
+            channel.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 0xFF]);
+        }
+    }
+
+    Ok(())
+}
+
+/// Converts 8-bit packed `UYVY` 4:2:2 to 8-bit RGBA.
+///
+/// One macro-pixel per two pixels, in memory order `U0 Y0 V0 Y1`, and its two chroma
+/// samples apply to both pixels of the pair. The chroma is not interpolated: each
+/// pair shares the U and V it was given, which is the siting the documents call
+/// `pair-average` (`video.md` §2.2).
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] when a dimension is zero, the width is odd (a
+/// macro-pixel describes two pixels), the stride is narrower than one row, or either
+/// buffer is too small.
+pub fn uyvy8_to_rgba(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    matrix: ColorMatrix,
+    range: ColorRange,
+) -> Result<(), ConduitError> {
+    let (width, height) = validate_frame(PixelFormat::Uyvy8, src, dst, width, height, stride)?;
+    let coefficients = coefficients(matrix, range);
+    let row_bytes = width * 2;
+
+    for row in 0..height {
+        let start = row * stride;
+        let source = &src[start..start + row_bytes];
+        let target = &mut dst[row * width * 4..][..width * 4];
+
+        for (pair, macro_pixel) in source.as_chunks::<4>().0.iter().enumerate() {
+            let cb = i64::from(macro_pixel[0]) - 128;
+            let cr = i64::from(macro_pixel[2]) - 128;
+
+            for (offset, luma) in [(0, macro_pixel[1]), (4, macro_pixel[3])] {
+                let (red, green, blue) = yuv_to_rgb(i64::from(luma), cb, cr, &coefficients);
+                let at = pair * 8 + offset;
+
+                target[at] = red;
+                target[at + 1] = green;
+                target[at + 2] = blue;
+                target[at + 3] = 0xFF;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Converts 8-bit packed `UYVA` 4:2:2:4 to 8-bit RGBA.
+///
+/// The colour plane is [`uyvy8_to_rgba`]'s; the alpha plane follows it at
+/// `stride × height` bytes, with one byte per pixel and `width` bytes per row. Alpha
+/// is full range and is copied straight through.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] when a dimension is zero, the width is odd, the
+/// stride is narrower than one row, or either buffer is too small for both planes.
+pub fn uyva8_to_rgba(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    matrix: ColorMatrix,
+    range: ColorRange,
+) -> Result<(), ConduitError> {
+    let (width, height) = validate_frame(PixelFormat::Uyva8, src, dst, width, height, stride)?;
+    let coefficients = coefficients(matrix, range);
+    let row_bytes = width * 2;
+    let colour_plane = stride
+        .checked_mul(height)
+        .ok_or(ConduitError::Invalid("picture size overflows"))?;
+    let alpha_plane = &src[colour_plane..];
+
+    for row in 0..height {
+        let start = row * stride;
+        let source = &src[start..start + row_bytes];
+        let alpha = &alpha_plane[row * width..][..width];
+        let target = &mut dst[row * width * 4..][..width * 4];
+
+        for (pair, macro_pixel) in source.as_chunks::<4>().0.iter().enumerate() {
+            let cb = i64::from(macro_pixel[0]) - 128;
+            let cr = i64::from(macro_pixel[2]) - 128;
+            let pair_start = pair * 2;
+
+            for (offset, (luma, opacity)) in [
+                (0, (macro_pixel[1], alpha[pair_start])),
+                (4, (macro_pixel[3], alpha[pair_start + 1])),
+            ] {
+                let (red, green, blue) = yuv_to_rgb(i64::from(luma), cb, cr, &coefficients);
+                let at = pair * 8 + offset;
+
+                target[at] = red;
+                target[at + 1] = green;
+                target[at + 2] = blue;
+                target[at + 3] = opacity;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Converts 16-bit semi-planar `P216` 4:2:2 to 8-bit RGBA.
+///
+/// The buffer holds a Y plane and then a plane of interleaved U,V pairs, both with the
+/// same row stride. Each sample is a little-endian 16-bit word carrying the 8-bit code
+/// `v` as `v << 8` (`video.md` §2.3), so the high byte is the code and the low byte is
+/// below the depth this library reconstructs at; it is ignored.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] when a dimension is zero, the width is odd, the
+/// stride is narrower than one row, or either buffer is too small for both planes.
+pub fn p216_to_rgba(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    matrix: ColorMatrix,
+    range: ColorRange,
+) -> Result<(), ConduitError> {
+    let (width, height) = validate_frame(PixelFormat::P216, src, dst, width, height, stride)?;
+    let coefficients = coefficients(matrix, range);
+    let row_bytes = width * 2;
+    let planes = stride
+        .checked_mul(height)
+        .ok_or(ConduitError::Invalid("picture size overflows"))?;
+    let (luma_plane, chroma_plane) = src.split_at(planes);
+
+    for row in 0..height {
+        let start = row * stride;
+        let luma = &luma_plane[start..start + row_bytes];
+        let chroma = &chroma_plane[start..start + row_bytes];
+        let target = &mut dst[row * width * 4..][..width * 4];
+
+        for pair in 0..width / 2 {
+            let y0 = read16_high(luma, pair * 4);
+            let y1 = read16_high(luma, pair * 4 + 2);
+            let cb = i64::from(read16_high(chroma, pair * 4)) - 128;
+            let cr = i64::from(read16_high(chroma, pair * 4 + 2)) - 128;
+
+            for (offset, luma) in [(0, y0), (4, y1)] {
+                let (red, green, blue) = yuv_to_rgb(i64::from(luma), cb, cr, &coefficients);
+                let at = pair * 8 + offset;
+
+                target[at] = red;
+                target[at + 1] = green;
+                target[at + 2] = blue;
+                target[at + 3] = 0xFF;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Converts 16-bit semi-planar `PA16` 4:2:2:4 to 8-bit RGBA.
+///
+/// The colour planes are [`p216_to_rgba`]'s; the alpha plane follows them at
+/// `2 × stride × height` bytes, one 16-bit word per pixel with the same row stride.
+/// Alpha is full range at its own depth, and its high byte is the 8-bit value.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] when a dimension is zero, the width is odd, the
+/// stride is narrower than one row, or either buffer is too small for all three
+/// planes.
+pub fn pa16_to_rgba(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    matrix: ColorMatrix,
+    range: ColorRange,
+) -> Result<(), ConduitError> {
+    let (width, height) = validate_frame(PixelFormat::Pa16, src, dst, width, height, stride)?;
+    let coefficients = coefficients(matrix, range);
+    let row_bytes = width * 2;
+    let planes = stride
+        .checked_mul(height)
+        .ok_or(ConduitError::Invalid("picture size overflows"))?;
+    let colour_bytes = planes
+        .checked_mul(2)
+        .ok_or(ConduitError::Invalid("picture size overflows"))?;
+    let (colour, alpha_plane) = src.split_at(colour_bytes);
+    let (luma_plane, chroma_plane) = colour.split_at(planes);
+
+    for row in 0..height {
+        let start = row * stride;
+        let luma = &luma_plane[start..start + row_bytes];
+        let chroma = &chroma_plane[start..start + row_bytes];
+        let alpha = &alpha_plane[start..start + row_bytes];
+        let target = &mut dst[row * width * 4..][..width * 4];
+
+        for pair in 0..width / 2 {
+            let cb = i64::from(read16_high(chroma, pair * 4)) - 128;
+            let cr = i64::from(read16_high(chroma, pair * 4 + 2)) - 128;
+
+            for (offset, pixel) in [(0, pair * 2), (4, pair * 2 + 1)] {
+                let luma_sample = read16_high(luma, pixel * 2);
+                let opacity = read16_high(alpha, pixel * 2);
+                let (red, green, blue) = yuv_to_rgb(i64::from(luma_sample), cb, cr, &coefficients);
+                let at = pair * 8 + offset;
+
+                target[at] = red;
+                target[at + 1] = green;
+                target[at + 2] = blue;
+                target[at + 3] = opacity;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads the 8-bit code out of a little-endian 16-bit sample.
+///
+/// `video.md` §2.3 carries an 8-bit value `v` as `v << 8`, so the high byte is the
+/// code and the low byte is precision below the depth a picture is reconstructed at.
+#[inline]
+fn read16_high(bytes: &[u8], at: usize) -> u8 {
+    (u16::from_le_bytes([bytes[at], bytes[at + 1]]) >> 8) as u8
+}
+
+/// One luma and one chroma pair, through the protocol's fixed-point coefficients.
+#[inline]
+fn yuv_to_rgb(luma: i64, cb: i64, cr: i64, coefficients: &Coefficients) -> (u8, u8, u8) {
+    let yv = (luma - i64::from(coefficients.yo)) * coefficients.ky;
+
+    (
+        clamp_channel(yv + coefficients.kcr_r * cr),
+        clamp_channel(yv + coefficients.kcb_g * cb + coefficients.kcr_g * cr),
+        clamp_channel(yv + coefficients.kcb_b * cb),
+    )
+}
+
+/// Validates a frame against its geometry and the output buffer.
+///
+/// The stride and the buffer sizes are checked before any sample is read, so a short
+/// buffer is refused rather than indexed past.
+fn validate_frame(
+    format: PixelFormat,
+    src: &[u8],
+    dst: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<(usize, usize), ConduitError> {
+    if width == 0 || height == 0 {
+        return Err(ConduitError::Invalid("picture has a zero dimension"));
+    }
+
+    if format.chroma_subsampled() && !width.is_multiple_of(2) {
+        return Err(ConduitError::Invalid("4:2:2 needs an even width"));
+    }
+
+    let row = format
+        .plane_row_bytes(0, width)
+        .ok_or(ConduitError::Invalid("picture row size overflows"))?;
+
+    if stride < row {
+        return Err(ConduitError::Invalid(
+            "frame stride is narrower than one row",
+        ));
+    }
+
+    let needed_src = format
+        .frame_bytes(width, height, stride)
+        .ok_or(ConduitError::Invalid("picture size overflows"))?;
+
+    if src.len() < needed_src {
+        return Err(ConduitError::Invalid("picture buffer is too small"));
+    }
+
+    let width = width as usize;
+    let height = height as usize;
+    let needed_dst = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(ConduitError::Invalid("picture size overflows"))?;
+
+    if dst.len() < needed_dst {
+        return Err(ConduitError::Invalid("output buffer is too small"));
+    }
+
+    Ok((width, height))
 }
 
 fn validate(
@@ -1376,5 +1754,435 @@ mod planar_tests {
                 }
             }
         }
+    }
+}
+
+/// The layouts a capture API hands over, checked against bytes written here by hand.
+///
+/// Each test pins the memory order and the chroma pairing with a literal expected
+/// picture, so a swap or a one-sample chroma shift fails on the exact bytes rather than
+/// hiding inside a round trip.
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// The four RGBA bytes of a pixel, for comparing a flat slice in readable rows.
+    fn pixels(rgba: &[u8]) -> Vec<[u8; 4]> {
+        rgba.as_chunks::<4>().0.to_vec()
+    }
+
+    #[test]
+    fn rgbx_copies_the_channels_and_ignores_the_padding_byte() {
+        // 2 × 2, rows tightly packed: R G B X with a different X everywhere.
+        let src = [
+            10, 20, 30, 0xAA, 40, 50, 60, 0xBB, 70, 80, 90, 0xCC, 100, 110, 120, 0xDD,
+        ];
+        let mut dst = [0u8; 2 * 2 * 4];
+
+        rgbx8_to_rgba(&src, &mut dst, 2, 2, 8).expect("convert");
+
+        assert_eq!(
+            pixels(&dst),
+            vec![
+                [10, 20, 30, 0xFF],
+                [40, 50, 60, 0xFF],
+                [70, 80, 90, 0xFF],
+                [100, 110, 120, 0xFF],
+            ]
+        );
+    }
+
+    #[test]
+    fn bgrx_swaps_red_and_blue_and_ignores_the_padding_byte() {
+        // The same picture with blue first: B G R X.
+        let src = [
+            30, 20, 10, 0xAA, 60, 50, 40, 0xBB, 90, 80, 70, 0xCC, 120, 110, 100, 0xDD,
+        ];
+        let mut dst = [0u8; 2 * 2 * 4];
+
+        bgrx8_to_rgba(&src, &mut dst, 2, 2, 8).expect("convert");
+
+        assert_eq!(
+            pixels(&dst),
+            vec![
+                [10, 20, 30, 0xFF],
+                [40, 50, 60, 0xFF],
+                [70, 80, 90, 0xFF],
+                [100, 110, 120, 0xFF],
+            ]
+        );
+    }
+
+    /// The picture the two Y′CbCr layouts of this module must agree on.
+    ///
+    /// Row 0 pairs `(U, Y0, V, Y1)` = `(90, 126, 128, 170)` and `(128, 200, 160, 76)`;
+    /// row 1 pairs `(128, 16, 128, 235)` and `(160, 100, 90, 140)`. The second pair of
+    /// each row is deliberately off-neutral so a chroma swap or a one-pixel shift
+    /// changes the bytes.
+    const YUV_ROWS: [[[u8; 4]; 2]; 2] = [
+        [[90, 126, 128, 170], [128, 200, 160, 76]],
+        [[128, 16, 128, 235], [160, 100, 90, 140]],
+    ];
+
+    /// The exact RGBA those codes must become with Rec. 709, limited range.
+    ///
+    /// Computed from the protocol's fixed-point form (`video.md` §6.6): the luma of
+    /// each pixel with the one chroma pair that covers it. Black and white in row 1
+    /// pin the limited-range end points, `16 → 0` and `235 → 255`.
+    const YUV_RGBA: [[u8; 4]; 8] = [
+        [128, 136, 48, 0xFF],
+        [179, 187, 99, 0xFF],
+        [255, 197, 214, 0xFF],
+        [127, 53, 70, 0xFF],
+        [0, 0, 0, 0xFF],
+        [255, 255, 255, 0xFF],
+        [30, 111, 165, 0xFF],
+        [76, 158, 212, 0xFF],
+    ];
+
+    #[test]
+    fn uyvy_pins_the_macro_pixel_order_and_the_chroma_pairing() {
+        let mut src = Vec::new();
+
+        for row in YUV_ROWS {
+            for macro_pixel in row {
+                src.extend_from_slice(&macro_pixel);
+            }
+        }
+
+        let mut dst = [0u8; 4 * 2 * 4];
+
+        uyvy8_to_rgba(
+            &src,
+            &mut dst,
+            4,
+            2,
+            8,
+            ColorMatrix::BT709,
+            ColorRange::Limited,
+        )
+        .expect("convert");
+
+        assert_eq!(pixels(&dst), YUV_RGBA);
+    }
+
+    /// The packed conversion and the planar decoder must agree byte for byte on the
+    /// same codes: a caller's UYVY picture and the same picture received from the
+    /// codec are then the same pixels, not merely close ones.
+    #[test]
+    fn the_packed_conversion_matches_the_planar_decoder() {
+        let mut packed = Vec::new();
+
+        for row in YUV_ROWS {
+            for macro_pixel in row {
+                packed.extend_from_slice(&macro_pixel);
+            }
+        }
+
+        let luma: Vec<u8> = YUV_ROWS
+            .iter()
+            .flat_map(|row| {
+                row.iter()
+                    .flat_map(|macro_pixel| [macro_pixel[1], macro_pixel[3]])
+            })
+            .collect();
+        let cb: Vec<u8> = YUV_ROWS
+            .iter()
+            .flat_map(|row| row.iter().map(|macro_pixel| macro_pixel[0]))
+            .collect();
+        let cr: Vec<u8> = YUV_ROWS
+            .iter()
+            .flat_map(|row| row.iter().map(|macro_pixel| macro_pixel[2]))
+            .collect();
+        let picture = PlanarPicture {
+            luma: PlaneView {
+                data: &luma,
+                width: 4,
+                height: 2,
+                stride: 4,
+            },
+            cb: PlaneView {
+                data: &cb,
+                width: 2,
+                height: 2,
+                stride: 2,
+            },
+            cr: PlaneView {
+                data: &cr,
+                width: 2,
+                height: 2,
+                stride: 2,
+            },
+            alpha: None,
+        };
+        let mut planar = [0u8; 4 * 2 * 4];
+
+        planes_to_rgba8(
+            &picture,
+            &mut planar,
+            ColorMatrix::BT709,
+            ColorRange::Limited,
+        )
+        .expect("the planar decoder");
+
+        let mut packed_rgba = [0u8; 4 * 2 * 4];
+
+        uyvy8_to_rgba(
+            &packed,
+            &mut packed_rgba,
+            4,
+            2,
+            8,
+            ColorMatrix::BT709,
+            ColorRange::Limited,
+        )
+        .expect("the packed conversion");
+
+        assert_eq!(packed_rgba, planar);
+        assert_eq!(pixels(&packed_rgba), YUV_RGBA);
+    }
+
+    #[test]
+    fn the_smallest_422_picture_converts() {
+        // One macro-pixel is the smallest legal 4:2:2 picture: two pixels wide, one
+        // line. Its two pixels share the one chroma pair.
+        let src = [90u8, 126, 128, 170];
+        let mut dst = [0u8; 2 * 4];
+
+        uyvy8_to_rgba(
+            &src,
+            &mut dst,
+            2,
+            1,
+            4,
+            ColorMatrix::BT709,
+            ColorRange::Limited,
+        )
+        .expect("convert");
+
+        assert_eq!(pixels(&dst), YUV_RGBA[..2].to_vec());
+    }
+
+    #[test]
+    fn uyva_copies_the_alpha_plane_through() {
+        let mut src = Vec::new();
+
+        for row in YUV_ROWS {
+            for macro_pixel in row {
+                src.extend_from_slice(&macro_pixel);
+            }
+        }
+
+        // The alpha plane starts at stride × height with one byte per pixel.
+        src.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let mut dst = [0u8; 4 * 2 * 4];
+
+        uyva8_to_rgba(
+            &src,
+            &mut dst,
+            4,
+            2,
+            8,
+            ColorMatrix::BT709,
+            ColorRange::Limited,
+        )
+        .expect("convert");
+
+        let mut expected = YUV_RGBA;
+
+        for (index, pixel) in expected.iter_mut().enumerate() {
+            pixel[3] = (index + 1) as u8;
+        }
+
+        assert_eq!(pixels(&dst), expected);
+    }
+
+    /// The P216 buffer for [`YUV_ROWS`]: a Y plane, then interleaved U,V pairs.
+    ///
+    /// Each sample is the 8-bit code `v` carried as `v << 8` in a little-endian word
+    /// (`video.md` §2.3), which is the bytes `00 v`.
+    fn p216_source() -> Vec<u8> {
+        let mut src = Vec::new();
+
+        for row in YUV_ROWS {
+            for macro_pixel in row {
+                src.extend_from_slice(&[0, macro_pixel[1]]);
+                src.extend_from_slice(&[0, macro_pixel[3]]);
+            }
+        }
+
+        for row in YUV_ROWS {
+            for macro_pixel in row {
+                src.extend_from_slice(&[0, macro_pixel[0], 0, macro_pixel[2]]);
+            }
+        }
+
+        src
+    }
+
+    #[test]
+    fn p216_reads_the_high_byte_of_each_sixteen_bit_sample() {
+        let src = p216_source();
+
+        assert_eq!(src.len(), 4 * 2 * 4);
+
+        let mut dst = [0u8; 4 * 2 * 4];
+
+        p216_to_rgba(
+            &src,
+            &mut dst,
+            4,
+            2,
+            8,
+            ColorMatrix::BT709,
+            ColorRange::Limited,
+        )
+        .expect("convert");
+
+        assert_eq!(pixels(&dst), YUV_RGBA);
+    }
+
+    #[test]
+    fn pa16_copies_the_sixteen_bit_alpha_plane_through() {
+        let mut src = p216_source();
+
+        // Alpha is a third plane at 2 × stride × height, one 16-bit word per pixel.
+        for value in [10u16, 20, 30, 40, 50, 60, 70, 80] {
+            src.extend_from_slice(&(value << 8).to_le_bytes());
+        }
+
+        assert_eq!(src.len(), 6 * 2 * 4);
+
+        let mut dst = [0u8; 4 * 2 * 4];
+
+        pa16_to_rgba(
+            &src,
+            &mut dst,
+            4,
+            2,
+            8,
+            ColorMatrix::BT709,
+            ColorRange::Limited,
+        )
+        .expect("convert");
+
+        let mut expected = YUV_RGBA;
+
+        for (index, pixel) in expected.iter_mut().enumerate() {
+            // The high byte of `v << 8` is the 8-bit alpha code.
+            pixel[3] = ((index + 1) * 10) as u8;
+        }
+
+        assert_eq!(pixels(&dst), expected);
+    }
+
+    #[test]
+    fn padded_rows_are_accepted() {
+        // The same 2 × 2 RGBX picture with four bytes of padding after each row.
+        let src = [
+            10, 20, 30, 0xAA, 40, 50, 60, 0xBB, 0xEE, 0xEE, 0xEE, 0xEE, 70, 80, 90, 0xCC, 100, 110,
+            120, 0xDD, 0xEE, 0xEE, 0xEE, 0xEE,
+        ];
+        let mut dst = [0u8; 2 * 2 * 4];
+
+        rgbx8_to_rgba(&src, &mut dst, 2, 2, 12).expect("convert");
+
+        assert_eq!(
+            pixels(&dst),
+            vec![
+                [10, 20, 30, 0xFF],
+                [40, 50, 60, 0xFF],
+                [70, 80, 90, 0xFF],
+                [100, 110, 120, 0xFF],
+            ]
+        );
+    }
+
+    #[test]
+    fn sizes_and_widths_are_checked_before_any_indexing() {
+        let mut dst = [0u8; 2 * 2 * 4];
+
+        // One byte short of a tight 2 × 2 RGBX row pair.
+        assert!(rgbx8_to_rgba(&[0u8; 15], &mut dst, 2, 2, 8).is_err());
+
+        // A stride narrower than one row.
+        assert!(rgbx8_to_rgba(&[0u8; 16], &mut dst, 2, 2, 7).is_err());
+
+        // An output buffer one byte short.
+        let mut short = [0u8; 15];
+        assert!(rgbx8_to_rgba(&[0u8; 16], &mut short, 2, 2, 8).is_err());
+
+        // The 4:2:2 layouts need an even width, and say so.
+        for (format, src) in [
+            (PixelFormat::Uyvy8, vec![0u8; 8]),
+            (PixelFormat::Uyva8, vec![0u8; 12]),
+            (PixelFormat::P216, vec![0u8; 16]),
+            (PixelFormat::Pa16, vec![0u8; 24]),
+        ] {
+            let mut dst = [0u8; 3 * 2 * 4];
+
+            let result = match format {
+                PixelFormat::Uyvy8 => uyvy8_to_rgba(
+                    &src,
+                    &mut dst,
+                    3,
+                    2,
+                    6,
+                    ColorMatrix::BT709,
+                    ColorRange::Limited,
+                ),
+                PixelFormat::Uyva8 => uyva8_to_rgba(
+                    &src,
+                    &mut dst,
+                    3,
+                    2,
+                    6,
+                    ColorMatrix::BT709,
+                    ColorRange::Limited,
+                ),
+                PixelFormat::P216 => p216_to_rgba(
+                    &src,
+                    &mut dst,
+                    3,
+                    2,
+                    6,
+                    ColorMatrix::BT709,
+                    ColorRange::Limited,
+                ),
+                PixelFormat::Pa16 => pa16_to_rgba(
+                    &src,
+                    &mut dst,
+                    3,
+                    2,
+                    6,
+                    ColorMatrix::BT709,
+                    ColorRange::Limited,
+                ),
+                _ => unreachable!(),
+            };
+
+            match result {
+                Err(ConduitError::Invalid(reason)) => {
+                    assert!(reason.contains("even width"), "{reason}");
+                }
+                other => panic!("{format} accepted an odd width: {other:?}"),
+            }
+        }
+
+        // A 16-bit buffer that is one byte short of its two planes.
+        let mut dst = [0u8; 2 * 2 * 4];
+        assert!(
+            p216_to_rgba(
+                &[0u8; 15],
+                &mut dst,
+                2,
+                2,
+                4,
+                ColorMatrix::BT709,
+                ColorRange::Limited
+            )
+            .is_err()
+        );
     }
 }

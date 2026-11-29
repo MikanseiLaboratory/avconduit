@@ -28,6 +28,16 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the test re-checks a stage that has not finished yet.
 const POLL: Duration = Duration::from_millis(5);
 
+/// The largest channel difference allowed between the same picture sent as RGBA and in
+/// one of the Y′CbCr input layouts.
+///
+/// The worst measured on the test pattern is 2 per channel: the input codes take an
+/// 8-bit limited-range round trip before the codec sees them, so a code can land one
+/// step either way, and the two encodes then differ by the codec's own rounding. Eight
+/// leaves room on both sides and is still under 4% of the 0–255 range. The RGB orders
+/// are compared at zero because their conversion only reorders channels.
+const LAYOUT_TOLERANCE: u8 = 8;
+
 /// A configuration that gives up when the session ends.
 ///
 /// The default asks the receiver to reconnect, which is right for a product and wrong
@@ -2152,4 +2162,271 @@ fn a_receiver_that_does_not_follow_routing_keeps_the_router() {
         "the receiver is no longer on the router"
     );
     assert_eq!(receiver.routing_hops(), 0);
+}
+
+/// A 64 × 32 picture with a gradient and two saturated patches.
+///
+/// The patches make a channel swap or a chroma shift impossible to miss: red stays
+/// clearly red and blue clearly blue, and the gradient between them means a
+/// one-pixel chroma misalignment changes the bytes the receiver returns.
+fn patterned_rgba(width: u32, height: u32) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = match (x, y) {
+                (8..=15, 8..=15) => [230, 20, 30, 0xFF],
+                (40..=47, 16..=23) => [20, 30, 230, 0xFF],
+                _ => [
+                    (x * 255 / width) as u8,
+                    (y * 255 / height) as u8,
+                    (255 - x * 255 / width) as u8,
+                    0xFF,
+                ],
+            };
+
+            pixels.extend_from_slice(&pixel);
+        }
+    }
+
+    pixels
+}
+
+/// The same picture in `format`, built from the codes the codec's own conversion
+/// derives, so a layout that decodes differently from the equal RGBA picture fails
+/// instead of being excused.
+fn picture_in(format: PixelFormat, width: u32, height: u32, rgba: &[u8]) -> VideoFrame {
+    let bytes = match format {
+        PixelFormat::Rgbx8 => rgba.to_vec(),
+        PixelFormat::Bgrx8 => rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 0xFF])
+            .collect(),
+        PixelFormat::Uyvy8 => packed_422(width, height, rgba, false, false),
+        PixelFormat::Uyva8 => packed_422(width, height, rgba, false, true),
+        PixelFormat::P216 => packed_422(width, height, rgba, true, false),
+        PixelFormat::Pa16 => packed_422(width, height, rgba, true, true),
+        _ => rgba.to_vec(),
+    };
+
+    VideoFrame::new(format, width, height, Arc::from(bytes.into_boxed_slice()))
+        .expect("a frame in the layout")
+}
+
+/// Packs the Y′CbCr codes `picture_from_rgba` derives into one of the 4:2:2 layouts.
+///
+/// The 8-bit layouts take one byte per code; the 16-bit layouts carry each 8-bit code
+/// `v` as `v << 8` in a little-endian word, the packing `video.md` §2.3 describes.
+fn packed_422(width: u32, height: u32, rgba: &[u8], sixteen_bit: bool, alpha: bool) -> Vec<u8> {
+    let picture = crate::codec::picture_from_rgba(width, height, crate::wire::Layout::Shq2, rgba)
+        .expect("the codec's own planes");
+    let [luma, cb, cr, _] = &picture.planes;
+    let rows = height as usize;
+    let columns = width as usize;
+    let mut bytes = Vec::new();
+
+    if sixteen_bit {
+        for row in 0..rows {
+            for x in 0..columns {
+                let sample = u16::from(luma.data[row * luma.stride + x]) << 8;
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+
+        for row in 0..rows {
+            for pair in 0..columns / 2 {
+                let u = u16::from(cb.data[row * cb.stride + pair]) << 8;
+                let v = u16::from(cr.data[row * cr.stride + pair]) << 8;
+
+                bytes.extend_from_slice(&u.to_le_bytes());
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    } else {
+        for row in 0..rows {
+            for pair in 0..columns / 2 {
+                bytes.push(cb.data[row * cb.stride + pair]);
+                bytes.push(luma.data[row * luma.stride + pair * 2]);
+                bytes.push(cr.data[row * cr.stride + pair]);
+                bytes.push(luma.data[row * luma.stride + pair * 2 + 1]);
+            }
+        }
+
+        if alpha {
+            for row in 0..rows {
+                for x in 0..columns {
+                    bytes.push(rgba[(row * columns + x) * 4 + 3]);
+                }
+            }
+        }
+
+        return bytes;
+    }
+
+    if alpha {
+        for row in 0..rows {
+            for x in 0..columns {
+                let sample = u16::from(rgba[(row * columns + x) * 4 + 3]) << 8;
+
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+    }
+
+    bytes
+}
+
+/// Requires the receiver to see a picture sent in `format` as the picture sent in RGBA.
+///
+/// Both pictures are offered over the same loopback session and both answers come back
+/// from the same codec at the same quality, so the only permitted difference is the
+/// input conversion's own error. The exact channel relationships make a red/blue swap
+/// or a chroma one sample out fail even where a tolerance would have hidden it.
+fn a_layout_reaches_the_codec_as_the_rgba_picture(format: PixelFormat, tolerance: u8) {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    let (width, height) = (64, 32);
+    let pattern = patterned_rgba(width, height);
+    let reference = VideoFrame::new(
+        PixelFormat::Rgba8,
+        width,
+        height,
+        Arc::from(pattern.clone().into_boxed_slice()),
+    )
+    .expect("the RGBA reference");
+    let converted = picture_in(format, width, height, &pattern);
+
+    send_picture(&sender, &reference);
+    let from_rgba = next_picture(&receiver);
+    send_picture(&sender, &converted);
+    let from_layout = next_picture(&receiver);
+
+    assert_eq!(from_layout.format(), PixelFormat::Rgba8, "{format}");
+    assert_eq!(
+        (from_layout.width(), from_layout.height()),
+        (width, height),
+        "{format}"
+    );
+
+    let mut worst = 0u8;
+
+    for (reference, converted) in from_rgba
+        .data()
+        .as_ref()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(from_layout.data().as_ref().as_chunks::<4>().0.iter())
+    {
+        for channel in 0..3 {
+            worst = worst.max(reference[channel].abs_diff(converted[channel]));
+        }
+
+        // SHQ2 has no alpha plane, so the answer is opaque whatever the source said.
+        assert_eq!(converted[3], 0xFF, "{format}");
+    }
+
+    assert!(
+        worst <= tolerance,
+        "{format} differs from the same picture sent as RGBA by up to {worst}"
+    );
+
+    let pixel = |x: u32, y: u32| {
+        let at = ((y * width + x) * 4) as usize;
+        let data = from_layout.data();
+
+        [data[at], data[at + 1], data[at + 2]]
+    };
+
+    let red = pixel(12, 12);
+
+    assert!(
+        red[0] > red[1] + 100 && red[0] > red[2] + 100,
+        "{format} did not keep the red patch red: {red:?}"
+    );
+
+    let blue = pixel(44, 20);
+
+    assert!(
+        blue[2] > blue[0] + 100 && blue[2] > blue[1] + 100,
+        "{format} did not keep the blue patch blue: {blue:?}"
+    );
+
+    // The gradient's green grows downwards and its red grows to the right; a channel
+    // swap would break both even away from the patches.
+    let low_left = pixel(2, 2);
+    let low_right = pixel(60, 2);
+    let high_left = pixel(2, 30);
+
+    assert!(
+        low_right[0] > low_left[0] + 100,
+        "{format} lost the horizontal gradient: {low_left:?} → {low_right:?}"
+    );
+    assert!(
+        high_left[1] > low_left[1] + 100,
+        "{format} lost the vertical gradient: {low_left:?} → {high_left:?}"
+    );
+}
+
+/// `RGBX` is the same picture as RGBA with an ignored padding byte, so the two codec
+/// answers must be byte-identical.
+#[test]
+fn rgbx_reaches_the_codec_as_the_rgba_picture() {
+    a_layout_reaches_the_codec_as_the_rgba_picture(PixelFormat::Rgbx8, 0);
+}
+
+/// `BGRX` reorders red and blue; a swap that is not undone shows up at once.
+#[test]
+fn bgrx_reaches_the_codec_as_the_rgba_picture() {
+    a_layout_reaches_the_codec_as_the_rgba_picture(PixelFormat::Bgrx8, 0);
+}
+
+/// Packed 4:2:2 crosses the wire as the same picture the 8-bit RGBA one does.
+#[test]
+fn uyvy_reaches_the_codec_as_the_rgba_picture() {
+    a_layout_reaches_the_codec_as_the_rgba_picture(PixelFormat::Uyvy8, LAYOUT_TOLERANCE);
+}
+
+/// The alpha plane of `UYVA` is dropped by SHQ2, as it is for every input layout.
+#[test]
+fn uyva_reaches_the_codec_as_the_rgba_picture() {
+    a_layout_reaches_the_codec_as_the_rgba_picture(PixelFormat::Uyva8, LAYOUT_TOLERANCE);
+}
+
+/// `P216` carries the same codes as `UYVY` in 16-bit words; it must decode the same.
+#[test]
+fn p216_reaches_the_codec_as_the_rgba_picture() {
+    a_layout_reaches_the_codec_as_the_rgba_picture(PixelFormat::P216, LAYOUT_TOLERANCE);
+}
+
+/// `PA16` adds a 16-bit alpha plane, which the codec drops like the 8-bit one.
+#[test]
+fn pa16_reaches_the_codec_as_the_rgba_picture() {
+    a_layout_reaches_the_codec_as_the_rgba_picture(PixelFormat::Pa16, LAYOUT_TOLERANCE);
+}
+
+/// A one-pixel-wide picture cannot be a 4:2:2 frame, and the sender says why.
+#[test]
+fn a_one_pixel_wide_422_frame_is_refused_by_the_sender() {
+    for format in [
+        PixelFormat::Uyvy8,
+        PixelFormat::Uyva8,
+        PixelFormat::P216,
+        PixelFormat::Pa16,
+    ] {
+        let error = VideoFrame::new(format, 1, 2, vec![0u8; 64].into())
+            .expect_err("a one-pixel-wide picture");
+
+        match error {
+            ConduitError::Invalid(reason) => {
+                assert!(reason.contains("even width"), "{format}: {reason}");
+            }
+            other => panic!("{format} was refused for the wrong reason: {other:?}"),
+        }
+    }
 }

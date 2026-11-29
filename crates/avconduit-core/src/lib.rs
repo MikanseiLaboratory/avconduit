@@ -40,7 +40,8 @@ pub use backend::{
 };
 pub use color::{
     ColorDescription, ColorMatrix, ColorMatrixKind, ColorPrimaries, ColorRange, ColorTransfer,
-    PlanarPicture, PlaneView, planes_to_rgba8, rgba_to_yuv422p10, yuv422p10_to_rgba,
+    PlanarPicture, PlaneView, bgrx8_to_rgba, p216_to_rgba, pa16_to_rgba, planes_to_rgba8,
+    rgba_to_yuv422p10, rgbx8_to_rgba, uyva8_to_rgba, uyvy8_to_rgba, yuv422p10_to_rgba,
 };
 pub use config::{DiscoveryConfig, ReceiverConfig, ReconnectPolicy, RoutingTarget, SenderConfig};
 pub use depth::BitDepth;
