@@ -22,8 +22,9 @@ pub mod wire;
 use std::sync::Arc;
 
 use avconduit_core::{
-    AudioFrame, BackendFactory, ConduitError, Kinds, MediaSink, MediaSource, Metadata,
-    ReceiverConfig, SenderConfig, SourceBrowser, SourceId, Statistics, Transport, VideoFrame,
+    AudioFrame, BackendFactory, ConduitError, EncodedFrame, Kinds, MediaSink, MediaSource,
+    Metadata, ReceiverConfig, SenderConfig, SourceBrowser, SourceId, Statistics, Transport,
+    VideoFrame,
 };
 
 /// The local-network video transport.
@@ -114,6 +115,10 @@ struct Announced {
 impl MediaSink for Announced {
     fn send_video(&self, frame: &VideoFrame) -> Result<(), ConduitError> {
         self.sender.send_video(frame)
+    }
+
+    fn send_encoded(&self, frame: &EncodedFrame) -> Result<(), ConduitError> {
+        self.sender.send_encoded(frame)
     }
 
     fn send_audio(&self, frame: &AudioFrame) -> Result<(), ConduitError> {

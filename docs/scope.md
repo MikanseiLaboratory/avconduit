@@ -89,7 +89,7 @@ everything else here.
 | Caller-provided receive buffers | The caller lends buffers and the transport decodes into them, with no allocation per frame | planned |
 | Dynamic quality control | A receiver changes its requested quality mid-session and the source follows | planned |
 | Queued send with completion | A submission is acknowledged when its bytes reached the wire | planned |
-| Passthrough | A received compressed stream is re-sent without decoding or re-encoding | planned |
+| Passthrough | A received compressed stream is re-sent without decoding or re-encoding | done |
 | Audio/video sync | The caller receives audio and video paired on one clock, with a bounded queue | planned |
 | Extended source information | Discovery results carry more than a name and an address | planned |
 | KVM input | Keyboard and wheel/mouse events cross the connection | planned (needs captures; the framing is not in the documents) |

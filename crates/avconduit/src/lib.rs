@@ -37,6 +37,7 @@
 #![warn(missing_docs)]
 
 mod discovery;
+mod forward;
 mod receiver;
 mod registry;
 mod sender;
@@ -54,6 +55,7 @@ pub use avconduit_core::{
     Transport, VideoFrame, simd_capabilities,
 };
 pub use discovery::{Discovery, DiscoveryEvent};
+pub use forward::{Forwarded, forward_one};
 pub use receiver::Receiver;
 pub use sender::Sender;
 
