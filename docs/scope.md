@@ -20,7 +20,7 @@ done; a row without a passing test is not done, however complete the code looks.
 | Discovery server: join | We register with a peer's server and browse through it | done (a registration withdraws itself on drop; `Discovery::through_server` and `avconduit::server_sources` browse a server) |
 | Discovery server: monitor | Live per-source status (receivers, rate, tally) | planned |
 | Address-direct sessions | `ip:port` reaches a peer without any discovery | done |
-| Group filtering | Sources are only listed to receivers in a matching group | planned |
+| Group filtering | Sources are only listed to receivers in a matching group | done (`DiscoveryConfig::groups`: no requested group lists every source, otherwise a source is listed when it shares at least one requested group, compared with leading and trailing whitespace removed and ASCII case folded, over both multicast and `Discovery::through_server`; `source::tests::group_membership_ignores_surrounding_whitespace_and_ascii_case`, `discovery::tests::txt_group_defaults_are_public_and_none`, `tests/facade.rs::browsing_one_group_lists_only_its_sources_through_a_server`) |
 
 ## 2. Sending
 
@@ -91,7 +91,7 @@ everything else here.
 | Queued send with completion | A submission is acknowledged when its bytes reached the wire | done |
 | Passthrough | A received compressed stream is re-sent without decoding or re-encoding | done |
 | Audio/video sync | The caller receives audio and video paired on one clock, with a bounded queue | done (`SyncedReceiver` in the facade: pictures and blocks carry the source's 100 ns timestamp, audio is paired by that clock, and the buffer reports delivered pairs and dropped media; `tests/sync.rs`) |
-| Extended source information | Discovery results carry more than a name and an address | planned |
+| Extended source information | Discovery results carry more than a name and an address | done (`SourceInfo` carries the source's groups and every attribute its record advertised, key and value exactly as they arrived; `source::tests::advertised_attributes_are_kept_as_they_arrived`, `discovery::tests::the_browser_keeps_the_groups_and_attributes_of_a_txt_record`) |
 | KVM input | Keyboard and wheel/mouse events cross the connection | planned (needs captures; the framing is not in the documents) |
 
 Two of these are already covered by work recorded above: the compressed picture path

@@ -155,9 +155,101 @@ pub struct SourceInfo {
     pub kinds: Kinds,
     /// What the source reports about itself.
     pub caps: Capabilities,
+    /// The groups the source advertises (`discovery.md` §3.4).
+    ///
+    /// A record that carries no group key advertises the single group `public`; a
+    /// record with an empty value advertises no group at all, so this is empty and
+    /// [`SourceInfo::in_group`] matches nothing. Names are kept as they arrived;
+    /// the comparison trims and ASCII case folds both sides.
+    pub groups: Vec<String>,
+    /// The attributes the source advertised, key and value exactly as they arrived
+    /// (`discovery.md` §3.4).
+    ///
+    /// This is the source's raw TXT record, not a vocabulary this library has
+    /// interpreted: keys it does not use, and bare keys, are carried here too. A
+    /// bare key has an empty value. Keys are matched exactly and case-sensitively by
+    /// [`SourceInfo::attribute`].
+    pub attributes: Vec<(String, String)>,
 }
 
 impl SourceInfo {
+    /// Builds a source with no groups and no advertised attributes.
+    ///
+    /// This is the constructor to use instead of a struct literal; the group and
+    /// attribute fields were added after the first release, so constructing through
+    /// here keeps a caller compiling across that change.
+    pub fn new(id: SourceId, name: impl Into<String>, kinds: Kinds, caps: Capabilities) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            kinds,
+            caps,
+            groups: Vec::new(),
+            attributes: Vec::new(),
+        }
+    }
+
+    /// Sets the groups the source advertises.
+    #[must_use]
+    pub fn with_groups(mut self, groups: impl IntoIterator<Item = String>) -> Self {
+        self.groups = groups.into_iter().collect();
+
+        self
+    }
+
+    /// Sets the attributes the source advertised.
+    #[must_use]
+    pub fn with_attributes(
+        mut self,
+        attributes: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.attributes = attributes.into_iter().collect();
+
+        self
+    }
+
+    /// The groups the source advertises, as they arrived.
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
+    /// The raw attributes the source advertised, as they arrived.
+    pub fn attributes(&self) -> &[(String, String)] {
+        &self.attributes
+    }
+
+    /// One advertised attribute's value, matched by exact key.
+    ///
+    /// A bare key such as `routing` has an empty value, so this returns
+    /// `Some("")` for it.
+    pub fn attribute(&self, key: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether this source advertises the group `group`.
+    ///
+    /// Group names are compared with leading and trailing whitespace removed and
+    /// ASCII case folded (`discovery.md` §3.4). A source that advertises no group
+    /// matches nothing, not even `public`.
+    pub fn in_group(&self, group: &str) -> bool {
+        let wanted = normalise_group(group);
+
+        self.groups
+            .iter()
+            .any(|candidate| normalise_group(candidate) == wanted)
+    }
+
+    /// Whether this source advertises at least one of `groups`.
+    ///
+    /// An empty slice is not a match; a caller that wants every source asks whether
+    /// the slice is empty before calling this.
+    pub fn in_any_group<S: AsRef<str>>(&self, groups: &[S]) -> bool {
+        groups.iter().any(|group| self.in_group(group.as_ref()))
+    }
+
     /// Whether this source carries video.
     pub fn has_video(&self) -> bool {
         self.kinds.intersects(Kinds::VIDEO)
@@ -167,6 +259,12 @@ impl SourceInfo {
     pub fn has_audio(&self) -> bool {
         self.kinds.intersects(Kinds::AUDIO)
     }
+}
+
+/// Group names are trimmed and ASCII case folded before comparison
+/// (`discovery.md` §3.4).
+fn normalise_group(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -208,6 +306,61 @@ mod tests {
             SourceId::new(Transport::Relay, 0, "x"),
             SourceId::address(Transport::Relay, "x")
         );
+    }
+
+    /// A source named `name` advertising `groups`.
+    fn source_with(groups: impl IntoIterator<Item = String>) -> SourceInfo {
+        SourceInfo::new(
+            SourceId::new(Transport::Relay, 1, "STUDIO (Main)"),
+            "STUDIO (Main)",
+            Kinds::VIDEO,
+            Capabilities::default(),
+        )
+        .with_groups(groups)
+    }
+
+    #[test]
+    fn group_membership_ignores_surrounding_whitespace_and_ascii_case() {
+        let source = source_with(["green".to_owned(), " Public ".to_owned()]);
+
+        // §3.4: the comparison trims and case folds, so these all match.
+        assert!(source.in_group("green"));
+        assert!(source.in_group("  GREEN\t"));
+        assert!(source.in_group("public"));
+        assert!(source.in_group(" PUBLIC "));
+        assert!(!source.in_group("red"));
+        assert!(source.in_any_group(&["red".to_owned(), "GrEeN".to_owned()]));
+        assert!(!source.in_any_group(&["red".to_owned(), "blue".to_owned()]));
+    }
+
+    #[test]
+    fn a_source_that_advertises_no_group_matches_nothing() {
+        let source = source_with(Vec::new());
+
+        assert!(source.groups().is_empty());
+        assert!(!source.in_group("public"));
+        assert!(!source.in_group(""));
+        assert!(!source.in_any_group(&["public"]));
+    }
+
+    #[test]
+    fn advertised_attributes_are_kept_as_they_arrived() {
+        let source = source_with(["public".to_owned()]).with_attributes([
+            ("routing".to_owned(), String::new()),
+            ("vendor_ext".to_owned(), "resume/1 stats/1".to_owned()),
+        ]);
+
+        assert_eq!(
+            source.attributes(),
+            [
+                ("routing".to_owned(), String::new()),
+                ("vendor_ext".to_owned(), "resume/1 stats/1".to_owned()),
+            ]
+        );
+        // The key is exact and case-sensitive; a bare key has an empty value.
+        assert_eq!(source.attribute("routing"), Some(""));
+        assert_eq!(source.attribute("Routing"), None);
+        assert_eq!(source.attribute("vendor_ext"), Some("resume/1 stats/1"));
     }
 }
 /// What the source told us about itself on the connection.

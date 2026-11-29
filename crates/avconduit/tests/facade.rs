@@ -282,3 +282,61 @@ fn discovery_can_browse_through_a_server_instead_of_multicast() {
     assert_eq!(discovery.sources().len(), 1);
     assert_eq!(discovery.sources()[0].name, "STUDIO (Main)");
 }
+
+/// A group request narrows the list, and no request lists everything
+/// (`discovery.md` §3.4). The registry is deterministic: two registrations, two
+/// queries.
+#[cfg(feature = "relay")]
+#[test]
+fn browsing_one_group_lists_only_its_sources_through_a_server() {
+    let server = avconduit::Server::bind("127.0.0.1:0").expect("bind the server");
+    let _public = avconduit::Registration::register(
+        server.local_addr(),
+        "STUDIO (Public)",
+        5961,
+        &["public"],
+    )
+    .expect("register the public source");
+    let _green =
+        avconduit::Registration::register(server.local_addr(), "STUDIO (Green)", 5962, &["green"])
+            .expect("register the green source");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    while server.sources().len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the server never listed both registered sources"
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let green = Discovery::through_server(
+        DiscoveryConfig {
+            groups: vec!["green".to_owned()],
+            ..DiscoveryConfig::default()
+        },
+        server.local_addr(),
+    )
+    .expect("browse one group");
+    green.refresh().expect("a refresh through the server");
+
+    let green_sources = green.sources();
+
+    assert_eq!(green_sources.len(), 1);
+    assert_eq!(green_sources[0].name, "STUDIO (Green)");
+    assert_eq!(green_sources[0].groups.as_slice(), ["green".to_owned()]);
+    // A registration carries groups only, so the server path advertises no TXT
+    // attributes (`discovery.md` §3.10).
+    assert!(green_sources[0].attributes().is_empty());
+
+    let all = Discovery::through_server(DiscoveryConfig::default(), server.local_addr())
+        .expect("browse every group");
+    all.refresh().expect("a refresh through the server");
+
+    let listed = all.sources();
+    let names: Vec<&str> = listed.iter().map(|source| source.name.as_str()).collect();
+
+    assert_eq!(names, ["STUDIO (Green)", "STUDIO (Public)"]);
+}

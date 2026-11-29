@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use super::client::{self, Registration};
 use super::message;
 use super::server::Server;
-use super::{SERVICE_TYPE, host_name, locator_of};
+use super::{SERVICE_TYPE, groups_from_txt, host_name, locator_of};
 use crate::wire::names;
 
 /// A locator is stable across calls and distinct between names.
@@ -25,6 +25,72 @@ fn a_locator_is_stable_and_distinct() {
 
     assert_eq!(first, again);
     assert_ne!(first, other);
+}
+
+/// The group key's defaults are the documented ones: absent is `public`, an empty
+/// value is no group, and a name keeps its whitespace for the comparison to trim
+/// (`discovery.md` §3.4).
+#[test]
+fn txt_group_defaults_are_public_and_none() {
+    assert_eq!(groups_from_txt(None), [names::GROUP_PUBLIC.to_owned()]);
+
+    assert!(groups_from_txt(Some("")).is_empty());
+    assert!(groups_from_txt(Some(" , ")).is_empty());
+
+    assert_eq!(
+        groups_from_txt(Some(" Green , Public ")),
+        [" Green ".to_owned(), " Public ".to_owned()]
+    );
+}
+
+/// The multicast browser reports the whole TXT record, not only the fields this
+/// library interprets (`discovery.md` §3.4).
+#[test]
+fn the_browser_keeps_the_groups_and_attributes_of_a_txt_record() {
+    use std::sync::Arc;
+
+    use avconduit_core::SourceBrowser;
+    use avconduit_net::Queue;
+    use avconduit_net::mdns::{DiscoveryEvent, ResolvedService};
+
+    use super::Browser;
+
+    let browser = Browser::default();
+    let queue = Arc::new(Queue::new(8));
+
+    *super::lock(&browser.queue) = Some(Arc::clone(&queue));
+
+    queue.push(DiscoveryEvent::Resolved(ResolvedService {
+        fullname: format!("STUDIO (Main).{SERVICE_TYPE}"),
+        instance: "STUDIO (Main)".to_owned(),
+        host: "studio.local.".to_owned(),
+        addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        port: 5961,
+        txt: vec![
+            (names::TXT_GROUPS.to_owned(), " Green , Studio ".to_owned()),
+            ("routing".to_owned(), String::new()),
+            (names::EXTENSION_TOKENS.to_owned(), "resume/1".to_owned()),
+        ],
+    }));
+
+    assert_eq!(browser.poll().len(), 1);
+
+    let sources = browser.sources();
+
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].label, "STUDIO (Main)");
+    assert_eq!(
+        sources[0].groups.as_slice(),
+        [" Green ".to_owned(), " Studio ".to_owned()]
+    );
+    assert_eq!(
+        sources[0].attributes.as_slice(),
+        [
+            (names::TXT_GROUPS.to_owned(), " Green , Studio ".to_owned()),
+            ("routing".to_owned(), String::new()),
+            (names::EXTENSION_TOKENS.to_owned(), "resume/1".to_owned()),
+        ]
+    );
 }
 
 /// The name a source publishes reads like a source and names one machine.

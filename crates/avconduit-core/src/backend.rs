@@ -51,6 +51,51 @@ pub struct BackendSource {
     pub kinds: Kinds,
     /// What the source reports about itself.
     pub caps: Capabilities,
+    /// The groups the source advertises (`discovery.md` §3.4).
+    ///
+    /// A source found by multicast gets this from its TXT record, including the
+    /// `public` default for an absent group key; one found through a discovery server
+    /// gets it from the registration. Names are kept as they arrived.
+    pub groups: Vec<String>,
+    /// The raw attributes the source advertised, key and value exactly as they
+    /// arrived (`discovery.md` §3.4).
+    ///
+    /// A discovery server carries no attributes, so a source found through one has an
+    /// empty list. A bare key has an empty value.
+    pub attributes: Vec<(String, String)>,
+}
+
+impl BackendSource {
+    /// Builds a source with no groups and no advertised attributes.
+    pub fn new(locator: u64, label: impl Into<String>, kinds: Kinds, caps: Capabilities) -> Self {
+        Self {
+            locator,
+            label: label.into(),
+            kinds,
+            caps,
+            groups: Vec::new(),
+            attributes: Vec::new(),
+        }
+    }
+
+    /// Sets the groups the source advertises.
+    #[must_use]
+    pub fn with_groups(mut self, groups: impl IntoIterator<Item = String>) -> Self {
+        self.groups = groups.into_iter().collect();
+
+        self
+    }
+
+    /// Sets the attributes the source advertised.
+    #[must_use]
+    pub fn with_attributes(
+        mut self,
+        attributes: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.attributes = attributes.into_iter().collect();
+
+        self
+    }
 }
 
 /// A change in the set of visible sources.

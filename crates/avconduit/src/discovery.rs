@@ -32,10 +32,14 @@ pub struct Discovery {
     subscribers: Mutex<Vec<Subscriber<DiscoveryEvent>>>,
     started: AtomicBool,
     interface: Option<Ipv4Addr>,
+    groups: Vec<String>,
 }
 
 impl Discovery {
     /// Starts watching the transports named in the configuration.
+    ///
+    /// [`DiscoveryConfig::groups`] narrows the list to sources in at least one of
+    /// the requested groups; when it is empty, every source is listed.
     ///
     /// # Errors
     ///
@@ -54,7 +58,7 @@ impl Discovery {
             }
         }
 
-        Ok(Self::assemble(browsers, config.interface))
+        Ok(Self::assemble(browsers, config.interface, config.groups))
     }
 
     /// Watches the sources a discovery server holds instead of the multicast group.
@@ -67,7 +71,8 @@ impl Discovery {
     ///
     /// The configuration's transport switches are not consulted, because a discovery
     /// server belongs to the local-network transport; its `interface` is recorded but
-    /// not used, since the server is reached by address.
+    /// not used, since the server is reached by address. Its [`DiscoveryConfig::groups`]
+    /// filter applies here exactly as it does over multicast.
     ///
     /// # Errors
     ///
@@ -81,17 +86,26 @@ impl Discovery {
         let browser: Arc<dyn SourceBrowser> =
             Arc::new(avconduit_relay::discovery::ServerBrowser::new(address)?);
 
-        Ok(Self::assemble(vec![browser], config.interface))
+        Ok(Self::assemble(
+            vec![browser],
+            config.interface,
+            config.groups,
+        ))
     }
 
     /// The state every constructor shares.
-    fn assemble(browsers: Vec<Arc<dyn SourceBrowser>>, interface: Option<Ipv4Addr>) -> Self {
+    fn assemble(
+        browsers: Vec<Arc<dyn SourceBrowser>>,
+        interface: Option<Ipv4Addr>,
+        groups: Vec<String>,
+    ) -> Self {
         Self {
             browsers,
             known: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
             interface,
+            groups,
         }
     }
 
@@ -172,6 +186,14 @@ impl Discovery {
         match event {
             SourceEvent::Added(source) => {
                 let info = wrap(transport, source);
+
+                // An empty request lists every source; otherwise a source has to
+                // advertise at least one requested group (`discovery.md` §3.4). A
+                // source with no group therefore matches nothing.
+                if !self.groups.is_empty() && !info.in_any_group(&self.groups) {
+                    return None;
+                }
+
                 lock(&self.known).insert(info.id.clone(), info.clone());
 
                 Some(DiscoveryEvent::Added(info))
@@ -203,12 +225,11 @@ impl Drop for Discovery {
 }
 
 fn wrap(transport: Transport, source: BackendSource) -> SourceInfo {
-    SourceInfo {
-        id: SourceId::new(transport, source.locator, source.label.clone()),
-        name: source.label,
-        kinds: source.kinds,
-        caps: source.caps,
-    }
+    let id = SourceId::new(transport, source.locator, source.label.clone());
+
+    SourceInfo::new(id, source.label, source.kinds, source.caps)
+        .with_groups(source.groups)
+        .with_attributes(source.attributes)
 }
 
 /// The sources a discovery server lists right now.
@@ -246,4 +267,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use avconduit_core::{Capabilities, Kinds};
+
+    use super::*;
+
+    #[test]
+    fn a_wrapped_source_keeps_its_groups_and_attributes() {
+        let source = BackendSource::new(7, "STUDIO (Main)", Kinds::VIDEO, Capabilities::default())
+            .with_groups(["Green".to_owned()])
+            .with_attributes([("vendor".to_owned(), "1".to_owned())]);
+
+        let info = wrap(Transport::Relay, source);
+
+        assert_eq!(info.name, "STUDIO (Main)");
+        assert_eq!(info.groups.as_slice(), ["Green".to_owned()]);
+        assert_eq!(
+            info.attributes.as_slice(),
+            [("vendor".to_owned(), "1".to_owned())]
+        );
+        assert!(info.in_group("  GREEN  "));
+    }
 }

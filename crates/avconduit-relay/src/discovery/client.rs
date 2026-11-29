@@ -293,12 +293,16 @@ impl ServerBrowser {
 
             present.insert(
                 locator,
-                BackendSource {
+                BackendSource::new(
                     locator,
-                    label: entry.name().to_owned(),
-                    kinds: Kinds::VIDEO | Kinds::AUDIO,
-                    caps: Capabilities::default(),
-                },
+                    entry.name().to_owned(),
+                    Kinds::VIDEO | Kinds::AUDIO,
+                    Capabilities::default(),
+                )
+                // §3.10: a registration carries one `<group>` per name, so the
+                // server path has the groups in a different shape and no TXT
+                // attributes at all.
+                .with_groups(entry.groups().to_vec()),
             );
         }
 

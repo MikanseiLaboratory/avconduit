@@ -39,6 +39,10 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The quality a receiver asked for survives a reconnect | `session::tests::the_requested_quality_survives_a_reconnect` |
 | A clean end is reported as such | `session::tests::a_closed_source_is_reported_as_a_clean_end` |
 | A subscriber is told when a source appears and leaves | `tests/monitor.rs::a_subscriber_is_told_when_a_source_appears_and_leaves` |
+| A browse for one group lists only the sources in it, and no request lists all of them | `tests/facade.rs::browsing_one_group_lists_only_its_sources_through_a_server` |
+| Group names are compared trimmed and ASCII case folded, an absent group key means `public`, and an empty value means no group | `source::tests::group_membership_ignores_surrounding_whitespace_and_ascii_case`, `discovery::tests::txt_group_defaults_are_public_and_none` |
+| A source that advertises no group matches no requested group | `source::tests::a_source_that_advertises_no_group_matches_nothing` |
+| A discovered source carries the groups and the raw attributes its record advertised | `discovery::tests::the_browser_keeps_the_groups_and_attributes_of_a_txt_record`, `source::tests::advertised_attributes_are_kept_as_they_arrived` |
 | The vector colour path is the scalar path | `color::planar_tests::the_vector_path_matches_the_scalar_path` |
 | Arbitrary bytes never panic a parser | `properties` in the transport and core crates, and `fuzz_corpus` |
 | Audio converts between float and 16-bit without wrapping | `frame::tests::audio_*` |
@@ -82,6 +86,10 @@ implementations are not redistributable. What is repeatable in this repository i
   they are not implemented.
 - Long-run behaviour: no soak test has been run for hours, so the memory and
   connection-leak claims rest on the code's shape rather than on measurement.
+
+## Not verified
+
+- Publishing our own source into a group of our own: the announcement still advertises the one public group, so a browser can filter but a publisher cannot yet choose.
 
 ## Keeping this honest
 

@@ -1,6 +1,8 @@
 //! Configuration for discovery, sending and receiving.
 
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use core::time::Duration;
 
@@ -24,6 +26,15 @@ pub struct DiscoveryConfig {
     /// win the choice and then no peer is reachable. Set this whenever the host
     /// has more than one network.
     pub interface: Option<Ipv4Addr>,
+    /// The groups to list sources from (`discovery.md` §3.4).
+    ///
+    /// Empty lists every source, which is the default. Otherwise a source is listed
+    /// when it advertises at least one of these groups; names are compared with
+    /// leading and trailing whitespace removed and ASCII case folded. A source that
+    /// advertises no group matches nothing, even for an empty name. The same
+    /// configuration drives both the multicast browser and a browse through a
+    /// discovery server.
+    pub groups: Vec<String>,
 }
 
 impl Default for DiscoveryConfig {
@@ -33,6 +44,7 @@ impl Default for DiscoveryConfig {
             endpoint: true,
             interval: Duration::from_secs(1),
             interface: None,
+            groups: Vec::new(),
         }
     }
 }

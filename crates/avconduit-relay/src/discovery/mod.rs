@@ -87,6 +87,23 @@ fn locator_of(fullname: &str) -> u64 {
     hash
 }
 
+/// The group names a TXT record advertises (`discovery.md` §3.4).
+///
+/// The key's absence is the single group `public`; an empty value is no group at
+/// all. A name keeps the whitespace it arrived with, because the protocol trims it
+/// for comparison rather than for publication; a name that is only whitespace can
+/// never match and is dropped.
+fn groups_from_txt(value: Option<&str>) -> Vec<String> {
+    match value {
+        None => vec![GROUP_PUBLIC.to_owned()],
+        Some(value) => value
+            .split(',')
+            .filter(|group| !group.trim().is_empty())
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
 /// The browser half of discovery.
 #[derive(Default)]
 pub struct Browser {
@@ -114,12 +131,17 @@ impl Browser {
 
                     lock(registry()).insert(locator, target);
 
-                    let source = BackendSource {
+                    // `discovery.md` §3.4: the same TXT record that carries the
+                    // groups also carries every other attribute the source chose
+                    // to advertise. Keep them all, exactly as they arrived.
+                    let source = BackendSource::new(
                         locator,
-                        label: service.instance.clone(),
-                        kinds: Kinds::VIDEO | Kinds::AUDIO,
-                        caps: Capabilities::default(),
-                    };
+                        service.instance.clone(),
+                        Kinds::VIDEO | Kinds::AUDIO,
+                        Capabilities::default(),
+                    )
+                    .with_groups(groups_from_txt(service.txt_value(TXT_GROUPS)))
+                    .with_attributes(service.txt);
 
                     let added = lock(&self.known).insert(locator, source.clone()).is_none();
 
