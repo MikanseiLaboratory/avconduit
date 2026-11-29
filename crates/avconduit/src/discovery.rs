@@ -54,13 +54,45 @@ impl Discovery {
             }
         }
 
-        Ok(Self {
+        Ok(Self::assemble(browsers, config.interface))
+    }
+
+    /// Watches the sources a discovery server holds instead of the multicast group.
+    ///
+    /// This is the browse path for a network where multicast is unavailable or not
+    /// wanted: every [`refresh`](Discovery::refresh) asks `address` for the list it
+    /// holds, and the sources come back with the same identifiers a multicast sweep
+    /// would give them. Multicast remains the default; this constructor is the
+    /// deliberate alternative.
+    ///
+    /// The configuration's transport switches are not consulted, because a discovery
+    /// server belongs to the local-network transport; its `interface` is recorded but
+    /// not used, since the server is reached by address.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Config`] when `address` resolves to no socket address,
+    /// and the transport error of the first refresh that cannot reach the server.
+    #[cfg(feature = "relay")]
+    pub fn through_server(
+        config: DiscoveryConfig,
+        address: impl std::net::ToSocketAddrs,
+    ) -> Result<Self, ConduitError> {
+        let browser: Arc<dyn SourceBrowser> =
+            Arc::new(avconduit_relay::discovery::ServerBrowser::new(address)?);
+
+        Ok(Self::assemble(vec![browser], config.interface))
+    }
+
+    /// The state every constructor shares.
+    fn assemble(browsers: Vec<Arc<dyn SourceBrowser>>, interface: Option<Ipv4Addr>) -> Self {
+        Self {
             browsers,
             known: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
-            interface: config.interface,
-        })
+            interface,
+        }
     }
 
     /// The transports this discovery watches.
@@ -177,6 +209,37 @@ fn wrap(transport: Transport, source: BackendSource) -> SourceInfo {
         kinds: source.kinds,
         caps: source.caps,
     }
+}
+
+/// The sources a discovery server lists right now.
+///
+/// This is a one-shot browse for a caller that does not want a live [`Discovery`]: it
+/// connects, sends one query, reads the list and closes. The identifiers are the ones
+/// [`Discovery`] would produce for the same sources, so a
+/// [`Receiver`](crate::Receiver) can be opened on a result directly.
+///
+/// # Errors
+///
+/// Returns the transport error when the server cannot be reached, does not answer, or
+/// answers with a document this implementation cannot read.
+#[cfg(feature = "relay")]
+pub fn server_sources(
+    address: impl std::net::ToSocketAddrs,
+) -> Result<Vec<SourceInfo>, ConduitError> {
+    let browser = avconduit_relay::discovery::ServerBrowser::new(address)?;
+
+    browser.start(None)?;
+    browser.refresh()?;
+
+    let mut sources: Vec<SourceInfo> = browser
+        .sources()
+        .into_iter()
+        .map(|source| wrap(Transport::Relay, source))
+        .collect();
+
+    sources.sort_by(|left, right| left.name.cmp(&right.name));
+
+    Ok(sources)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

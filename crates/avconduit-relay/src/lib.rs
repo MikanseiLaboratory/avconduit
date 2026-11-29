@@ -6,7 +6,8 @@
 //! connection: a receiver dials an `ip:port` target and a source listens on a local
 //! port, with the opening sequences, framing and inline media of `control.md` and
 //! `transport.md`. [`discovery`] makes a published source findable and keeps a
-//! browser's resolved addresses.
+//! browser's resolved addresses; [`discovery::server`] is the central registry a
+//! network without multicast can use instead, with its client next to it.
 //!
 //! The out-of-band media carriers and the link are not written yet; the gaps are
 //! listed in [`session`].

@@ -56,6 +56,13 @@ pub use avconduit_core::{
     Transport, VideoFrame, simd_capabilities,
 };
 pub use discovery::{Discovery, DiscoveryEvent};
+
+#[cfg(feature = "relay")]
+pub use avconduit_relay::discovery::{Registration, Server, SourceEntry};
+
+#[cfg(feature = "relay")]
+pub use discovery::server_sources;
+
 pub use forward::{Forwarded, forward_one};
 pub use queued::{Completion, QueuedSender, Submission};
 pub use receiver::Receiver;

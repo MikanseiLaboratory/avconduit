@@ -91,3 +91,63 @@ fn receiver_defaults_exclude_metadata() {
     assert!(config.kinds.contains(Kinds::AUDIO));
     assert!(!config.kinds.contains(Kinds::METADATA));
 }
+
+/// A discovery server with one registered source, and the registration that keeps it.
+#[cfg(feature = "relay")]
+fn server_with_a_source() -> (avconduit::Server, avconduit::Registration) {
+    use std::time::{Duration, Instant};
+
+    let server = avconduit::Server::bind("127.0.0.1:0").expect("bind the server");
+    let registration = avconduit::Registration::register(
+        server.local_addr(),
+        "STUDIO (Main)",
+        5961,
+        &["public", "green"],
+    )
+    .expect("register the source");
+
+    // The server handles the registration on its own thread; wait until it is
+    // listed so a test never depends on that timing.
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    while server.sources().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the server never listed the registered source"
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    (server, registration)
+}
+
+#[cfg(feature = "relay")]
+#[test]
+fn a_server_source_is_listed_with_name_port_and_groups() {
+    let (server, _registration) = server_with_a_source();
+    let sources = avconduit::server_sources(server.local_addr()).expect("query the server");
+
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].name, "STUDIO (Main)");
+    assert_eq!(sources[0].id.transport(), Transport::Relay);
+
+    let listed = server.sources();
+
+    assert_eq!(listed[0].port(), 5961);
+    assert_eq!(listed[0].groups(), ["public", "green"]);
+}
+
+#[cfg(feature = "relay")]
+#[test]
+fn discovery_can_browse_through_a_server_instead_of_multicast() {
+    let (server, _registration) = server_with_a_source();
+    let discovery = Discovery::through_server(DiscoveryConfig::default(), server.local_addr())
+        .expect("browse through the server");
+
+    assert_eq!(discovery.transports(), vec![Transport::Relay]);
+    discovery.refresh().expect("a refresh through the server");
+
+    assert_eq!(discovery.sources().len(), 1);
+    assert_eq!(discovery.sources()[0].name, "STUDIO (Main)");
+}

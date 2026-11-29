@@ -51,7 +51,8 @@ sender.send_video(frame)?;
 - **Errors are values.** Nothing in the library panics on network input, blocks
   the caller's thread, or prints. State changes arrive as `Event::State`.
 - **Explicit discovery.** `refresh()` is a call you make, not a hidden timer, so
-  the cost of a sweep is visible at the call site.
+  the cost of a sweep is visible at the call site. The same API browses a central
+  registry when a network has no multicast, and publishes there too.
 
 ## Runtimes
 
@@ -102,6 +103,7 @@ exactly what stands in the way and what is already in place.
 | Public API, frames, statistics, configuration | done |
 | Colour conversion, 8-bit planar and 10-bit 4:2:2, with tests | done; the vector path is byte-identical to the scalar one |
 | Session: discovery, connect, video, audio, metadata, tally, capabilities, reconnection | done |
+| Central registry: sources register with it, browsers query it, finders are pushed updates | done |
 | Several receivers at once, up to 64 sessions and 16 per address | done |
 | Compressed pictures both ways, and relaying them without decoding | done |
 | Queued sending that confirms when a frame reaches the wire | done |
@@ -156,6 +158,8 @@ rather than a pass that proves nothing.
 
 
 ## Specifications
+
+How each claim in the status table is checked, and which ones are not, is in [docs/verification.md](docs/verification.md).
 
 The wire formats are documented in [`docs/protocol`](docs/protocol/README.md),
 written from packet captures, public standards and observed behaviour of

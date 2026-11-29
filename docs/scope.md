@@ -16,8 +16,8 @@ done; a row without a passing test is not done, however complete the code looks.
 | Announce a source | Our published source is visible to every peer implementation in the matrix | done |
 | Resolve a name to an address | Name → host:port, including a source that restarted on a new port | done |
 | Interface selection | Works on a host with four interfaces, including virtual ones | done |
-| Discovery server: run | Peers register with us and find each other through us | planned |
-| Discovery server: join | We register with a peer's server and browse through it | planned |
+| Discovery server: run | Peers register with us and find each other through us | done (registration and finder roles of §3.8–3.11 over one TCP port; the trust handshake of §3.12 and the monitor roles of §3.14 are not implemented) |
+| Discovery server: join | We register with a peer's server and browse through it | done (a registration withdraws itself on drop; `Discovery::through_server` and `avconduit::server_sources` browse a server) |
 | Discovery server: monitor | Live per-source status (receivers, rate, tally) | planned |
 | Address-direct sessions | `ip:port` reaches a peer without any discovery | done |
 | Group filtering | Sources are only listed to receivers in a matching group | planned |
@@ -175,3 +175,5 @@ would do:
 6. **Captures last.** Where a peer disagrees, the packet decides.
 7. **No claim without a run.** A row moves to "done" only when a command that can
    be re-run proves it, and the command is written next to the row.
+
+What keeps each of these states honest, test by test, is in [erification.md](verification.md).

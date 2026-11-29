@@ -4,8 +4,9 @@
 //! Everything in this module is spelled exactly as the documents print it, so it
 //! belongs to the wire definition and to no other layer: the modules that build or
 //! read the documents name these constants instead of the protocol's words. The
-//! chapters are `control.md` §3.7 for the XML vocabulary and `discovery.md` §2 and
-//! §3.4 for the service type and the TXT keys.
+//! chapters are `control.md` §3.7 for the XML vocabulary, `discovery.md` §2 and
+//! §3.4 for the service type and the TXT keys, and `discovery.md` §3.8 to §3.11 for
+//! the discovery server's documents.
 
 // ---------------------------------------------------------------- control elements
 
@@ -132,6 +133,47 @@ pub const STREAM_TYPE_AUDIO: &str = "amc";
 /// Attribute of [`MULTICAST_ANNOUNCEMENT`] marking its streams as encrypted.
 pub const MULTICAST_ENCRYPTED: &str = "x_idn_mc";
 
+// ------------------------------------------------------------ discovery server
+
+/// The lone element a finder sends to subscribe, and again to ask for a fresh
+/// list (`discovery.md` §3.9, §3.11).
+pub const QUERY: &str = "query";
+
+/// Root element of the full source list a finder is sent (`discovery.md` §3.11).
+pub const SOURCES: &str = "sources";
+
+/// Root element of one registration, and of one entry in a finder message
+/// (`discovery.md` §3.10, §3.11).
+pub const SOURCE: &str = "source";
+
+/// Wrapper for a registration that appeared while a finder was subscribed
+/// (`discovery.md` §3.11).
+pub const ADD_SOURCE: &str = "add_source";
+
+/// Wrapper for a registration whose connection closed (`discovery.md` §3.11).
+pub const REMOVE_SOURCE: &str = "remove_source";
+
+/// Child element of [`SOURCE`] holding the full source name (`discovery.md` §3.10).
+pub const SOURCE_NAME: &str = "name";
+
+/// Child element of [`SOURCE`] holding the hint text, never a child element of its
+/// own (`discovery.md` §3.10).
+pub const SOURCE_METADATA: &str = "metadata";
+
+/// Child element of [`SOURCE`] holding the address as the server saw the
+/// registration (`discovery.md` §3.10).
+pub const SOURCE_ADDRESS: &str = "address";
+
+/// Child element of [`SOURCE`] holding the source's control port
+/// (`discovery.md` §3.10).
+pub const SOURCE_PORT: &str = "port";
+
+/// Child element of [`SOURCE`] wrapping the group names (`discovery.md` §3.10).
+pub const GROUPS: &str = "groups";
+
+/// Child element of [`GROUPS`] naming one group (`discovery.md` §3.10).
+pub const GROUP: &str = "group";
+
 // -------------------------------------------------------------------- discovery
 
 /// The service type sources are published under (`discovery.md` §2).
@@ -190,6 +232,17 @@ mod tests {
             (STREAM_TYPE_FULL, "vmchq"),
             (STREAM_TYPE_AUDIO, "amc"),
             (MULTICAST_ENCRYPTED, "x_idn_mc"),
+            (QUERY, "query"),
+            (SOURCES, "sources"),
+            (SOURCE, "source"),
+            (ADD_SOURCE, "add_source"),
+            (REMOVE_SOURCE, "remove_source"),
+            (SOURCE_NAME, "name"),
+            (SOURCE_METADATA, "metadata"),
+            (SOURCE_ADDRESS, "address"),
+            (SOURCE_PORT, "port"),
+            (GROUPS, "groups"),
+            (GROUP, "group"),
             (SERVICE_TYPE, "_ndi._tcp.local."),
             (TXT_GROUPS, "groups"),
             (GROUP_PUBLIC, "public"),

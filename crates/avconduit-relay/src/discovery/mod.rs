@@ -6,6 +6,12 @@
 //! opened on a discovered source ends up with a socket without the caller ever
 //! holding an address.
 //!
+//! [`server`] is the central registry of `discovery.md` §3.8 to §3.11, for networks
+//! where multicast is unavailable or unwanted. [`client`] is its other side: a source
+//! registers with [`Registration`] and withdraws itself by dropping it, while a
+//! browser asks for the current list with [`client::query`] or keeps a live view
+//! through [`ServerBrowser`].
+//!
 //! See `docs/protocol/discovery.md`: the service type of §2 and the TXT keys of §3.4.
 
 use std::collections::HashMap;
@@ -20,6 +26,18 @@ use avconduit_net::Queue;
 use avconduit_net::mdns::{DiscoveryEvent as MdnsEvent, Mdns, ServiceSpec};
 
 use crate::wire::names::{GROUP_PUBLIC, TXT_GROUPS};
+
+pub mod client;
+pub mod server;
+
+mod message;
+
+#[cfg(test)]
+mod tests;
+
+pub use client::{Registration, ServerBrowser};
+pub use message::SourceEntry;
+pub use server::Server;
 
 // The service type belongs to the wire definition; re-exported so that
 // `discovery::SERVICE_TYPE` stays the path a caller uses.
@@ -277,27 +295,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_locator_is_stable_and_distinct() {
-        let first = locator_of(&format!("HOST (Camera 1).{SERVICE_TYPE}"));
-        let again = locator_of(&format!("HOST (Camera 1).{SERVICE_TYPE}"));
-        let other = locator_of(&format!("HOST (Camera 2).{SERVICE_TYPE}"));
-
-        assert_eq!(first, again);
-        assert_ne!(first, other);
-    }
-
-    #[test]
-    fn the_published_name_reads_like_a_source() {
-        let host = host_name();
-
-        assert!(!host.is_empty());
-        assert!(!host.contains(' '));
-    }
 }
