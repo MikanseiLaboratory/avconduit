@@ -45,8 +45,18 @@
 //!   describes for such a receiver.
 //! - **Extension negotiation is ignored.** No extension token is advertised, so
 //!   every extension message (the clock ping, `stats/1`, `color`, and so on) is
-//!   ignored as §4.6 requires when the extension is inactive. A routing redirect is
-//!   logged and not followed: reconnecting by name is discovery's job.
+//!   ignored as §4.6 requires when the extension is inactive.
+//! - **A router is a source with no media that points elsewhere.** §3.7 describes the
+//!   routing message but not how a source becomes a router, so this layer adds
+//!   [`sender::Sender::bind_router`]: it keeps the session open after sending the
+//!   message, because the receiver still has to stop its streams on it, and it never
+//!   builds a media path of its own. §3.7 also fixes no hop bound for a receiver, so
+//!   [`receiver::MAX_ROUTING_HOPS`] is a local choice; a receiver follows the target
+//!   with the same connection loop it uses to reconnect, reports the hop in the log,
+//!   and exposes the message through
+//!   [`receiver::Receiver::last_routing`]. [`avconduit_core::ReceiverConfig::follow_routing`] can turn
+//!   following off, which is the documented choice of a receiver that keeps its own
+//!   source; such a receiver records the message and stays where it is.
 //! - **Audio frames carry the clock.** The header's timecode and timestamp are what a
 //!   receiver pairs audio to video by; all-zeroes reads as epoch-old media and is
 //!   discarded rather than played. Both directions work: a kind-5 frame is decoded and
@@ -156,5 +166,5 @@ mod tests;
 
 pub use encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
 pub use frame::{Connection, Frame, Limits};
-pub use receiver::Receiver;
+pub use receiver::{MAX_ROUTING_HOPS, Receiver, RoutingRedirect};
 pub use sender::Sender;

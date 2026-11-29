@@ -191,6 +191,9 @@ pub const SERVICE_TYPE: &str = "_ndi._tcp.local.";
 /// The TXT key naming the groups a source belongs to (`discovery.md` §3.4).
 pub const TXT_GROUPS: &str = "groups";
 
+/// The bare TXT key marking a source as a routing source (`discovery.md` §3.4).
+pub const TXT_ROUTING: &str = "routing";
+
 /// The one group this process's sources publish (`discovery.md` §3.4).
 pub const GROUP_PUBLIC: &str = "public";
 
@@ -257,6 +260,7 @@ mod tests {
             (GROUP, "group"),
             (SERVICE_TYPE, "_ndi._tcp.local."),
             (TXT_GROUPS, "groups"),
+            (TXT_ROUTING, "routing"),
             (GROUP_PUBLIC, "public"),
         ];
 

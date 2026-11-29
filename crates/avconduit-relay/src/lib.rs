@@ -47,27 +47,30 @@ impl BackendFactory for Relay {
         kinds: Kinds,
         config: &SenderConfig,
     ) -> Result<Arc<dyn MediaSink>, ConduitError> {
-        if kinds.is_empty() {
+        if kinds.is_empty() && config.routing.is_none() {
             return Err(ConduitError::Invalid(
-                "a source must carry video, audio or both (control.md §3.2)",
+                "a source must carry video, audio or both, or route to one that does \
+                 (control.md §3.2, §3.7)",
             ));
         }
 
         let interface = config.interface.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+        let address = std::net::SocketAddr::new(std::net::IpAddr::V4(interface), 0);
         // UNVERIFIED: SenderConfig has no port and this layer does not announce, so
         // the source takes an ephemeral port and a caller reads `local_addr`.
-        let sender = session::Sender::bind_named(
-            std::net::SocketAddr::new(std::net::IpAddr::V4(interface), 0),
-            name,
-        )?;
+        let sender = match &config.routing {
+            Some(target) => session::Sender::bind_router_named(address, name, target.clone())?,
+            None => session::Sender::bind_named(address, name)?,
+        };
 
         // Announce only once the port is known: the record carries it, and a source
         // nobody can resolve is the same as no source.
-        let announcement = match discovery::Announcement::publish(
+        let announcement = match discovery::Announcement::publish_with_routing(
             name,
             sender.local_addr().port(),
             &config.groups,
             config.interface,
+            config.routing.is_some(),
         ) {
             Ok(announcement) => Some(announcement),
             Err(error) => {

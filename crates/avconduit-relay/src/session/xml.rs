@@ -127,6 +127,20 @@ pub fn enabled_streams(video: bool, audio: bool, text: bool) -> String {
     )
 }
 
+/// The message with which a routing source sends a receiver to the real source
+/// (`control.md` §3.7).
+///
+/// It is carried as a kind-3 frame and names the target's socket address in the `ip`
+/// attribute. When the router knows the target's display name, that goes in the
+/// `name` attribute next to it; attribute order is not significant on receipt.
+#[must_use]
+pub fn routing(ip: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) => element(names::ROUTING, &[(names::IP, ip), (names::NAME, name)]),
+        None => element(names::ROUTING, &[(names::IP, ip)]),
+    }
+}
+
 /// The capabilities a source advertises, one attribute per capability (`control.md`
 /// §3.7).
 #[must_use]
@@ -566,6 +580,21 @@ mod tests {
     }
 
     #[test]
+    fn a_routing_redirect_has_the_documented_bytes() {
+        assert_eq!(
+            routing("1.2.3.4:5961", Some("OTHER (source)")),
+            documented_bytes(
+                names::ROUTING,
+                &[(names::IP, "1.2.3.4:5961"), (names::NAME, "OTHER (source)"),]
+            )
+        );
+        assert_eq!(
+            routing("192.0.2.1:5961", None),
+            documented_bytes(names::ROUTING, &[(names::IP, "192.0.2.1:5961")])
+        );
+    }
+
+    #[test]
     fn tally_has_the_documented_bytes() {
         assert_eq!(
             tally(false, false),
@@ -604,6 +633,7 @@ mod tests {
             enabled_streams(true, false, true),
             tally(true, false),
             tally_echo(false, true),
+            routing("192.0.2.1:5961", Some("OTHER (source)")),
         ];
 
         for document in documents {

@@ -63,6 +63,11 @@ pub struct BackendSource {
     /// A discovery server carries no attributes, so a source found through one has an
     /// empty list. A bare key has an empty value.
     pub attributes: Vec<(String, String)>,
+    /// Whether the source advertised the bare `routing` key (`discovery.md` §3.4).
+    ///
+    /// A discovery server carries no attributes, so a source found through one is never
+    /// reported as a router here.
+    pub routing: bool,
 }
 
 impl BackendSource {
@@ -75,7 +80,16 @@ impl BackendSource {
             caps,
             groups: Vec::new(),
             attributes: Vec::new(),
+            routing: false,
         }
+    }
+
+    /// Marks the source as a routing source (`discovery.md` §3.4).
+    #[must_use]
+    pub fn with_routing(mut self, routing: bool) -> Self {
+        self.routing = routing;
+
+        self
     }
 
     /// Sets the groups the source advertises.

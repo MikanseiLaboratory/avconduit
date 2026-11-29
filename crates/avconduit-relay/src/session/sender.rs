@@ -28,6 +28,13 @@
 //! the lowest quality any active session asked for — one [`StreamQuality::Reduced`]
 //! request gives every receiver the reduced picture until that session leaves — and
 //! [`Sender::stream_quality`] reports the choice. See [`StreamQuality`] for the policy.
+//!
+//! A router is the same source with a target instead of media
+//! ([`Sender::bind_router`]). It writes its version, then the routing message of §3.7
+//! naming the target, and keeps the session open: §3.7 has the receiver stop its
+//! streams on that connection before it opens the new one, so closing immediately
+//! would race the receiver's work. A router never marks a session active, so no
+//! picture or block is ever written on it.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -38,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, MediaSink, Metadata,
-    Statistics, StreamQuality, StreamStats, VideoFrame,
+    RoutingTarget, Statistics, StreamQuality, StreamStats, VideoFrame,
 };
 
 use super::audio;
@@ -95,6 +102,13 @@ pub struct Sender {
 struct Shared {
     /// The name to report in the identify element.
     name: String,
+
+    /// Where this source forwards receivers, when it is a router (`control.md` §3.7).
+    ///
+    /// A router carries no media: every receiver that connects is sent the routing
+    /// message and the source never builds a media path. Held behind a mutex so a
+    /// router can be pointed at a new target while it is running.
+    routing: Mutex<Option<RoutingTarget>>,
 
     /// The picture encoder in use.
     encoder: Arc<dyn PictureEncoder>,
@@ -239,11 +253,61 @@ impl Sender {
         name: &str,
         encoder: Arc<dyn PictureEncoder>,
     ) -> Result<Self, ConduitError> {
+        Self::bind_routing(addr, name, encoder, None)
+    }
+
+    /// Listens on `addr` as a routing source that points every receiver at `target`
+    /// (`control.md` §3.7).
+    ///
+    /// Such a source carries no media of its own. Every receiver that connects is
+    /// sent the routing message naming `target`, and every enabled-streams element it
+    /// sends back leaves the media path idle. The session is kept open after the
+    /// message, because the receiver still has to stop the streams on that connection
+    /// before it opens the new session; the source itself never writes media on it.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Sender::bind`], and [`ConduitError::Config`] when the
+    /// target's address is empty.
+    pub fn bind_router(
+        addr: impl ToSocketAddrs,
+        target: RoutingTarget,
+    ) -> Result<Self, ConduitError> {
+        Self::bind_router_named(addr, SOURCE_NAME, target)
+    }
+
+    /// The named form of [`Sender::bind_router`].
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Sender::bind_router`].
+    pub fn bind_router_named(
+        addr: impl ToSocketAddrs,
+        name: &str,
+        target: RoutingTarget,
+    ) -> Result<Self, ConduitError> {
+        if target.address.trim().is_empty() {
+            return Err(ConduitError::Config(
+                "a routing source needs a target address".to_owned(),
+            ));
+        }
+
+        Self::bind_routing(addr, name, Arc::new(ShqEncoder), Some(target))
+    }
+
+    /// The one constructor: a source, optionally a router.
+    fn bind_routing(
+        addr: impl ToSocketAddrs,
+        name: &str,
+        encoder: Arc<dyn PictureEncoder>,
+        routing: Option<RoutingTarget>,
+    ) -> Result<Self, ConduitError> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
         let shared = Arc::new(Shared {
             name: name.to_owned(),
+            routing: Mutex::new(routing),
             encoder,
             sessions: Mutex::new(Vec::new()),
             echoed: Mutex::new(Tally::default()),
@@ -267,6 +331,46 @@ impl Sender {
             shared,
             session: Mutex::new(Some(session)),
         })
+    }
+
+    /// Whether this source is a router that forwards receivers instead of carrying
+    /// media.
+    pub fn is_router(&self) -> bool {
+        self.shared.is_router()
+    }
+
+    /// The source this router points its receivers at, if it is a router.
+    pub fn routing_target(&self) -> Option<RoutingTarget> {
+        self.shared.routing_target()
+    }
+
+    /// Points an existing router at another source.
+    ///
+    /// Sessions that are already open keep the target they were told about; every
+    /// receiver that connects from now on is sent the new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Config`] when the target's address is empty, and when
+    /// this source was not created as a router.
+    pub fn set_routing_target(&self, target: RoutingTarget) -> Result<(), ConduitError> {
+        if target.address.trim().is_empty() {
+            return Err(ConduitError::Config(
+                "a routing source needs a target address".to_owned(),
+            ));
+        }
+
+        let mut routing = lock(&self.shared.routing);
+
+        if routing.is_none() {
+            return Err(ConduitError::Config(
+                "this source was not created as a router".to_owned(),
+            ));
+        }
+
+        *routing = Some(target);
+
+        Ok(())
     }
 
     /// The address the source is listening on.
@@ -334,6 +438,16 @@ impl Sender {
 }
 
 impl Shared {
+    /// The target this source forwards receivers to, when it is a router.
+    fn routing_target(&self) -> Option<RoutingTarget> {
+        lock(&self.routing).clone()
+    }
+
+    /// Whether this source is a router.
+    fn is_router(&self) -> bool {
+        lock(&self.routing).is_some()
+    }
+
     /// Registers one session unless a limit of §2.2 has been reached.
     ///
     /// The check and the insertion happen under one lock, so a burst of connections
@@ -997,6 +1111,27 @@ fn serve(stream: TcpStream, shared: &Shared, session: &Arc<Session>) {
         return;
     }
 
+    // A router says where the real source is before it reads the receiver's opening
+    // sequence, so every receiver that connects gets the message even if it never
+    // gets as far as its identify element. §3.7 carries the redirect as a kind-3
+    // frame. The session is deliberately kept open afterwards: the receiver has to
+    // stop its streams on this connection before it moves.
+    if let Some(target) = shared.routing_target() {
+        let document = xml::routing(&target.address, target.name.as_deref());
+
+        if let Err(error) = write_text(session, Kind::Metadata, &document) {
+            log::warn!("cannot point a receiver at {}: {error}", target.address);
+
+            return;
+        }
+
+        log::debug!(
+            "pointed the receiver at {} ({})",
+            target.address,
+            target.name.as_deref().unwrap_or("no name")
+        );
+    }
+
     // Step 3 of §4.3: a peer that sends nothing for ten seconds is dropped. The
     // budget is measured from the start of the wait and, as in §5.3, a frame that has
     // started is allowed to finish.
@@ -1091,6 +1226,13 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                         return false;
                     }
 
+                    if shared.is_router() {
+                        // A router has no media and no quality to change, so it has no
+                        // capabilities to advertise and no tally to echo. It has already
+                        // sent the routing message that is the whole of its business.
+                        return true;
+                    }
+
                     // Step 4 of §4.3 also allows the source to say what it can do.
                     // This one changes quality slowly and nothing else, which is what a
                     // receiver needs before asking for a lower bitrate.
@@ -1180,6 +1322,16 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                     true
                 }
                 names::ENABLED_STREAMS => {
+                    if shared.is_router() {
+                        // §3.7: a routing source carries no media. The receiver's
+                        // all-false element after the redirect lands here, and so would
+                        // an element that asked for media before it processed the
+                        // redirect: neither may build a path on a router.
+                        session.active.store(false, Ordering::Relaxed);
+
+                        return true;
+                    }
+
                     // Step 6 of §4.3: with no transport attributes this is the inline
                     // path. §3.7 lets a receiver decline one kind; this layer keeps
                     // one "built the path" flag per session (§2.2) and writes both

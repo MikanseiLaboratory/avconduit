@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use avconduit::{
     AudioFrame, ConduitError, Discovery, DiscoveryConfig, Kinds, PictureInfo, PixelFormat,
-    Receiver, ReceiverConfig, ReconnectPolicy, SampleFormat, Sender, SenderConfig, StreamQuality,
-    Transport, VideoFrame, available_transports,
+    Receiver, ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, Sender, SenderConfig,
+    StreamQuality, Transport, VideoFrame, available_transports,
 };
 
 #[test]
@@ -345,6 +345,44 @@ fn a_receiver_can_ask_for_the_reduced_stream_over_the_facade() {
     let restored = round_trip(&sender, &receiver, &grey(64, 16), (64, 16));
 
     assert_eq!(restored.height(), 16);
+}
+
+/// A facade source configured as a router points a receiver at the real source, which
+/// is how `SenderConfig::routing` and `ReceiverConfig::follow_routing` meet.
+#[cfg(feature = "relay")]
+#[test]
+fn a_facade_router_points_at_a_real_source() {
+    let source = Sender::create("Quality Source", Kinds::video(), SenderConfig::default())
+        .expect("a video source");
+    let source_port = source.port().expect("the source listens");
+
+    let router = Sender::create(
+        "Router",
+        Kinds::empty(),
+        SenderConfig::default().with_routing(
+            RoutingTarget::new(format!("127.0.0.1:{source_port}")).with_name("Quality Source"),
+        ),
+    )
+    .expect("a routing source");
+    let router_port = router.port().expect("the router listens");
+
+    assert!(
+        router.kinds().is_empty(),
+        "a routing source must not report media of its own"
+    );
+
+    let receiver = Receiver::open_at(
+        &format!("127.0.0.1:{router_port}"),
+        ReceiverConfig {
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver to the router");
+
+    let picture = round_trip(&source, &receiver, &grey(64, 16), (64, 16));
+
+    assert_eq!((picture.width(), picture.height()), (64, 16));
 }
 
 #[cfg(feature = "relay")]

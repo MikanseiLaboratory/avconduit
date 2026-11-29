@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use avconduit_core::{
     AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds,
     MediaSink, MediaSource, Metadata, PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy,
-    SampleFormat, State, StreamQuality, VideoFrame,
+    RoutingTarget, SampleFormat, State, StreamQuality, VideoFrame,
 };
 
-use super::receiver::Receiver;
+use super::receiver::{MAX_ROUTING_HOPS, Receiver, RoutingRedirect};
 use super::sender::{MAX_SESSIONS_PER_ADDRESS, Sender};
 use crate::wire::names;
 
@@ -1622,4 +1622,198 @@ fn a_source_may_carry_audio_only() {
             received = true;
         }
     }
+}
+
+/// Waits until the receiver has seen a routing message, and returns it.
+fn next_routing(receiver: &Receiver) -> RoutingRedirect {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        if let Some(routing) = receiver.last_routing() {
+            return routing;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the receiver never saw a routing message"
+        );
+
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Waits until the receiver reports that it is gone, and returns the routing message
+/// behind that end.
+fn disconnected_after_routing(receiver: &Receiver) -> RoutingRedirect {
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(!remaining.is_zero(), "the receiver never stopped");
+
+        match receiver.recv(remaining.min(POLL)) {
+            Some(Event::State(State::Disconnected)) => {
+                return receiver
+                    .last_routing()
+                    .expect("a receiver that stops on routing saw a routing message");
+            }
+            Some(Event::Video(_)) => panic!("a looping router delivered a picture"),
+            Some(_) | None => {}
+        }
+    }
+}
+
+/// One router that points at a real source: the receiver connecting to the router
+/// ends up receiving the real source's picture (`control.md` §3.7).
+#[test]
+fn a_receiver_follows_a_router_to_the_real_source() {
+    let (source, source_target) = source();
+    let router = Sender::bind_router(
+        "127.0.0.1:0",
+        RoutingTarget::new(source_target.clone()).with_name("REAL (source)"),
+    )
+    .expect("bind the router");
+
+    let receiver = Receiver::connect_with(&router.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver to the router");
+
+    send_picture(&source, &mid_grey(64, 16));
+
+    let picture = next_picture(&receiver);
+
+    assert_eq!((picture.width(), picture.height()), (64, 16));
+
+    let routing = next_routing(&receiver);
+
+    assert_eq!(routing.ip, source_target);
+    assert_eq!(routing.name.as_deref(), Some("REAL (source)"));
+    assert!(routing.followed);
+    assert_eq!(routing.hop, 1);
+    assert_eq!(receiver.routing_hops(), 1);
+    assert!(!router.is_active(), "a router carried media of its own");
+}
+
+/// A chain of two routers ends at the real source, and both hops are counted.
+#[test]
+fn a_chain_of_two_routers_ends_at_the_real_source() {
+    let (source, source_target) = source();
+    let second = Sender::bind_router("127.0.0.1:0", RoutingTarget::new(source_target.clone()))
+        .expect("bind the second router");
+    let first = Sender::bind_router(
+        "127.0.0.1:0",
+        RoutingTarget::new(second.local_addr().to_string()),
+    )
+    .expect("bind the first router");
+
+    let receiver = Receiver::connect_with(&first.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver to the first router");
+
+    send_picture(&source, &mid_grey(64, 16));
+
+    let picture = next_picture(&receiver);
+
+    assert_eq!((picture.width(), picture.height()), (64, 16));
+    assert_eq!(receiver.routing_hops(), 2);
+
+    let routing = next_routing(&receiver);
+
+    assert_eq!(routing.ip, source_target);
+    assert!(routing.followed);
+    assert_eq!(routing.hop, 2);
+}
+
+/// Two routers that point at each other stop after the hop limit and report the
+/// failure instead of looping.
+#[test]
+fn two_routers_that_point_at_each_other_stop_at_the_hop_limit() {
+    // The first router cannot name the second before the second has a port, so it is
+    // pointed at a dead address and corrected once both exist. The message a receiver
+    // gets is always the current target, which is what this test exercises.
+    let first = Sender::bind_router("127.0.0.1:0", RoutingTarget::new("127.0.0.1:9"))
+        .expect("bind the first router");
+    let second = Sender::bind_router(
+        "127.0.0.1:0",
+        RoutingTarget::new(first.local_addr().to_string()),
+    )
+    .expect("bind the second router");
+
+    first
+        .set_routing_target(RoutingTarget::new(second.local_addr().to_string()))
+        .expect("point the first router at the second");
+
+    let receiver = Receiver::connect_with(&first.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver to the loop");
+
+    let stopped = disconnected_after_routing(&receiver);
+
+    assert_eq!(
+        receiver.routing_hops(),
+        MAX_ROUTING_HOPS,
+        "the receiver did not follow exactly the allowed number of hops"
+    );
+    assert_eq!(
+        stopped.hop,
+        MAX_ROUTING_HOPS + 1,
+        "the failure was not reported at the hop after the limit"
+    );
+    assert!(
+        !stopped.followed,
+        "the receiver followed the message that exceeded the hop limit"
+    );
+    assert!(
+        !first.is_active() && !second.is_active(),
+        "a router in the loop built a media path"
+    );
+}
+
+/// A receiver told not to follow routing stays on the router and reports what it was
+/// offered (`control.md` §3.7).
+#[test]
+fn a_receiver_that_does_not_follow_routing_keeps_the_router() {
+    let target = "127.0.0.1:9";
+    let router = Sender::bind_router_named(
+        "127.0.0.1:0",
+        "ROUTER (source)",
+        RoutingTarget::new(target).with_name("OTHER (source)"),
+    )
+    .expect("bind the router");
+
+    let config = ReceiverConfig {
+        follow_routing: false,
+        ..no_reconnect()
+    };
+    let receiver = Receiver::connect_with(&router.local_addr().to_string(), &config)
+        .expect("connect the receiver to the router");
+
+    let routing = next_routing(&receiver);
+
+    assert_eq!(routing.ip, target);
+    assert_eq!(routing.name.as_deref(), Some("OTHER (source)"));
+    assert_eq!(routing.hop, 1);
+    assert!(
+        !routing.followed,
+        "a receiver configured to keep its own choice followed the message"
+    );
+    assert_eq!(receiver.routing_hops(), 0);
+
+    // It stayed on the router: the router's identify element is what the session
+    // carries, and nothing moved it to the (dead) target.
+    let deadline = Instant::now() + TIMEOUT;
+
+    while receiver.peer_name().as_deref() != Some("ROUTER (source)") {
+        assert!(
+            Instant::now() < deadline,
+            "the receiver left the router instead of keeping its own choice"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    assert_eq!(
+        receiver.peer_name().as_deref(),
+        Some("ROUTER (source)"),
+        "the receiver is no longer on the router"
+    );
+    assert_eq!(receiver.routing_hops(), 0);
 }

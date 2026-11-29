@@ -49,6 +49,41 @@ impl Default for DiscoveryConfig {
     }
 }
 
+/// The source a routing source points its receivers at (`control.md` §3.7).
+///
+/// A routing source carries no media of its own: every receiver that connects is
+/// told where the real source is and opens a new session there. The address is the
+/// value of the routing message's `ip` attribute; the name is the `name` attribute
+/// that describes the target to a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutingTarget {
+    /// The target's socket address, as a receiver will dial it.
+    pub address: String,
+
+    /// The target's display name, when the router knows it.
+    pub name: Option<String>,
+}
+
+impl RoutingTarget {
+    /// A target known by its socket address.
+    #[must_use]
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            name: None,
+        }
+    }
+
+    /// The same target, with the name to put in the routing message's `name`
+    /// attribute.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+
+        self
+    }
+}
+
 /// How a sender behaves.
 #[derive(Clone, Debug)]
 pub struct SenderConfig {
@@ -71,6 +106,14 @@ pub struct SenderConfig {
     /// the source is not in does not. Empty means the source belongs to no group, which
     /// is not the same as the default.
     pub groups: Vec<String>,
+
+    /// Makes this source a routing source that points at `RoutingTarget`.
+    ///
+    /// Such a source carries no media of its own (`control.md` §3.7): a receiver that
+    /// connects is sent the routing message, stops the streams on that connection and
+    /// opens a new session to the target. Its announcement carries the bare `routing`
+    /// key (`discovery.md` §3.4), and its media kinds may therefore be empty.
+    pub routing: Option<RoutingTarget>,
 }
 
 impl Default for SenderConfig {
@@ -81,6 +124,7 @@ impl Default for SenderConfig {
             passphrase: None,
             queue_depth: 4,
             groups: alloc::vec![String::from("public")],
+            routing: None,
         }
     }
 }
@@ -127,6 +171,15 @@ pub struct ReceiverConfig {
     pub reconnect: ReconnectPolicy,
     /// Opens a protected session when the transport supports it.
     pub passphrase: Option<Arc<str>>,
+
+    /// Whether a routing message from the source is followed (`control.md` §3.7).
+    ///
+    /// The default is `true`: a receiver that connects to a router follows it to the
+    /// source the router names. A caller that must keep the endpoint it chose can set
+    /// this to `false`; the routing message is then reported and logged, and the
+    /// session stays where it is. The documents say a receiver that does not follow
+    /// routing keeps its own choice and that the behaviour must be documented.
+    pub follow_routing: bool,
 }
 
 impl Default for ReceiverConfig {
@@ -138,6 +191,7 @@ impl Default for ReceiverConfig {
             audio_max_latency: Duration::from_millis(100),
             reconnect: ReconnectPolicy::default(),
             passphrase: None,
+            follow_routing: true,
         }
     }
 }
@@ -151,6 +205,22 @@ impl SenderConfig {
         S: Into<String>,
     {
         self.groups = groups.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Makes this source a routing source pointing at `target`.
+    #[must_use]
+    pub fn with_routing(mut self, target: RoutingTarget) -> Self {
+        self.routing = Some(target);
+        self
+    }
+}
+
+impl ReceiverConfig {
+    /// Chooses whether a routing message from the source is followed.
+    #[must_use]
+    pub fn with_follow_routing(mut self, follow: bool) -> Self {
+        self.follow_routing = follow;
         self
     }
 }
@@ -173,5 +243,28 @@ mod tests {
             ReceiverConfig::default().audio_max_latency,
             Duration::from_millis(100)
         );
+    }
+
+    #[test]
+    fn a_receiver_follows_routing_by_default() {
+        assert!(ReceiverConfig::default().follow_routing);
+        assert!(
+            !ReceiverConfig::default()
+                .with_follow_routing(false)
+                .follow_routing
+        );
+    }
+
+    #[test]
+    fn a_routing_target_carries_an_address_and_an_optional_name() {
+        let target = RoutingTarget::new("192.0.2.1:5961");
+
+        assert_eq!(target.address, "192.0.2.1:5961");
+        assert_eq!(target.name, None);
+        assert_eq!(
+            target.with_name("STUDIO (Main)").name,
+            Some(String::from("STUDIO (Main)"))
+        );
+        assert!(SenderConfig::default().routing.is_none());
     }
 }

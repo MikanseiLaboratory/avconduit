@@ -170,6 +170,13 @@ pub struct SourceInfo {
     /// bare key has an empty value. Keys are matched exactly and case-sensitively by
     /// [`SourceInfo::attribute`].
     pub attributes: Vec<(String, String)>,
+
+    /// Whether the source advertises the bare `routing` key (`discovery.md` §3.4).
+    ///
+    /// A routing source forwards receivers to another source instead of carrying
+    /// media. The raw key is still in [`SourceInfo::attributes`]; this is the same
+    /// fact as a first-class answer for a caller that is choosing where to connect.
+    pub routing: bool,
 }
 
 impl SourceInfo {
@@ -186,7 +193,16 @@ impl SourceInfo {
             caps,
             groups: Vec::new(),
             attributes: Vec::new(),
+            routing: false,
         }
+    }
+
+    /// Marks the source as a routing source.
+    #[must_use]
+    pub fn with_routing(mut self, routing: bool) -> Self {
+        self.routing = routing;
+
+        self
     }
 
     /// Sets the groups the source advertises.
@@ -227,6 +243,14 @@ impl SourceInfo {
             .iter()
             .find(|(candidate, _)| candidate == key)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// Whether this source is a routing source (`discovery.md` §3.4).
+    ///
+    /// A router carries no media of its own; opening it makes the receiver follow the
+    /// source it names.
+    pub fn is_router(&self) -> bool {
+        self.routing
     }
 
     /// Whether this source advertises the group `group`.
@@ -341,6 +365,16 @@ mod tests {
         assert!(!source.in_group("public"));
         assert!(!source.in_group(""));
         assert!(!source.in_any_group(&["public"]));
+    }
+
+    #[test]
+    fn a_routing_source_is_an_answer_not_only_a_raw_attribute() {
+        let source = source_with(["public".to_owned()])
+            .with_attributes([("routing".to_owned(), String::new())])
+            .with_routing(true);
+
+        assert!(source.is_router());
+        assert_eq!(source.attribute("routing"), Some(""));
     }
 
     #[test]

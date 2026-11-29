@@ -48,6 +48,13 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The facade exposes the quality request and the reduced size reaches the caller | `tests/facade.rs::a_receiver_can_ask_for_the_reduced_stream_over_the_facade` |
 | The quality a receiver asked for survives a reconnect | `session::tests::the_requested_quality_survives_a_reconnect` |
 | A clean end is reported as such | `session::tests::a_closed_source_is_reported_as_a_clean_end` |
+| A receiver follows a router to the real source and receives its picture | `session::tests::a_receiver_follows_a_router_to_the_real_source` |
+| A chain of two routers ends at the real source, with both hops counted | `session::tests::a_chain_of_two_routers_ends_at_the_real_source` |
+| Two routers that point at each other stop at the hop limit and report the failure instead of looping | `session::tests::two_routers_that_point_at_each_other_stop_at_the_hop_limit` |
+| A receiver told not to follow routing stays on the router and reports the message and hop it was offered | `session::tests::a_receiver_that_does_not_follow_routing_keeps_the_router` |
+| A routing source advertises the bare `routing` key, and a browser exposes the fact as more than a raw attribute | `discovery::tests::a_routing_source_advertises_the_bare_routing_key`, `discovery::tests::the_browser_keeps_the_groups_and_attributes_of_a_txt_record` |
+| A source configured as a router through the facade points a receiver at a real source | `tests/facade.rs::a_facade_router_points_at_a_real_source` |
+| A routing message has the documented element and attribute names | `session::xml::tests::a_routing_redirect_has_the_documented_bytes` |
 | A published source advertises the groups it was given | `discovery::tests::a_source_advertises_the_groups_it_publishes_into` |
 | An audio-only stream delivers every block, none dropped | `tests/sync.rs::an_audio_only_stream_delivers_every_block_and_drops_none` |
 | Audio before the first picture goes out alone, later blocks pair | `tests/sync.rs::audio_before_the_first_picture_goes_out_alone_and_the_later_blocks_pair` |
@@ -110,6 +117,15 @@ implementations are not redistributable. What is repeatable in this repository i
 - Zero-copy send: the claim is code shape. No test counts allocations, and the codec
   still builds the bytes it encodes; what is gone is the transport copying a finished
   payload into a staging buffer before writing it.
+- The routing hop limit is a local choice: `control.md` §3.7 has a receiver follow a
+  router but fixes no bound, so `session::MAX_ROUTING_HOPS = 8` is this
+  implementation's number. The tests prove a loop stops at that number, not that a
+  peer implementation would choose the same one.
+- A routing source keeps the session open after pointing. The documents say the
+  receiver must stop its streams on that connection before opening the new session but
+  do not say the router closes it; keeping it open lets the all-false element arrive
+  and is what this implementation does. A source that closes immediately after the
+  message is not exercised.
 - What a discovered source carries: the record's documented keys are the groups, the
   listing port, the routing marker and the extension tokens — there is no key for the
   stream kinds. A browse result therefore describes every source the same way, and a

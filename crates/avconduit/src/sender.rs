@@ -25,22 +25,42 @@ pub struct Sender {
 impl Sender {
     /// Creates a source with the given name.
     ///
+    /// [`SenderConfig::routing`] turns it into a routing source: it carries no media
+    /// of its own, every receiver that connects is sent the routing message of
+    /// `control.md` §3.7, and its announcement carries the bare `routing` key of
+    /// `discovery.md` §3.4. An empty set of media kinds is accepted in that case and
+    /// refused otherwise.
+    ///
     /// # Errors
     ///
-    /// Returns [`ConduitError::Config`] for an empty name or an empty set of
-    /// media kinds, and [`ConduitError::BackendUnavailable`] when the requested
-    /// transport is not compiled in.
+    /// Returns [`ConduitError::Config`] for an empty name, an empty set of media kinds
+    /// without a routing target, or a routing target with no address, and
+    /// [`ConduitError::BackendUnavailable`] when the requested transport is not
+    /// compiled in.
     pub fn create(name: &str, kinds: Kinds, config: SenderConfig) -> Result<Self, ConduitError> {
         if name.is_empty() {
             return Err(ConduitError::config("a source needs a name"));
         }
 
-        if kinds.is_empty() {
+        let routing = config.routing.is_some();
+
+        if kinds.is_empty() && !routing {
             return Err(ConduitError::config(
-                "a source must carry at least one media kind",
+                "a source must carry at least one media kind, or route to one that does",
             ));
         }
 
+        if let Some(target) = &config.routing
+            && target.address.trim().is_empty()
+        {
+            return Err(ConduitError::config(
+                "a routing source needs a target address",
+            ));
+        }
+
+        // A routing source carries no media of its own, whatever kinds the caller
+        // named for a source that is not one.
+        let kinds = if routing { Kinds::empty() } else { kinds };
         let transport = config.transport.unwrap_or(Transport::Relay);
         let sink = crate::registry::factory(transport)?.create_sink(name, kinds, &config)?;
 
@@ -89,6 +109,9 @@ impl Sender {
     }
 
     /// The media this source carries.
+    ///
+    /// Empty for a routing source, which carries no media of its own and only points
+    /// receivers at the source that does.
     pub fn kinds(&self) -> Kinds {
         self.kinds
     }

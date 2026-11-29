@@ -19,12 +19,23 @@
 //! choice is held in the session, exposed by [`Receiver::requested_quality`], and asked
 //! for again by the opening sequence after a reconnect.
 //!
+//! A source that is a router sends the routing message of §3.7 instead of carrying
+//! media. The receiver sends an all-false enabled-streams element back on that session,
+//! then opens a new session to the address the message named; it does not start a
+//! second connection loop, it reuses the one that reconnects. The number of hops is
+//! bounded by [`MAX_ROUTING_HOPS`], so two routers that point at each other stop with
+//! [`State::Disconnected`] rather than looping forever. A caller that sets
+//! [`ReceiverConfig::follow_routing`] to `false` keeps the endpoint it chose: the
+//! message is recorded in [`Receiver::last_routing`] and logged, and the session
+//! stays where it is. This is the documented choice a receiver that does not follow
+//! routing makes.
+//!
 //! End of stream exactly at a frame boundary is the clean end of §4.4 and becomes
 //! [`Event::State`] with [`State::Disconnected`]; end of stream inside a frame and
 //! any oversized header ends the session the same way, having been logged. When the
-//! configured policy asks for it, the receiver reconnects to the same address with an
-//! exponential backoff and reports each attempt as
-//! [`State::Reconnecting`]; reconnecting by
+//! configured policy asks for it, the receiver reconnects to the address it is using
+//! — the routing target once a redirect was followed — with an exponential backoff
+//! and reports each attempt as [`State::Reconnecting`]; reconnecting by
 //! address rather than by name is this layer's choice, because it never resolved a
 //! name. See [`super`] for the full list of gaps.
 
@@ -73,6 +84,29 @@ const DEFERRED_EVENTS: usize = 64;
 /// The documents do not fix a receiver's name; this is a local choice.
 // UNVERIFIED: §3.7 gives the shape of a name, not its value.
 const RECEIVER_NAME: &str = "AVCONDUIT (receiver)";
+
+/// How many routing hops one receiver follows before it gives up.
+///
+/// `control.md` §3.7 has a receiver follow the source a router names but fixes no
+/// bound. A finite bound is what stops two routers that point at each other; this is
+/// a local choice, and the hop number is logged for every redirect.
+pub const MAX_ROUTING_HOPS: u32 = 8;
+
+/// One routing message a receiver was sent, as it understood it (`control.md` §3.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutingRedirect {
+    /// The address from the message's `ip` attribute.
+    pub ip: String,
+
+    /// The name from the message's `name` attribute, when the source sent one.
+    pub name: Option<String>,
+
+    /// The hop this message would be (or was), counted from one.
+    pub hop: u32,
+
+    /// Whether this receiver followed it.
+    pub followed: bool,
+}
 
 /// A source the caller reads from, as a [`MediaSource`].
 pub struct Receiver {
@@ -134,6 +168,15 @@ struct Shared {
     /// the opening sequence of a new session asks for it again.
     requested_quality: Mutex<StreamQuality>,
 
+    /// Whether a routing message is followed (`control.md` §3.7).
+    ///
+    /// Held here because the text handler, not the reconnecting loop, sees the
+    /// message and decides whether the session moves.
+    follow_routing: bool,
+
+    /// The routing messages seen and the hops followed so far.
+    routing: Mutex<Routing>,
+
     /// The header of the most recent picture, for the tests that check what the source
     /// put on the wire. Not kept in a build that has no tests to read it.
     #[cfg(test)]
@@ -156,6 +199,22 @@ struct Shared {
 
     /// Audio blocks dropped.
     audio_dropped: AtomicU64,
+}
+
+/// The receiver's routing state across sessions (`control.md` §3.7).
+#[derive(Default)]
+struct Routing {
+    /// How many routing redirects have been followed.
+    hops: u32,
+
+    /// The most recent routing message, whether it was followed or not.
+    last: Option<RoutingRedirect>,
+
+    /// The address the reading thread should open after it leaves this session.
+    ///
+    /// Set by the text handler, which owns the decision, and taken by the reading
+    /// loop, which owns the connection.
+    pending: Option<String>,
 }
 
 /// What the source has said about itself in text frames (`control.md` §3.7).
@@ -203,6 +262,8 @@ impl Receiver {
             closed: AtomicBool::new(false),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
+            follow_routing: config.follow_routing,
+            routing: Mutex::new(Routing::default()),
             #[cfg(test)]
             last_header: Mutex::new(None),
             video_frames: AtomicU64::new(0),
@@ -279,6 +340,24 @@ impl Receiver {
     /// survives a reconnect because it is what the opening sequence asks for.
     pub fn requested_quality(&self) -> StreamQuality {
         *lock(&self.shared.requested_quality)
+    }
+
+    /// The most recent routing message this receiver was sent.
+    ///
+    /// `None` until a source sends one. A message that was not followed — because
+    /// [`ReceiverConfig::follow_routing`] is `false`, or because it was the one that
+    /// exceeded [`MAX_ROUTING_HOPS`] — is reported here too, with
+    /// [`RoutingRedirect::followed`] telling the two cases apart.
+    pub fn last_routing(&self) -> Option<RoutingRedirect> {
+        lock(&self.shared.routing).last.clone()
+    }
+
+    /// How many routing hops this receiver has followed.
+    ///
+    /// A chain of two routers that ends at a real source leaves this at two. It never
+    /// exceeds [`MAX_ROUTING_HOPS`].
+    pub fn routing_hops(&self) -> u32 {
+        lock(&self.shared.routing).hops
     }
 
     /// Asks the running source for a keyframe (`control.md` §3.7).
@@ -555,11 +634,17 @@ fn open_session(
     Ok(connection)
 }
 
-/// Reads frames, and reconnects with a backoff when the session ends (§4.4).
+/// Reads frames, follows a routing redirect, and reconnects with a backoff when the
+/// session ends (§4.4).
+///
+/// A redirect and a lost source both leave the same inner loop and enter the same
+/// reconnect code; the only difference is that a redirect changes the address and
+/// opens the new session at once, while a lost source keeps the address and waits out
+/// its backoff.
 fn read_loop(
     mut connection: Connection,
     shared: Arc<Shared>,
-    target: String,
+    mut target: String,
     config: ReceiverConfig,
 ) {
     let mut attempt: u32 = 0;
@@ -571,11 +656,11 @@ fn read_loop(
             }
 
             match connection.read_frame_within(SESSION_POLL) {
-                Ok(Wait::Frame(frame)) => {
-                    if !handle_frame(frame, &shared) {
-                        break 'session;
-                    }
-                }
+                Ok(Wait::Frame(frame)) => match handle_frame(frame, &shared) {
+                    Step::Continue => {}
+                    Step::Redirect => break,
+                    Step::Stop => break 'session,
+                },
                 Ok(Wait::Idle) => {}
                 Ok(Wait::End) => {
                     // End of stream at a frame boundary is a clean end (§4.4), not an
@@ -589,6 +674,41 @@ fn read_loop(
                     }
 
                     break;
+                }
+            }
+        }
+
+        // A routing message asked this receiver to move. The old session is shut down
+        // after the all-false enabled-streams element was written on it (§3.7), and the
+        // new one is opened on the address the message named, immediately and through
+        // the same opening sequence and reconnect loop as any other session.
+        if let Some(next) = shared.take_redirect() {
+            if shared.closed.load(Ordering::Relaxed) {
+                break;
+            }
+
+            target = next;
+            attempt = 0;
+
+            if let Some(old) = lock(&shared.writer).take() {
+                old.shutdown();
+            }
+
+            push_event(&shared, Event::State(State::Connecting));
+            log::debug!("opening the routing target {target}");
+
+            match open_session(&target, &config, &shared) {
+                Ok(next) => {
+                    connection = next;
+                    push_event(&shared, Event::State(State::Connected));
+
+                    continue 'session;
+                }
+                Err(error) => {
+                    log::warn!("cannot open the routing target {target}: {error}");
+                    // Fall through to the ordinary policy: a reconnect, when the
+                    // caller asked for one, retries the routing target rather than the
+                    // router it came from.
                 }
             }
         }
@@ -627,6 +747,13 @@ fn read_loop(
     shared.events.close();
 }
 
+impl Shared {
+    /// Takes the address a routing message asked this receiver to open next.
+    fn take_redirect(&self) -> Option<String> {
+        lock(&self.routing).pending.take()
+    }
+}
+
 /// The delay before attempt `attempt`: doubling from `min`, never past `max`.
 fn backoff(min: Duration, max: Duration, attempt: u32) -> Duration {
     let factor = 1u32
@@ -658,8 +785,22 @@ fn sleep_until(delay: Duration, shared: &Shared) -> bool {
     }
 }
 
-/// Handles one frame; the return value says whether the session continues.
-fn handle_frame(frame: Frame, shared: &Shared) -> bool {
+/// What the reading loop does after one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Stay on this session and read the next frame.
+    Continue,
+
+    /// Leave this session and open the address a routing message named.
+    Redirect,
+
+    /// End the receiver for good: the source refused it, or it followed as many
+    /// routing hops as [`MAX_ROUTING_HOPS`] allows.
+    Stop,
+}
+
+/// Handles one frame; the return value says what happens to the session next.
+fn handle_frame(frame: Frame, shared: &Shared) -> Step {
     match frame.kind {
         Kind::Control | Kind::Metadata => match frame.text() {
             Ok(text) => {
@@ -678,7 +819,7 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
                         Err(error) => {
                             log::warn!("ignoring a malformed text message: {error}");
 
-                            true
+                            Step::Continue
                         }
                     }
                 } else {
@@ -686,22 +827,24 @@ fn handle_frame(frame: Frame, shared: &Shared) -> bool {
                         log::debug!("dropped a metadata document: the caller is behind");
                     }
 
-                    true
+                    Step::Continue
                 }
             }
             Err(error) => {
                 log::warn!("ignoring a text frame without valid text: {error}");
-                true
+
+                Step::Continue
             }
         },
         Kind::Video => {
             handle_picture(frame, shared);
-            true
+
+            Step::Continue
         }
         Kind::Audio => {
             handle_audio(frame, shared);
 
-            true
+            Step::Continue
         }
     }
 }
@@ -830,7 +973,7 @@ fn names_a_control_message(name: &str) -> bool {
 }
 
 /// Applies one text message to the session state.
-fn handle_text(element: &Element, shared: &Shared) -> bool {
+fn handle_text(element: &Element, shared: &Shared) -> Step {
     match element.name() {
         names::CAPABILITIES => {
             // §3.7: the source may advertise what it can do, one attribute per capability.
@@ -842,12 +985,12 @@ fn handle_text(element: &Element, shared: &Shared) -> bool {
                 }
             }
 
-            true
+            Step::Continue
         }
         names::IDENTIFY => {
             lock(&shared.peer).name = element.attribute(names::NAME).map(ToOwned::to_owned);
 
-            true
+            Step::Continue
         }
         names::VERSION => {
             // sdk, platform and any extension tokens are informational here. No
@@ -859,14 +1002,14 @@ fn handle_text(element: &Element, shared: &Shared) -> bool {
                 element.attribute(names::PLATFORM)
             );
 
-            true
+            Step::Continue
         }
         names::TALLY_ECHO => {
             let mut peer = lock(&shared.peer);
             peer.on_program = element.flag(names::ON_PROGRAM).unwrap_or(false);
             peer.on_preview = element.flag(names::ON_PREVIEW).unwrap_or(false);
 
-            true
+            Step::Continue
         }
         names::REFUSED => {
             log::warn!(
@@ -876,24 +1019,95 @@ fn handle_text(element: &Element, shared: &Shared) -> bool {
                     .unwrap_or("no reason given")
             );
 
-            false
+            Step::Stop
         }
-        names::ROUTING => {
-            // Address-direct sessions do not follow redirects: the caller chose this
-            // endpoint, and reconnecting by name is discovery's job.
-            log::warn!(
-                "ignoring a routing redirect to {}",
-                element.attribute(names::IP).unwrap_or("an unknown address")
-            );
-
-            true
-        }
+        names::ROUTING => routing(element, shared),
         other => {
             log::debug!("ignoring control message <{other}/>");
 
-            true
+            Step::Continue
         }
     }
+}
+
+/// Applies one routing message: follow it, or keep the caller's choice
+/// (`control.md` §3.7).
+///
+/// The message must come from the session's own source, which is where it arrived;
+/// it is the router's declaration that it forwards receivers rather than carrying
+/// media. The receiver answers with the all-false enabled-streams element the chapter
+/// asks for, then leaves the rest of the move to the reading loop, which owns the
+/// connection and the target address.
+fn routing(element: &Element, shared: &Shared) -> Step {
+    let Some(ip) = element.attribute(names::IP) else {
+        log::warn!("ignoring a routing message with no {} attribute", names::IP);
+
+        return Step::Continue;
+    };
+    let ip = ip.to_owned();
+    let name = element.attribute(names::NAME).map(ToOwned::to_owned);
+    let offered = {
+        let routing = lock(&shared.routing);
+
+        routing.hops.saturating_add(1)
+    };
+
+    if !shared.follow_routing {
+        lock(&shared.routing).last = Some(RoutingRedirect {
+            ip: ip.clone(),
+            name,
+            hop: offered,
+            followed: false,
+        });
+        log::info!(
+            "not following the routing message for {ip} (hop {offered}): this receiver \
+             keeps the source it chose"
+        );
+
+        return Step::Continue;
+    }
+
+    if offered > MAX_ROUTING_HOPS {
+        lock(&shared.routing).last = Some(RoutingRedirect {
+            ip: ip.clone(),
+            name,
+            hop: offered,
+            followed: false,
+        });
+        log::error!(
+            "routing stopped at {ip}: hop {offered} is past the limit of {MAX_ROUTING_HOPS}; \
+             the source is not followed further"
+        );
+
+        return Step::Stop;
+    }
+
+    {
+        let mut routing = lock(&shared.routing);
+
+        routing.hops = offered;
+        routing.last = Some(RoutingRedirect {
+            ip: ip.clone(),
+            name,
+            hop: offered,
+            followed: true,
+        });
+        routing.pending = Some(ip.clone());
+    }
+
+    // §3.7: the receiver stops the streams on the routing connection. The element is
+    // sent back before the session is left; a failed write changes nothing, because
+    // the connection is about to be closed anyway.
+    if let Some(connection) = lock(&shared.writer).as_mut()
+        && let Err(error) =
+            connection.write_text(Kind::Control, &xml::enabled_streams(false, false, false))
+    {
+        log::debug!("cannot stop the streams on the routing connection: {error}");
+    }
+
+    log::info!("following the routing message for {ip} at hop {offered} of {MAX_ROUTING_HOPS}");
+
+    Step::Redirect
 }
 
 /// Decodes one kind-7 frame and offers it to the caller.
@@ -1124,6 +1338,8 @@ mod tests {
             closed: AtomicBool::new(false),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
+            follow_routing: true,
+            routing: Mutex::new(Routing::default()),
             last_header: Mutex::new(None),
             video_frames: AtomicU64::new(0),
             video_bytes: AtomicU64::new(0),

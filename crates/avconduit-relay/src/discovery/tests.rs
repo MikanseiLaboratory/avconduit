@@ -87,9 +87,35 @@ fn the_browser_keeps_the_groups_and_attributes_of_a_txt_record() {
         sources[0].attributes.as_slice(),
         [
             (names::TXT_GROUPS.to_owned(), " Green , Studio ".to_owned()),
-            ("routing".to_owned(), String::new()),
+            (names::TXT_ROUTING.to_owned(), String::new()),
             (names::EXTENSION_TOKENS.to_owned(), "resume/1".to_owned()),
         ]
+    );
+    assert!(
+        sources[0].routing,
+        "the bare routing key is not a first-class answer"
+    );
+}
+
+/// A routing source advertises the bare `routing` key and nothing carries a value for
+/// it (`discovery.md` §3.4).
+#[test]
+fn a_routing_source_advertises_the_bare_routing_key() {
+    assert!(super::routing_txt(false).is_empty());
+    assert_eq!(
+        super::routing_txt(true),
+        [(names::TXT_ROUTING.to_owned(), String::new())]
+    );
+
+    let mut txt = super::group_txt(&["public".to_owned()]);
+
+    txt.extend(super::routing_txt(true));
+
+    assert_eq!(txt[0].0, names::TXT_GROUPS);
+    assert_eq!(
+        txt[1],
+        (names::TXT_ROUTING.to_owned(), String::new()),
+        "the routing key must be bare, with an empty value"
     );
 }
 

@@ -229,6 +229,7 @@ fn wrap(transport: Transport, source: BackendSource) -> SourceInfo {
 
     SourceInfo::new(id, source.label, source.kinds, source.caps)
         .with_groups(source.groups)
+        .with_routing(source.routing)
         .with_attributes(source.attributes)
 }
 

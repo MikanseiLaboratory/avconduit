@@ -25,7 +25,7 @@ use avconduit_core::{
 use avconduit_net::Queue;
 use avconduit_net::mdns::{DiscoveryEvent as MdnsEvent, Mdns, ServiceSpec};
 
-use crate::wire::names::{GROUP_PUBLIC, TXT_GROUPS};
+use crate::wire::names::{GROUP_PUBLIC, TXT_GROUPS, TXT_ROUTING};
 
 pub mod client;
 pub mod server;
@@ -141,6 +141,10 @@ impl Browser {
                         Capabilities::default(),
                     )
                     .with_groups(groups_from_txt(service.txt_value(TXT_GROUPS)))
+                    // `discovery.md` §3.4: the bare `routing` key is the source's
+                    // declaration that it forwards receivers instead of carrying
+                    // media. It stays in the raw attributes too.
+                    .with_routing(service.txt_value(TXT_ROUTING).is_some())
                     .with_attributes(service.txt);
 
                     let added = lock(&self.known).insert(locator, source.clone()).is_none();
@@ -245,16 +249,35 @@ impl Announcement {
         groups: &[String],
         interface: Option<Ipv4Addr>,
     ) -> Result<Self, ConduitError> {
+        Self::publish_with_routing(name, port, groups, interface, false)
+    }
+
+    /// Publishes a source, adding the bare `routing` key when it forwards receivers
+    /// instead of carrying media (`discovery.md` §3.4).
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Announcement::publish`].
+    pub fn publish_with_routing(
+        name: &str,
+        port: u16,
+        groups: &[String],
+        interface: Option<Ipv4Addr>,
+        routing: bool,
+    ) -> Result<Self, ConduitError> {
         let daemon = daemon()?;
+        let mut txt = group_txt(groups);
+
+        txt.extend(routing_txt(routing));
 
         let spec = ServiceSpec {
             service_type: SERVICE_TYPE.to_owned(),
             // A source is listed as `HOST (name)` (`discovery.md` §2).
             instance: format!("{} ({name})", host_name()),
             port,
-            // `discovery.md` §3.4: the group a receiver must share, and the listing
-            // service this process does not run.
-            txt: group_txt(groups),
+            // `discovery.md` §3.4: the group a receiver must share, the listing
+            // service this process does not run, and the routing marker.
+            txt,
             addresses: local_addresses(interface),
         };
 
@@ -332,4 +355,17 @@ fn group_txt(groups: &[String]) -> Vec<(String, String)> {
         .join(",");
 
     vec![(TXT_GROUPS.to_owned(), joined)]
+}
+
+/// The TXT pair that marks a source as a routing source (`discovery.md` §3.4).
+///
+/// The key is bare: no `=`, no value. Its presence is the whole declaration, and a
+/// browser turns it into [`BackendSource::routing`] while keeping the raw pair in the
+/// attributes as well.
+fn routing_txt(routing: bool) -> Vec<(String, String)> {
+    if routing {
+        vec![(TXT_ROUTING.to_owned(), String::new())]
+    } else {
+        Vec::new()
+    }
 }
