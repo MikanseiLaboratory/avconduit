@@ -53,7 +53,7 @@ use super::encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
 use crate::wire::names;
-use crate::wire::{Field, Kind, Layout, PictureHeader};
+use crate::wire::{Field, Kind, Layout, PictureHeader, color};
 
 /// The source's budget to read the receiver's first frame (`control.md` §2.2, §4.3, §5.3).
 pub const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(10);
@@ -1438,7 +1438,13 @@ fn picture_header(
         // A receiver lines sources up by this, and an all-zero timestamp reads as
         // epoch-old media. The reference source sends the frame's own timestamp here.
         timestamp: stamp_for(frame.pts()),
-        metadata: String::new(),
+        // The caller's own description of its pictures, when it stated one. A caller
+        // that never called `VideoFrame::with_color` sends no element, exactly as
+        // before, and the receiver reads that as the documented default (§2.4).
+        metadata: frame
+            .declared_color()
+            .map(color::metadata)
+            .unwrap_or_default(),
     }
 }
 

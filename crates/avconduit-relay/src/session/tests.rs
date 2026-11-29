@@ -10,11 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds,
-    MediaSink, MediaSource, Metadata, PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy,
-    RoutingTarget, SampleFormat, State, StreamQuality, VideoFrame,
+    AudioCodec, AudioFrame, Codec, ColorDescription, ColorMatrix, ColorMatrixKind, ColorPrimaries,
+    ColorRange, ColorTransfer, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds, MediaSink,
+    MediaSource, Metadata, PictureInfo, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig,
+    ReconnectPolicy, RoutingTarget, SampleFormat, State, StreamQuality, VideoFrame,
+    planes_to_rgba8,
 };
 
+use super::encoder::{PictureEncoder, ShqEncoder};
 use super::receiver::{MAX_ROUTING_HOPS, Receiver, RoutingRedirect};
 use super::sender::{MAX_SESSIONS_PER_ADDRESS, Sender};
 use crate::wire::names;
@@ -179,6 +182,82 @@ fn gradient(width: u32, height: u32, seed: u8) -> VideoFrame {
             pixels.push(seed);
             pixels.push(0xFF);
         }
+    }
+
+    VideoFrame::new(
+        PixelFormat::Rgba8,
+        width,
+        height,
+        Arc::from(pixels.into_boxed_slice()),
+    )
+    .expect("a well formed frame")
+}
+
+/// The RGBA a decoded picture must become when converted with `matrix` and `range`.
+///
+/// The test encodes the caller's frame with the same encoder the session uses and runs
+/// the core conversion over the planes, so it can state what the receiver's answer has
+/// to be without trusting the receiver to work it out.
+fn expected_rgba(frame: &VideoFrame, matrix: ColorMatrix, range: ColorRange) -> Vec<u8> {
+    let encoded = ShqEncoder
+        .encode(frame)
+        .expect("encode the reference picture");
+    let picture = crate::codec::decode(
+        &encoded.payload,
+        encoded.layout,
+        frame.width(),
+        frame.height(),
+        crate::wire::Field::Progressive,
+    )
+    .expect("decode the reference picture");
+    let planes = &picture.planes;
+    let planar = PlanarPicture {
+        luma: PlaneView {
+            data: &planes[0].data,
+            width: planes[0].width,
+            height: planes[0].height,
+            stride: planes[0].stride,
+        },
+        cb: PlaneView {
+            data: &planes[1].data,
+            width: planes[1].width,
+            height: planes[1].height,
+            stride: planes[1].stride,
+        },
+        cr: PlaneView {
+            data: &planes[2].data,
+            width: planes[2].width,
+            height: planes[2].height,
+            stride: planes[2].stride,
+        },
+        alpha: if planes[3].width == 0 {
+            None
+        } else {
+            Some(PlaneView {
+                data: &planes[3].data,
+                width: planes[3].width,
+                height: planes[3].height,
+                stride: planes[3].stride,
+            })
+        },
+    };
+    let mut rgba = vec![0u8; frame.width() as usize * frame.height() as usize * 4];
+
+    planes_to_rgba8(&planar, &mut rgba, matrix, range).expect("convert the reference picture");
+
+    rgba
+}
+
+/// A uniformly coloured RGBA frame.
+///
+/// A flat colour keeps every pixel on the same side of neutral chroma, so a test that
+/// predicts the direction of a coefficient difference does not have to contend with the
+/// two sides of the gradient.
+fn flat_colour(width: u32, height: u32, [red, green, blue]: [u8; 3]) -> VideoFrame {
+    let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+
+    for _ in 0..width * height {
+        pixels.extend_from_slice(&[red, green, blue, 0xFF]);
     }
 
     VideoFrame::new(
@@ -444,6 +523,158 @@ fn loopback_sends_and_receives_one_mid_grey_picture() {
     assert_eq!(statistics.video.frames, 1);
     assert_eq!(statistics.video.dropped, 0);
     assert_eq!(sender.statistics().video.frames, 1);
+}
+
+/// A description the caller states crosses the wire field for field, and the receiver
+/// converts with it (`video.md` §2.2, §2.4).
+#[test]
+fn a_colour_description_arrives_intact_and_guides_the_conversion() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    let description = ColorDescription {
+        primaries: ColorPrimaries::Bt2020,
+        transfer: ColorTransfer::Bt2100Pq,
+        matrix: ColorMatrixKind::Bt2020,
+        range: ColorRange::Full,
+    };
+    let base = gradient(64, 32, 40);
+    let sent = base.clone().with_color(description);
+
+    send_picture(&sender, &sent);
+
+    let delivered = next_picture(&receiver);
+
+    assert_eq!(delivered.color(), description);
+    assert_eq!(delivered.declared_color(), Some(description));
+
+    // Full range and the Rec. 2020 matrix, not the Rec. 709 limited default.
+    assert_eq!(
+        delivered.data().as_ref(),
+        expected_rgba(&base, ColorMatrix::BT2020, ColorRange::Full).as_slice()
+    );
+
+    let header = receiver
+        .last_picture_header()
+        .expect("the source sent a picture header");
+
+    assert!(
+        header.metadata.contains(names::COLOR_INFO),
+        "the description did not ride in the picture metadata: {:?}",
+        header.metadata
+    );
+    assert!(
+        header.metadata.contains(names::COLOR_COMPANION),
+        "the range is carried by the companion element: {:?}",
+        header.metadata
+    );
+}
+
+/// The same picture sent twice with different matrices decodes differently, and the
+/// difference is exactly the one the coefficients predict: the receiver uses Rec. 601
+/// coefficients for a picture whose description says Rec. 601, not the Rec. 709 default.
+#[test]
+fn a_rec_601_picture_is_converted_with_rec_601_coefficients() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    // A saturated colour with Cr well above neutral, so that a different matrix really
+    // moves a channel without either result clamping at an end.
+    let base = flat_colour(64, 32, [200, 60, 40]);
+    let rec709 = ColorDescription {
+        matrix: ColorMatrixKind::Bt709,
+        ..ColorDescription::DEFAULT
+    };
+    let rec601 = ColorDescription {
+        matrix: ColorMatrixKind::Bt601,
+        ..ColorDescription::DEFAULT
+    };
+
+    send_picture(&sender, &base.clone().with_color(rec709));
+
+    let delivered709 = next_picture(&receiver);
+
+    send_picture(&sender, &base.clone().with_color(rec601));
+
+    let delivered601 = next_picture(&receiver);
+
+    // Byte-for-byte the core kernel's answer for the matrix each description named.
+    assert_eq!(
+        delivered709.data().as_ref(),
+        expected_rgba(&base, ColorMatrix::BT709, ColorRange::Limited).as_slice()
+    );
+    assert_eq!(
+        delivered601.data().as_ref(),
+        expected_rgba(&base, ColorMatrix::BT601, ColorRange::Limited).as_slice()
+    );
+
+    assert_ne!(
+        delivered709.data().as_ref(),
+        delivered601.data().as_ref(),
+        "the two matrices produced the same picture"
+    );
+
+    // And the difference points the way the coefficients do: where the picture's Cr is
+    // above neutral, Rec. 601's smaller red-from-Cr weight leaves red lower.
+    let mut compared = 0usize;
+
+    for (rec709, rec601) in delivered709
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(delivered601.data().as_chunks::<4>().0)
+    {
+        if rec709[0] != rec601[0] {
+            assert!(
+                rec601[0] < rec709[0],
+                "Rec. 601 red {} is not below Rec. 709 red {}",
+                rec601[0],
+                rec709[0]
+            );
+
+            compared += 1;
+        }
+    }
+
+    assert!(compared > 0, "no pixel changed with the matrix");
+}
+
+/// A caller that never states a description sends no element at all, and the receiver
+/// converts with the documented Rec. 709, limited-range default (`video.md` §2.4).
+#[test]
+fn a_picture_without_a_description_uses_the_documented_defaults() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    let frame = gradient(64, 32, 20);
+
+    send_picture(&sender, &frame);
+
+    let delivered = next_picture(&receiver);
+
+    assert_eq!(delivered.declared_color(), None);
+    assert_eq!(delivered.color(), ColorDescription::DEFAULT);
+    assert_eq!(
+        delivered.data().as_ref(),
+        expected_rgba(&frame, ColorMatrix::BT709, ColorRange::Limited).as_slice()
+    );
+
+    let header = receiver
+        .last_picture_header()
+        .expect("the source sent a picture header");
+
+    assert!(
+        header.metadata.is_empty(),
+        "a caller that says nothing must send no metadata, got {:?}",
+        header.metadata
+    );
 }
 
 #[test]

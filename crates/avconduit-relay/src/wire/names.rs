@@ -113,6 +113,33 @@ pub const QUALITY_CHANGE_SLOW: &str = "q_change_slow";
 /// Attribute of [`VERSION`] listing the extension tokens the sender has active.
 pub const EXTENSION_TOKENS: &str = "x_idn_ext";
 
+// ------------------------------------------------------- picture XML metadata
+
+/// The element describing a picture's colour space (`video.md` §2.4).
+pub const COLOR_INFO: &str = "ndi_color_info";
+
+/// The wrapper a picture's XML metadata may be grouped in (`video.md` §2.4).
+pub const METADATA_GROUP: &str = "ndi_metadata_group";
+
+/// Attribute of [`COLOR_INFO`] naming the picture's primaries (`video.md` §2.4).
+pub const COLOR_PRIMARIES: &str = "primaries";
+
+/// Attribute of [`COLOR_INFO`] naming the picture's transfer function
+/// (`video.md` §2.4).
+pub const COLOR_TRANSFER: &str = "transfer";
+
+/// Attribute of [`COLOR_INFO`] naming the picture's matrix coefficients
+/// (`video.md` §2.4).
+pub const COLOR_MATRIX: &str = "matrix";
+
+/// The companion element carrying what [`COLOR_INFO`] cannot express, the range
+/// included (`video.md` §2.2, §2.4).
+pub const COLOR_COMPANION: &str = "x_idn_color";
+
+/// Attribute of [`COLOR_COMPANION`] naming whether the codes are limited or full
+/// (`video.md` §2.2, §2.4).
+pub const COLOR_RANGE: &str = "range";
+
 // ------------------------------------------------------------ multicast announcement
 
 /// Root element of the multicast announcement (`control.md` §3.7).
@@ -448,6 +475,13 @@ mod tests {
             (IP, "ip"),
             (QUALITY_CHANGE_SLOW, "q_change_slow"),
             (EXTENSION_TOKENS, "x_idn_ext"),
+            (COLOR_INFO, "ndi_color_info"),
+            (METADATA_GROUP, "ndi_metadata_group"),
+            (COLOR_PRIMARIES, "primaries"),
+            (COLOR_TRANSFER, "transfer"),
+            (COLOR_MATRIX, "matrix"),
+            (COLOR_COMPANION, "x_idn_color"),
+            (COLOR_RANGE, "range"),
             (MULTICAST_ANNOUNCEMENT, "ndi_multicast_v2"),
             (STREAM, "stream"),
             (TYPE, "type"),

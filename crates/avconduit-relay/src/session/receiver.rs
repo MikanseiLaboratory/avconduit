@@ -47,8 +47,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioCodec, Codec, ColorMatrix, ColorRange, ConduitError, EncodedAudio, EncodedFrame, Event,
-    Kinds, MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture, PlaneView,
+    AudioCodec, Codec, ColorDescription, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds,
+    MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture, PlaneView,
     ReceiverConfig, ReconnectPolicy, State, Statistics, StreamQuality, StreamStats, VideoFrame,
     planes_to_rgba8,
 };
@@ -145,6 +145,12 @@ struct Decoded {
 
     /// The source's timestamp, when the wire header carried one.
     pts: Option<Duration>,
+
+    /// The colour description the picture's metadata claimed, when it claimed one.
+    ///
+    /// `None` is the documented default of §2.4 (Rec. 709, limited range); the
+    /// conversion falls back to it rather than failing the picture.
+    color: Option<ColorDescription>,
 }
 
 /// Everything the reading thread and the caller share.
@@ -1146,9 +1152,14 @@ fn handle_picture(frame: Frame, shared: &Shared) {
         // The source's own place on the clock (`video.md` §3.2). Zero is "the peer
         // did not stamp this picture", which must not become 1970. The stamp travels
         // beside the planes so that both delivery paths report it.
+        //
+        // The colour description comes out of the same extension header's metadata
+        // (§2.4). A missing or unreadable one is the documented default; the parse
+        // logs the unreadable case and never refuses the picture.
         let decoded = Decoded {
             picture,
             pts: wire_time(header.timestamp),
+            color: crate::wire::color::parse(&header.metadata),
         };
 
         shared.video_frames.fetch_add(1, Ordering::Relaxed);
@@ -1227,18 +1238,19 @@ fn push_event(shared: &Shared, event: Event) -> bool {
 
 /// Converts a decoded picture to one RGBA frame, allocating its buffer.
 ///
-/// The colour description defaults to Rec. 709 at limited range, which is what the
-/// protocol assumes when the frame metadata says nothing (`video.md` §2.4).
-// UNVERIFIED: the frame metadata's colour-info element is not parsed, so a picture
-// that declares another matrix or range is still converted as Rec. 709 limited.
+/// The conversion uses the matrix and range of the description the picture's metadata
+/// carried; a picture that carried none is converted with the documented Rec. 709,
+/// limited-range default (`video.md` §2.4).
 fn to_video(decoded: &Decoded) -> Result<VideoFrame, ConduitError> {
     let planar = planar(&decoded.picture);
     let width = planar.luma.width;
     let height = planar.luma.height;
     let needed = rgba_bytes(width, height)?;
+    let color = decoded.color.unwrap_or_default();
+    let (matrix, range) = color.coefficients();
     let mut rgba = vec![0u8; needed];
 
-    planes_to_rgba8(&planar, &mut rgba, ColorMatrix::BT709, ColorRange::Limited)?;
+    planes_to_rgba8(&planar, &mut rgba, matrix, range)?;
 
     let frame = VideoFrame::new(
         PixelFormat::Rgba8,
@@ -1246,6 +1258,14 @@ fn to_video(decoded: &Decoded) -> Result<VideoFrame, ConduitError> {
         height,
         Arc::from(rgba.into_boxed_slice()),
     )?;
+
+    // Keep whether the source actually claimed a description apart from the effective
+    // one: a caller can then tell "this picture says Rec. 601" from "this picture says
+    // nothing and Rec. 709 is assumed".
+    let frame = match decoded.color {
+        Some(declared) => frame.with_color(declared),
+        None => frame,
+    };
 
     Ok(match decoded.pts {
         Some(pts) => frame.with_pts(pts),
@@ -1258,12 +1278,15 @@ fn to_video(decoded: &Decoded) -> Result<VideoFrame, ConduitError> {
 /// Nothing is allocated: the planes the decoder produced are borrowed and the kernel
 /// writes RGBA straight into `out`. A slice that cannot hold the whole picture is
 /// refused before a single byte is written, so the caller's memory is never cropped
-/// into or overrun.
+/// into or overrun. The matrix and range come from the picture's own description, on
+/// the same terms as [`to_video`].
 fn picture_into(decoded: &Decoded, out: &mut [u8]) -> Result<PictureInfo, ConduitError> {
     let planar = planar(&decoded.picture);
     let width = planar.luma.width;
     let height = planar.luma.height;
     let needed = rgba_bytes(width, height)?;
+    let color = decoded.color.unwrap_or_default();
+    let (matrix, range) = color.coefficients();
 
     let available = out.len();
 
@@ -1273,7 +1296,7 @@ fn picture_into(decoded: &Decoded, out: &mut [u8]) -> Result<PictureInfo, Condui
         .get_mut(..needed)
         .ok_or(ConduitError::BufferTooSmall { needed, available })?;
 
-    planes_to_rgba8(&planar, target, ColorMatrix::BT709, ColorRange::Limited)?;
+    planes_to_rgba8(&planar, target, matrix, range)?;
 
     Ok(PictureInfo {
         format: PixelFormat::Rgba8,
@@ -1281,6 +1304,7 @@ fn picture_into(decoded: &Decoded, out: &mut [u8]) -> Result<PictureInfo, Condui
         height,
         stride: width as usize * PixelFormat::Rgba8.bytes_per_pixel(),
         pts: decoded.pts,
+        color,
     })
 }
 
@@ -1360,6 +1384,55 @@ mod tests {
         }
     }
 
+    /// One kind-7 frame carrying a flat 64 × 16 picture and `metadata`.
+    fn picture_frame(metadata: &str) -> Frame {
+        let pixels = vec![128u8; 64 * 16 * 4];
+        let picture =
+            crate::codec::picture_from_rgba(64, 16, Layout::Shq2, &pixels).expect("planes");
+        let payload = crate::codec::encode(&picture, 98).expect("payload");
+        let header = PictureHeader {
+            layout: Layout::Shq2,
+            width: 64,
+            height: 16,
+            fps_numerator: 30_000,
+            fps_denominator: 1001,
+            display_aspect: 64.0 / 16.0,
+            field: crate::wire::Field::Progressive,
+            stream: 1,
+            timecode: 0,
+            timestamp: 0,
+            metadata: metadata.to_owned(),
+        };
+
+        Frame {
+            kind: Kind::Video,
+            version: 0,
+            extension: header.encode(),
+            payload,
+        }
+    }
+
+    /// The delivered picture and its description, for the metadata tests below.
+    fn deliver(metadata: &str) -> VideoFrame {
+        let shared = detached();
+
+        handle_picture(picture_frame(metadata), &shared);
+
+        assert_eq!(
+            shared.video_frames.load(Ordering::Relaxed),
+            1,
+            "the picture was not accepted"
+        );
+        assert_eq!(shared.video_dropped.load(Ordering::Relaxed), 0);
+
+        match shared.events.try_pop() {
+            Some(Delivery::Picture(decoded)) => {
+                to_video(&decoded).expect("the picture is still converted")
+            }
+            _ => panic!("the picture was not delivered"),
+        }
+    }
+
     /// The samples of `block` as their wire bit patterns.
     fn bits(block: &avconduit_core::AudioFrame) -> Vec<u32> {
         block
@@ -1419,6 +1492,44 @@ mod tests {
             }
             _ => panic!("the lossless block was not delivered as an audio event"),
         }
+    }
+
+    /// An unknown value in a colour description is the documented default, and the
+    /// picture is still delivered (`video.md` §2.4).
+    #[test]
+    fn an_unknown_colour_description_falls_back_without_failing_the_picture() {
+        let metadata = format!(
+            "<{group}><{info} {primaries}=\"bt_999\" {transfer}=\"bt_999\" \
+             {matrix}=\"bt_999\"/><{companion} {range}=\"sideways\"/></{group}>",
+            group = names::METADATA_GROUP,
+            info = names::COLOR_INFO,
+            primaries = names::COLOR_PRIMARIES,
+            transfer = names::COLOR_TRANSFER,
+            matrix = names::COLOR_MATRIX,
+            companion = names::COLOR_COMPANION,
+            range = names::COLOR_RANGE,
+        );
+
+        let frame = deliver(&metadata);
+
+        assert_eq!(frame.color(), ColorDescription::DEFAULT);
+        assert_eq!(frame.declared_color(), Some(ColorDescription::DEFAULT));
+    }
+
+    /// A description that cannot be read at all is logged and treated as absent; it
+    /// must not cost the caller the picture.
+    #[test]
+    fn a_malformed_colour_description_is_read_as_absent() {
+        let metadata = format!(
+            "<{info} {matrix}=\"bt_601\"",
+            info = names::COLOR_INFO,
+            matrix = names::COLOR_MATRIX,
+        );
+
+        let frame = deliver(&metadata);
+
+        assert_eq!(frame.color(), ColorDescription::DEFAULT);
+        assert_eq!(frame.declared_color(), None);
     }
 
     #[test]

@@ -361,6 +361,7 @@ fn frame_into(frame: &VideoFrame, out: &mut [u8]) -> Result<PictureInfo, Conduit
         height,
         stride,
         pts: frame.pts(),
+        color: frame.color(),
     })
 }
 

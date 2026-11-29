@@ -52,18 +52,40 @@ pub fn split_picture(container: &[u8]) -> Result<(PictureHeader, &[u8]), Conduit
 
 /// Decodes one picture container into an RGBA picture.
 ///
-/// The colour description defaults to Rec. 709 at limited range, which is what
-/// the protocol assumes when the frame metadata says nothing (§2.4, §2.2).
+/// The conversion uses the colour description the picture's metadata carries, and the
+/// documented Rec. 709, limited-range default when it carries none (`video.md` §2.2,
+/// §2.4).
 ///
 /// # Errors
 ///
 /// Returns the header, codec or colour errors that apply; see
 /// [`split_picture`], [`codec::decode`] and [`planes_to_rgba8`].
 pub fn decode_picture(container: &[u8]) -> Result<VideoFrame, ConduitError> {
-    decode_picture_with(container, ColorMatrix::BT709, ColorRange::Limited)
+    let (header, payload) = split_picture(container)?;
+    let declared = crate::wire::color::parse(&header.metadata);
+    let color = declared.unwrap_or_default();
+    let (matrix, range) = color.coefficients();
+    let picture = codec::decode(
+        payload,
+        header.layout,
+        header.width,
+        header.height,
+        header.field,
+    )?;
+    let frame = to_rgba(&picture, matrix, range)?;
+
+    // Keep whether the container claimed a description apart from the effective one,
+    // on the same terms as the session receiver.
+    Ok(match declared {
+        Some(declared) => frame.with_color(declared),
+        None => frame,
+    })
 }
 
 /// Decodes one picture container with an explicit colour description.
+///
+/// The explicit `matrix` and `range` win over anything the picture's metadata says; a
+/// caller that wants the picture's own description uses [`decode_picture`].
 ///
 /// # Errors
 ///
@@ -135,10 +157,16 @@ fn view(plane: &Plane) -> PlaneView<'_> {
 mod tests {
     use super::*;
     use crate::wire::{Field, Layout};
+    use avconduit_core::{ColorDescription, ColorMatrixKind};
 
     /// Builds the flat 64 × 16 picture documented in `video.md` §3.5: one row of
     /// skipped macroblocks, every sample mid-grey.
     fn flat_container() -> Vec<u8> {
+        flat_container_with("")
+    }
+
+    /// The same documented picture, with `metadata` in its header.
+    fn flat_container_with(metadata: &str) -> Vec<u8> {
         let header = PictureHeader {
             layout: Layout::Shq2,
             width: 64,
@@ -150,7 +178,7 @@ mod tests {
             stream: 1,
             timecode: 0,
             timestamp: 0,
-            metadata: String::new(),
+            metadata: metadata.to_owned(),
         }
         .encode();
 
@@ -158,6 +186,48 @@ mod tests {
         payload.extend_from_slice(&[0xC6, 0x40, 0x00, 0x10, 0x00, 0x20, 0x00, 0x00]);
         payload.extend_from_slice(&[0x04, 0x00, 0x00, 0x0C]);
         payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+        let container = FrameHeader {
+            kind: Kind::Video,
+            version: 2,
+            scrambled: false,
+            header_len: header.len() as u32,
+            data_len: payload.len() as u32,
+        }
+        .encode();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&container);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&payload);
+
+        out
+    }
+
+    /// A container of one uniformly coloured picture, with `metadata` in its header.
+    fn colour_container(metadata: &str) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(64 * 16 * 4);
+
+        for _ in 0..64 * 16 {
+            rgba.extend_from_slice(&[200, 60, 40, 0xFF]);
+        }
+
+        let picture = crate::codec::picture_from_rgba(64, 16, Layout::Shq2, &rgba).expect("planes");
+        let payload = crate::codec::encode(&picture, 98).expect("payload");
+        let header = PictureHeader {
+            layout: Layout::Shq2,
+            width: 64,
+            height: 16,
+            fps_numerator: 30_000,
+            fps_denominator: 1001,
+            display_aspect: 1.778,
+            field: Field::Progressive,
+            stream: 1,
+            timecode: 0,
+            timestamp: 0,
+            metadata: metadata.to_owned(),
+        }
+        .encode();
 
         let container = FrameHeader {
             kind: Kind::Video,
@@ -189,6 +259,28 @@ mod tests {
         for pixel in frame.data().as_chunks::<4>().0 {
             assert_eq!(pixel, &[130, 130, 130, 0xFF]);
         }
+    }
+
+    #[test]
+    fn decodes_a_picture_with_the_matrix_its_metadata_names() {
+        let description = ColorDescription {
+            matrix: ColorMatrixKind::Bt601,
+            ..ColorDescription::DEFAULT
+        };
+        let container = colour_container(&crate::wire::color::metadata(description));
+        let frame = decode_picture(&container).expect("decode");
+
+        assert_eq!(frame.color(), description);
+        assert_eq!(frame.declared_color(), Some(description));
+
+        // The conversion is the one the description names, and it is not the default.
+        let direct = decode_picture_with(&container, ColorMatrix::BT601, ColorRange::Limited)
+            .expect("decode with Rec. 601");
+        let default = decode_picture_with(&container, ColorMatrix::BT709, ColorRange::Limited)
+            .expect("decode with Rec. 709");
+
+        assert_eq!(frame.data().as_ref(), direct.data().as_ref());
+        assert_ne!(direct.data().as_ref(), default.data().as_ref());
     }
 
     #[test]

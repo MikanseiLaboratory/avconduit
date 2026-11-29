@@ -91,10 +91,17 @@
 //!   its element name carries the protocol's control or extension prefix, which are
 //!   handled as control (`control.md` §3.2, §3.7).
 //!
-//! - **Colour description from the frame metadata is not read.** `video.md` §2.4
-//!   says the picture's colour space comes from the colour-info element in the
-//!   per-frame XML and defaults to BT.709. This receiver always converts with Rec. 709
-//!   at limited range and does not parse the metadata.
+//! - **The colour description rides in the frame metadata.** `video.md` §2.4 says
+//!   the picture's colour space comes from the colour-info element in the per-frame
+//!   XML and defaults to Rec. 709. A caller states it with
+//!   [`VideoFrame::with_color`](avconduit_core::VideoFrame::with_color), and the source
+//!   writes the colour-info element plus the companion element that carries the range
+//!   (`video.md` §2.2) into the metadata; the receiver parses both, exposes
+//!   the description on the delivered picture, and converts with the matrix and range
+//!   it names. A picture that declares nothing, or one whose description cannot be
+//!   read, is converted with the documented Rec. 709, limited-range default and logged.
+//!   The transfer function is carried and exposed but is not applied: there is no tone
+//!   mapping here.
 //! - **`Encoded` frames have no keyframe flag.** The video extension header of
 //!   `video.md` §3.2 carries none, so every H.264/HEVC access unit is reported with
 //!   `keyframe: true`. `AV01` and `IDNR` payloads are not representable in

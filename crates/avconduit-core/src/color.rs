@@ -6,6 +6,200 @@
 
 use crate::error::ConduitError;
 
+/// The primaries a picture's samples are defined in (`video.md` §2.4).
+///
+/// The names are the ones the wire uses; the variants are kept apart even where two
+/// describe the same coefficients, so that a description read from a peer and written
+/// back is unchanged. [`ColorPrimaries::normalised`] gives the equivalence the
+/// documents state: `bt_601` is treated as `bt_709`, and `bt_2100` as `bt_2020`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorPrimaries {
+    /// Rec. 601, standard definition; its coefficients are those of Rec. 709 here.
+    Bt601,
+    /// Rec. 709, high definition; the documented default.
+    #[default]
+    Bt709,
+    /// Rec. 2020, ultra-high definition.
+    Bt2020,
+    /// Rec. 2100, whose primaries are read as Rec. 2020.
+    Bt2100,
+}
+
+impl ColorPrimaries {
+    /// The name this value has on the wire.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Bt601 => "bt_601",
+            Self::Bt709 => "bt_709",
+            Self::Bt2020 => "bt_2020",
+            Self::Bt2100 => "bt_2100",
+        }
+    }
+
+    /// Reads a wire name, or `None` when the documents do not accept it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "bt_601" => Some(Self::Bt601),
+            "bt_709" => Some(Self::Bt709),
+            "bt_2020" => Some(Self::Bt2020),
+            "bt_2100" => Some(Self::Bt2100),
+            _ => None,
+        }
+    }
+
+    /// The primaries that describe the same colour space.
+    ///
+    /// `video.md` §2.4: `bt_601` is treated as `bt_709` and `bt_2100` as `bt_2020`.
+    pub const fn normalised(self) -> Self {
+        match self {
+            Self::Bt601 => Self::Bt709,
+            Self::Bt2100 => Self::Bt2020,
+            other => other,
+        }
+    }
+}
+
+/// The transfer function a picture's samples are defined by (`video.md` §2.4).
+///
+/// The transfer function is carried and exposed, but it does not change the
+/// conversion into RGBA: this library performs no tone mapping, so an HDR picture is
+/// converted with its matrix and range like any other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorTransfer {
+    /// Rec. 601, standard definition.
+    Bt601,
+    /// Rec. 709, high definition; the documented default.
+    #[default]
+    Bt709,
+    /// Rec. 2020, ultra-high definition.
+    Bt2020,
+    /// Rec. 2100's hybrid log-gamma, a high-dynamic-range function.
+    Bt2100Hlg,
+    /// Rec. 2100's perceptual quantiser, a high-dynamic-range function.
+    Bt2100Pq,
+}
+
+impl ColorTransfer {
+    /// The name this value has on the wire.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Bt601 => "bt_601",
+            Self::Bt709 => "bt_709",
+            Self::Bt2020 => "bt_2020",
+            Self::Bt2100Hlg => "bt_2100_hlg",
+            Self::Bt2100Pq => "bt_2100_pq",
+        }
+    }
+
+    /// Reads a wire name, or `None` when the documents do not accept it.
+    ///
+    /// `video.md` §2.4 says an unknown transfer function is treated as SDR, which is
+    /// the documented default [`ColorTransfer::Bt709`]; a caller that wants that
+    /// fallback uses [`ColorTransfer::default`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "bt_601" => Some(Self::Bt601),
+            "bt_709" => Some(Self::Bt709),
+            "bt_2020" => Some(Self::Bt2020),
+            "bt_2100_hlg" => Some(Self::Bt2100Hlg),
+            "bt_2100_pq" => Some(Self::Bt2100Pq),
+            _ => None,
+        }
+    }
+
+    /// Whether this is one of the high-dynamic-range functions.
+    pub const fn is_hdr(self) -> bool {
+        matches!(self, Self::Bt2100Hlg | Self::Bt2100Pq)
+    }
+}
+
+/// The luma coefficients a picture's samples are defined with (`video.md` §2.4).
+///
+/// `bt_2100` is read as `bt_2020`, which is the same treatment the transfer function's
+/// name gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorMatrixKind {
+    /// Rec. 601 weights, `(Kr, Kb) = (0.299, 0.114)`.
+    Bt601,
+    /// Rec. 709 weights, `(Kr, Kb) = (0.2126, 0.0722)`; the documented default.
+    #[default]
+    Bt709,
+    /// Rec. 2020 weights, `(Kr, Kb) = (0.2627, 0.0593)`.
+    Bt2020,
+    /// Rec. 2100, whose weights are read as Rec. 2020's.
+    Bt2100,
+}
+
+impl ColorMatrixKind {
+    /// The name this value has on the wire.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Bt601 => "bt_601",
+            Self::Bt709 => "bt_709",
+            Self::Bt2020 => "bt_2020",
+            Self::Bt2100 => "bt_2100",
+        }
+    }
+
+    /// Reads a wire name, or `None` when the documents do not accept it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "bt_601" => Some(Self::Bt601),
+            "bt_709" => Some(Self::Bt709),
+            "bt_2020" => Some(Self::Bt2020),
+            "bt_2100" => Some(Self::Bt2100),
+            _ => None,
+        }
+    }
+
+    /// The coefficients the conversion applies.
+    ///
+    /// `video.md` §2.4: `bt_2100` is read as `bt_2020`.
+    pub const fn coefficients(self) -> ColorMatrix {
+        match self {
+            Self::Bt601 => ColorMatrix::BT601,
+            Self::Bt709 => ColorMatrix::BT709,
+            Self::Bt2020 | Self::Bt2100 => ColorMatrix::BT2020,
+        }
+    }
+}
+
+/// How a picture describes its colour space (`video.md` §2.4).
+///
+/// The primaries, transfer function and matrix travel in the colour-info element of the
+/// picture's XML metadata; the range, which that element cannot express, travels in its
+/// companion element (§2.2, §2.4). A picture that carries no description is converted
+/// with the documented defaults: Rec. 709, limited range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ColorDescription {
+    /// The primaries the samples are defined in.
+    pub primaries: ColorPrimaries,
+
+    /// The transfer function the samples are defined by.
+    pub transfer: ColorTransfer,
+
+    /// The matrix coefficients of the samples.
+    pub matrix: ColorMatrixKind,
+
+    /// Whether the codes span the whole code space or the video range.
+    pub range: ColorRange,
+}
+
+impl ColorDescription {
+    /// The description a picture carries when it declares none (`video.md` §2.4).
+    pub const DEFAULT: Self = Self {
+        primaries: ColorPrimaries::Bt709,
+        transfer: ColorTransfer::Bt709,
+        matrix: ColorMatrixKind::Bt709,
+        range: ColorRange::Limited,
+    };
+
+    /// The coefficients and range a conversion into RGBA uses.
+    pub const fn coefficients(self) -> (ColorMatrix, ColorRange) {
+        (self.matrix.coefficients(), self.range)
+    }
+}
+
 /// The primaries the conversion assumes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorMatrix {
@@ -41,11 +235,12 @@ impl ColorMatrix {
 }
 
 /// Whether sample values span the whole code space or the video range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ColorRange {
     /// Every 10-bit code, 0 through 1023.
     Full,
     /// The video range used by professional equipment.
+    #[default]
     Limited,
 }
 
@@ -63,6 +258,23 @@ impl ColorRange {
         match self {
             Self::Full => 512.0,
             Self::Limited => 448.0,
+        }
+    }
+
+    /// The name this value has on the wire (`video.md` §2.4).
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Limited => "limited",
+            Self::Full => "full",
+        }
+    }
+
+    /// Reads a wire name, or `None` when the documents do not accept it.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "limited" => Some(Self::Limited),
+            "full" => Some(Self::Full),
+            _ => None,
         }
     }
 }
@@ -323,6 +535,150 @@ mod tests {
         for matrix in [ColorMatrix::BT601, ColorMatrix::BT709, ColorMatrix::BT2020] {
             assert!((matrix.kg() + matrix.kr + matrix.kb - 1.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn the_documented_defaults_are_rec_709_limited() {
+        let description = ColorDescription::default();
+
+        assert_eq!(description, ColorDescription::DEFAULT);
+        assert_eq!(description.primaries, ColorPrimaries::Bt709);
+        assert_eq!(description.transfer, ColorTransfer::Bt709);
+        assert_eq!(description.matrix, ColorMatrixKind::Bt709);
+        assert_eq!(description.range, ColorRange::Limited);
+        assert_eq!(
+            description.coefficients(),
+            (ColorMatrix::BT709, ColorRange::Limited)
+        );
+    }
+
+    /// The accepted names, and the two equivalences `video.md` §2.4 states.
+    #[test]
+    fn the_wire_names_and_fallbacks_are_the_documented_ones() {
+        let primaries = [
+            ("bt_601", ColorPrimaries::Bt601),
+            ("bt_709", ColorPrimaries::Bt709),
+            ("bt_2020", ColorPrimaries::Bt2020),
+            ("bt_2100", ColorPrimaries::Bt2100),
+        ];
+
+        for (name, value) in primaries {
+            assert_eq!(ColorPrimaries::from_name(name), Some(value));
+            assert_eq!(value.wire_name(), name);
+        }
+
+        let transfer = [
+            ("bt_601", ColorTransfer::Bt601),
+            ("bt_709", ColorTransfer::Bt709),
+            ("bt_2020", ColorTransfer::Bt2020),
+            ("bt_2100_hlg", ColorTransfer::Bt2100Hlg),
+            ("bt_2100_pq", ColorTransfer::Bt2100Pq),
+        ];
+
+        for (name, value) in transfer {
+            assert_eq!(ColorTransfer::from_name(name), Some(value));
+            assert_eq!(value.wire_name(), name);
+        }
+
+        let matrices = [
+            ("bt_601", ColorMatrixKind::Bt601),
+            ("bt_709", ColorMatrixKind::Bt709),
+            ("bt_2020", ColorMatrixKind::Bt2020),
+            ("bt_2100", ColorMatrixKind::Bt2100),
+        ];
+
+        for (name, value) in matrices {
+            assert_eq!(ColorMatrixKind::from_name(name), Some(value));
+            assert_eq!(value.wire_name(), name);
+        }
+
+        // A name the documents do not list is not accepted, which is what lets the
+        // reader fall back and say so.
+        assert_eq!(ColorPrimaries::from_name("bt_999"), None);
+        assert_eq!(ColorTransfer::from_name("bt_999"), None);
+        assert_eq!(ColorMatrixKind::from_name("bt_999"), None);
+        assert_eq!(ColorRange::from_name("wide"), None);
+
+        // The documented equivalences.
+        assert_eq!(ColorPrimaries::Bt601.normalised(), ColorPrimaries::Bt709);
+        assert_eq!(ColorPrimaries::Bt2100.normalised(), ColorPrimaries::Bt2020);
+        assert_eq!(ColorPrimaries::Bt2020.normalised(), ColorPrimaries::Bt2020);
+        assert_eq!(ColorMatrixKind::Bt2100.coefficients(), ColorMatrix::BT2020);
+
+        assert_eq!(ColorRange::from_name("limited"), Some(ColorRange::Limited));
+        assert_eq!(ColorRange::from_name("full"), Some(ColorRange::Full));
+        assert_eq!(ColorRange::Limited.wire_name(), "limited");
+        assert_eq!(ColorRange::Full.wire_name(), "full");
+
+        assert!(!ColorTransfer::Bt709.is_hdr());
+        assert!(ColorTransfer::Bt2100Hlg.is_hdr());
+        assert!(ColorTransfer::Bt2100Pq.is_hdr());
+    }
+
+    /// The two matrices this work turns into a caller-visible difference.
+    #[test]
+    fn rec_601_is_converted_with_rec_601_coefficients() {
+        // One chroma sample over two pixels: luma 92, Cb 105 and Cr 190. `Cr` is above
+        // neutral, and red grows with `2·(1 − Kr)` — 1.5748 for Rec. 709 but 1.402 for
+        // Rec. 601 — so the same sample must come out redder under Rec. 709.
+        let luma = [92u8; 2];
+        let cb = [105u8];
+        let cr = [190u8];
+        let picture = PlanarPicture {
+            luma: PlaneView {
+                data: &luma,
+                width: 2,
+                height: 1,
+                stride: 2,
+            },
+            cb: PlaneView {
+                data: &cb,
+                width: 1,
+                height: 1,
+                stride: 1,
+            },
+            cr: PlaneView {
+                data: &cr,
+                width: 1,
+                height: 1,
+                stride: 1,
+            },
+            alpha: None,
+        };
+
+        let mut rec709 = [0u8; 2 * 4];
+        let mut rec601 = [0u8; 2 * 4];
+        let mut full = [0u8; 2 * 4];
+
+        planes_to_rgba8(
+            &picture,
+            &mut rec709,
+            ColorMatrix::BT709,
+            ColorRange::Limited,
+        )
+        .expect("convert with Rec. 709");
+        planes_to_rgba8(
+            &picture,
+            &mut rec601,
+            ColorMatrix::BT601,
+            ColorRange::Limited,
+        )
+        .expect("convert with Rec. 601");
+        planes_to_rgba8(&picture, &mut full, ColorMatrix::BT709, ColorRange::Full)
+            .expect("convert full range");
+
+        assert_ne!(rec709, rec601, "the coefficients must change the picture");
+        assert!(
+            rec601[0] < rec709[0],
+            "Rec. 601's smaller red-from-Cr weight must make red lower: {rec601:?} vs {rec709:?}"
+        );
+        // Cb is below neutral, so the smaller blue-from-Cb weight of Rec. 601 leaves
+        // blue higher than Rec. 709 does.
+        assert!(
+            rec601[2] > rec709[2],
+            "Rec. 601's smaller blue-from-Cb weight must make blue higher: {rec601:?} vs {rec709:?}"
+        );
+        assert_ne!(full, rec709, "the range must change the conversion");
     }
 }
 

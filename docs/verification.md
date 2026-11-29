@@ -26,6 +26,11 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | A caller that asks for the lossless payload gets it back bit for bit through a session | `session::tests::loopback_carries_a_lossless_audio_block_bit_for_bit` |
 | The audio codec tags select the documented payload formats, the compressed tag included | `session::audio::tests::codec_tags_are_the_documented_ones` |
 | A metadata document reaches the caller | `session::tests::loopback_carries_a_metadata_document` |
+| A colour description a caller states is written into the picture metadata, arrives intact, and the receiver converts with its matrix and range | `session::tests::a_colour_description_arrives_intact_and_guides_the_conversion` |
+| A picture whose description says Rec. 601 is converted with Rec. 601 coefficients, and the same picture with Rec. 709 differs in the direction the coefficients predict | `session::tests::a_rec_601_picture_is_converted_with_rec_601_coefficients`, `color::tests::rec_601_is_converted_with_rec_601_coefficients`, `container::tests::decodes_a_picture_with_the_matrix_its_metadata_names` |
+| A picture with no description sends no colour element and gets the documented Rec. 709, limited-range defaults | `session::tests::a_picture_without_a_description_uses_the_documented_defaults`, `color::tests::the_documented_defaults_are_rec_709_limited` |
+| An unknown or malformed colour description falls back to the documented defaults without failing the picture | `wire::color::tests::an_unknown_value_falls_back_to_its_documented_default`, `wire::color::tests::a_malformed_element_is_read_as_no_description`, `wire::color::tests::malformed_attributes_are_read_as_their_documented_defaults`, `session::receiver::tests::an_unknown_colour_description_falls_back_without_failing_the_picture`, `session::receiver::tests::a_malformed_colour_description_is_read_as_absent` |
+| The colour metadata uses the documented element and attribute names, and the reader accepts both the wrapped and the direct form | `wire::color::tests::the_metadata_has_the_documented_elements_and_attributes`, `wire::color::tests::reads_a_direct_element_without_the_group` |
 | The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
 | A caller-encoded picture crosses unchanged | `session::tests::loopback_carries_a_compressed_picture` |
 | A received compressed picture is relayed without decoding | `tests/forward.rs::a_compressed_picture_crosses_a_relay_unchanged` |
@@ -121,6 +126,13 @@ implementations are not redistributable. What is repeatable in this repository i
   row of `scope.md` still has no peer to compare with. It waits for a captured
   container, the reference picture it must decode to, and a measured PSNR floor;
   one directory under `fixtures/captures/` is all it takes.
+- The colour description is verified only between this library's own sender and
+  receiver. No peer has been observed reading our `ndi_color_info`/`x_idn_color`
+  metadata or writing either element into a picture we decode, so the element names follow
+  the documents but not a capture. The transfer function is carried and exposed and has
+  no effect on the conversion, because no tone mapping is implemented; a picture whose
+  samples really are HDR is therefore rendered as if its transfer function were SDR.
+  The source bit depth is not signalled at all.
 - The extended feature set's trust role: the documents describe it and it is not
   implemented.
 - The monitoring wire is plaintext: §3.12's keyless obfuscation is not applied to the

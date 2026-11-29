@@ -38,8 +38,8 @@ pub use backend::{
     Transport,
 };
 pub use color::{
-    ColorMatrix, ColorRange, PlanarPicture, PlaneView, planes_to_rgba8, rgba_to_yuv422p10,
-    yuv422p10_to_rgba,
+    ColorDescription, ColorMatrix, ColorMatrixKind, ColorPrimaries, ColorRange, ColorTransfer,
+    PlanarPicture, PlaneView, planes_to_rgba8, rgba_to_yuv422p10, yuv422p10_to_rgba,
 };
 pub use config::{DiscoveryConfig, ReceiverConfig, ReconnectPolicy, RoutingTarget, SenderConfig};
 pub use error::ConduitError;

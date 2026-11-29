@@ -9,6 +9,7 @@
 //! `docs/protocol/audio.md` that fixes it.
 
 pub mod audio;
+pub mod color;
 pub mod frame;
 pub mod layout;
 pub mod names;

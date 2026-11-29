@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
+use crate::color::ColorDescription;
 use crate::error::ConduitError;
 
 /// Pixel layout of an image frame.
@@ -54,6 +55,7 @@ pub struct VideoFrame {
     stride: usize,
     data: Arc<[u8]>,
     pts: Option<Duration>,
+    color: Option<ColorDescription>,
 }
 
 impl VideoFrame {
@@ -120,7 +122,43 @@ impl VideoFrame {
             stride,
             data,
             pts: None,
+            color: None,
         })
+    }
+
+    /// Sets the colour description of the picture.
+    ///
+    /// This is how a sender states the primaries, transfer function, matrix and range
+    /// of the pictures it offers: the description belongs to the picture, so one
+    /// session can carry footage in more than one colour space. A transport that
+    /// carries it writes it into the picture's metadata; a transport that does not
+    /// ignores it. A frame whose description is never set carries none, which is what
+    /// a receiver reads as the documented Rec. 709, limited-range default
+    /// (`video.md` §2.4).
+    #[must_use]
+    pub fn with_color(mut self, color: ColorDescription) -> Self {
+        self.color = Some(color);
+
+        self
+    }
+
+    /// The colour description of the picture.
+    ///
+    /// A picture that came with no description reports
+    /// [`ColorDescription::DEFAULT`], the Rec. 709, limited-range description the
+    /// documents assume when the metadata says nothing (`video.md` §2.4). A caller that
+    /// needs to know whether the picture actually claimed this uses
+    /// [`VideoFrame::declared_color`].
+    pub fn color(&self) -> ColorDescription {
+        self.color.unwrap_or_default()
+    }
+
+    /// The colour description the picture's source claimed, if it claimed one.
+    ///
+    /// `None` means the picture carried no description and [`VideoFrame::color`] is the
+    /// documented default rather than something the source stated.
+    pub fn declared_color(&self) -> Option<ColorDescription> {
+        self.color
     }
 
     /// Sets the presentation timestamp.
@@ -187,6 +225,7 @@ impl fmt::Debug for VideoFrame {
             .field("stride", &self.stride)
             .field("bytes", &self.data.len())
             .field("pts", &self.pts)
+            .field("color", &self.color)
             .finish()
     }
 }
@@ -219,6 +258,10 @@ pub struct PictureInfo {
     ///
     /// `None` means the source did not stamp this picture, exactly as for a frame.
     pub pts: Option<Duration>,
+
+    /// The colour description the conversion used, on the same terms as
+    /// [`VideoFrame::color`].
+    pub color: ColorDescription,
 }
 
 /// A compressed video codec carried inside an [`EncodedFrame`].
