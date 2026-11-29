@@ -1,0 +1,37 @@
+[package]
+name = "avconduit-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+avconduit-relay = { path = "../crates/avconduit-relay" }
+
+# Outside the main workspace: the sanitizer runtime and cargo-fuzz are not part of
+# an ordinary developer build.
+[workspace]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "picture_header"
+path = "fuzz_targets/picture_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false

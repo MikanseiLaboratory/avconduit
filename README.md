@@ -127,6 +127,23 @@ cargo build -p avconduit-core --no-default-features
 protocol, its vendor or its origin has crept in. Strings the wire format
 requires live in a `wire` module and are exempt.
 
+## Tests
+
+| Command | What it proves |
+|---|---|
+| `cargo test --workspace --all-features` | The library's own behaviour, including the loopback session |
+| `cargo test -p avconduit-relay --test properties` | Parsers never panic on arbitrary input; round trips close |
+| `cargo test -p avconduit-relay --test fuzz_corpus` | Mutated streams are refused, never a panic, on every platform |
+| `cargo test -p avconduit-core --test properties` | Frame validation and the colour kernel hold on arbitrary input |
+| `cargo test --manifest-path interop/Cargo.toml -- --test-threads=1` | Compatibility with the reference bindings, in both directions |
+| see [`fuzz/README.md`](fuzz/README.md) | Coverage-guided fuzzing of the network-facing parsers (Linux, in CI) |
+
+The `interop` package is a separate workspace on purpose: it needs a proprietary
+runtime to build, while the library's own suite must build anywhere. Its two tests
+skip themselves when the runtime is missing, so a machine without it reports a skip
+rather than a pass that proves nothing.
+
+
 ## Specifications
 
 The wire formats are documented in [`docs/protocol`](docs/protocol/README.md),

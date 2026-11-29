@@ -1,0 +1,14 @@
+[package]
+name = "avconduit-interop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Mechanical compatibility checks against the reference bindings"
+
+[dependencies]
+avconduit = { path = "../crates/avconduit" }
+grafton-ndi = "3.0"
+
+# Its own workspace: the reference bindings need a proprietary SDK to build, so this
+# package must never be part of the main workspace's `cargo test --workspace`.
+[workspace]

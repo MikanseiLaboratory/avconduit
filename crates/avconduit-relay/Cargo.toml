@@ -11,3 +11,6 @@ avconduit-core.workspace = true
 avconduit-net.workspace = true
 if-addrs = "0.15"
 log.workspace = true
+
+[dev-dependencies]
+proptest = "1"

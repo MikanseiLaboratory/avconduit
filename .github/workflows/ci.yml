@@ -40,3 +40,22 @@ jobs:
         run: cargo doc --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
+
+  # Coverage-guided fuzzing needs a sanitizer runtime, which the MSVC toolchain
+  # does not provide, so it runs here on Linux. The same promise ("no panic on
+  # arbitrary bytes") is also covered on every platform by
+  # `crates/avconduit-relay/tests/fuzz_corpus.rs`.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: install the fuzzer
+        run: cargo install cargo-fuzz
+      - name: picture decoder
+        run: cargo fuzz run decode -- -max_total_time=60 -rss_limit_mb=4096
+      - name: video extension header
+        run: cargo fuzz run picture_header -- -max_total_time=60
+      - name: container header
+        run: cargo fuzz run frame -- -max_total_time=60

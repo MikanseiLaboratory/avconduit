@@ -116,7 +116,8 @@ would do:
 | Fixed-point colour path | Two independent renderers agree bit for bit | done |
 | Vector colour conversion | The hot path is vectorised, with a scalar path proven equal | planned |
 | Capture-driven conformance | Every protocol claim has a committed capture or a marked gap | workflow in place |
-| Decoder fuzzing | A malformed stream is an error, never a panic | planned |
+| Decoder fuzzing | A malformed stream is an error, never a panic | done (portable corpus; coverage-guided targets in CI) |
+| Compatibility is a test, not a claim | Both directions against the reference bindings, runnable by anyone with the runtime | done (`interop/`) |
 | Verification status in the docs | Each claim says whether it is confirmed, standards-based or unverified | done |
 | No hidden timers | `refresh()` and the async wrappers make every wait visible | done |
 
@@ -133,7 +134,16 @@ would do:
 
 1. **Loopback first.** Our own sender and receiver over `127.0.0.1` before any
    peer is involved, so a failure is ours.
-2. **Matrix second.** Every cell above, with the addressing mode recorded.
-3. **Captures third.** Where a peer disagrees, the packet decides.
-4. **No claim without a run.** A row moves to "done" only when a command that can
+2. **Compatibility as a test.** `interop/tests/peer.rs` drives the reference
+   bindings in both directions: the peer must find our source by name and decode
+   our picture, and we must decode theirs. It skips itself, loudly, when the
+   runtime is absent — a skip is not a pass.
+3. **Matrix second.** Every cell above, with the addressing mode recorded.
+4. **Properties third.** `tests/properties.rs` in `avconduit-relay` and
+   `avconduit-core` require that no parser unwinds on arbitrary input and that
+   round trips close.
+5. **Mutations fourth.** `tests/fuzz_corpus.rs` mutates valid payloads and
+   containers and runs anywhere; `fuzz/` adds coverage-guided targets for CI.
+6. **Captures last.** Where a peer disagrees, the packet decides.
+7. **No claim without a run.** A row moves to "done" only when a command that can
    be re-run proves it, and the command is written next to the row.
