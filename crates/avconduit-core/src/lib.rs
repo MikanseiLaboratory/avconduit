@@ -47,5 +47,5 @@ pub use frame::{AudioFrame, Codec, EncodedFrame, PixelFormat, SampleFormat, Vide
 pub use kinds::Kinds;
 pub use metadata::Metadata;
 pub use simd::{SimdCaps, simd_capabilities};
-pub use source::{Capabilities, SourceId, SourceInfo};
+pub use source::{Capabilities, PeerInfo, SourceId, SourceInfo};
 pub use stats::{Statistics, StreamStats};

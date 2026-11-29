@@ -835,6 +835,17 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                         return false;
                     }
 
+                    // Step 4 of §4.3 also allows the source to say what it can do.
+                    // This one changes quality slowly and nothing else, which is what a
+                    // receiver needs before asking for a lower bitrate.
+                    let capabilities = xml::capabilities(&[("q_change_slow", "true")]);
+
+                    if let Err(error) = write_text(session, Kind::Metadata, &capabilities) {
+                        log::warn!("cannot advertise capabilities: {error}");
+
+                        return false;
+                    }
+
                     // §3.7 sends the echo to a receiver that joins while the
                     // combination is not all-false, even though nothing changed; it
                     // goes to the joining receiver, which is the one that has not

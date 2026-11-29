@@ -209,3 +209,32 @@ mod tests {
         );
     }
 }
+/// What the source told us about itself on the connection.
+///
+/// A receiver learns this from the text frames the source sends while opening the
+/// session: its name, what it says it can do, and whether it considers us on program
+/// or preview. Empty capabilities mean the source advertised none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerInfo {
+    /// The name the source reported, if it reported one.
+    pub name: Option<String>,
+
+    /// The capabilities the source advertised, as attribute name and value.
+    pub capabilities: Vec<(String, String)>,
+
+    /// Whether the source considers this receiver on program.
+    pub on_program: bool,
+
+    /// Whether the source considers this receiver on preview.
+    pub on_preview: bool,
+}
+
+impl PeerInfo {
+    /// One advertised capability, if the source sent it.
+    pub fn capability(&self, name: &str) -> Option<&str> {
+        self.capabilities
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}

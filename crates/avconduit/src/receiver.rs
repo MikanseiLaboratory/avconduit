@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "tokio")]
 use avconduit_core::Notifier;
 use avconduit_core::{
-    AudioFrame, ConduitError, Event, MediaSource, ReceiverConfig, SourceId, Statistics, Transport,
-    VideoFrame,
+    AudioFrame, ConduitError, Event, MediaSource, PeerInfo, ReceiverConfig, SourceId, Statistics,
+    Transport, VideoFrame,
 };
 
 /// How many events may be held back while the caller asks for a specific kind.
@@ -70,6 +70,14 @@ impl Receiver {
     /// The source being read.
     pub fn source(&self) -> &SourceId {
         &self.id
+    }
+
+    /// What the source has told us about itself: its name and what it can do.
+    ///
+    /// Available once the source's opening messages have arrived; `None` before that
+    /// and for a transport that does not report it.
+    pub fn peer_info(&self) -> Option<PeerInfo> {
+        self.source.peer_info()
     }
 
     /// The counters for this source.

@@ -104,6 +104,13 @@ pub fn enabled_streams(video: bool, audio: bool, text: bool) -> String {
     )
 }
 
+/// The capabilities a source advertises, one attribute per capability (`control.md`
+/// §3.7).
+#[must_use]
+pub fn capabilities(pairs: &[(&str, &str)]) -> String {
+    element("ndi_capabilities", pairs)
+}
+
 /// Tally, receiver to source (§3.7).
 #[must_use]
 pub fn tally(on_program: bool, on_preview: bool) -> String {
@@ -292,6 +299,11 @@ impl Element {
     /// The root element's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Every attribute of the root, in the order it was written.
+    pub fn attributes(&self) -> &[(String, String)] {
+        &self.attributes
     }
 
     /// The value of an attribute, if the root has it.

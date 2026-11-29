@@ -736,3 +736,40 @@ fn a_receiver_reconnects_when_the_source_returns() {
     send_picture(&sender, &mid_grey(64, 16));
     assert_eq!(next_picture(&receiver).width(), 64);
 }
+/// The receiver learns who the source is and what it says it can do.
+#[test]
+fn loopback_learns_the_peer_name_and_capabilities() {
+    let sender = Sender::bind_named("127.0.0.1:0", "Probe Source").expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        if let Some(info) = receiver.peer_info()
+            && info.name.as_deref() == Some("Probe Source")
+            && info.capability("q_change_slow") == Some("true")
+        {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the receiver never learned the source's name and capabilities: {:?}",
+            receiver.peer_info()
+        );
+
+        std::thread::sleep(POLL);
+    }
+}

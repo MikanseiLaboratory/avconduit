@@ -17,7 +17,7 @@ use crate::event::Event;
 use crate::frame::{AudioFrame, VideoFrame};
 use crate::kinds::Kinds;
 use crate::metadata::Metadata;
-use crate::source::{Capabilities, SourceId};
+use crate::source::{Capabilities, PeerInfo, SourceId};
 use crate::stats::Statistics;
 
 /// Which transport a source or sink belongs to.
@@ -158,6 +158,11 @@ pub trait MediaSource: Send + Sync {
 
     /// The counters for this source.
     fn statistics(&self) -> Statistics;
+
+    /// What the source has told us about itself on this connection, once it has.
+    fn peer_info(&self) -> Option<PeerInfo> {
+        None
+    }
 
     /// Whether this transport calls back through a [`Notifier`] when an event
     /// becomes ready.

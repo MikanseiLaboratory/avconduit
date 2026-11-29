@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     Codec, ColorMatrix, ColorRange, ConduitError, EncodedFrame, Event, Kinds, MediaSource,
-    Metadata, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy, State,
-    Statistics, StreamStats, VideoFrame, planes_to_rgba8,
+    Metadata, PeerInfo, PixelFormat, PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy,
+    State, Statistics, StreamStats, VideoFrame, planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
@@ -109,6 +109,9 @@ struct Peer {
 
     /// The preview tally from `ndi_tally_echo`.
     on_preview: bool,
+
+    /// Capabilities the source advertised (`control.md` §3.7), attribute by attribute.
+    capabilities: Vec<(String, String)>,
 }
 
 impl Receiver {
@@ -214,6 +217,17 @@ impl MediaSource for Receiver {
         let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
 
         connection.write_text(Kind::Control, &document)
+    }
+
+    fn peer_info(&self) -> Option<PeerInfo> {
+        let peer = lock(&self.shared.peer);
+
+        Some(PeerInfo {
+            name: peer.name.clone(),
+            capabilities: peer.capabilities.clone(),
+            on_program: peer.on_program,
+            on_preview: peer.on_preview,
+        })
     }
 
     fn statistics(&self) -> Statistics {
@@ -547,6 +561,18 @@ fn names_a_control_message(name: &str) -> bool {
 /// Applies one text message to the session state.
 fn handle_text(element: &Element, shared: &Shared) -> bool {
     match element.name() {
+        "ndi_capabilities" => {
+            // §3.7: the source may advertise what it can do, one attribute per capability.
+            let mut peer = lock(&shared.peer);
+
+            for (key, value) in element.attributes() {
+                if !peer.capabilities.iter().any(|(known, _)| known == key) {
+                    peer.capabilities.push((key.clone(), value.clone()));
+                }
+            }
+
+            true
+        }
         "ndi_identify" => {
             lock(&shared.peer).name = element.attribute("name").map(ToOwned::to_owned);
 
@@ -589,7 +615,6 @@ fn handle_text(element: &Element, shared: &Shared) -> bool {
 
             true
         }
-        "ndi_capabilities" => true,
         other => {
             log::debug!("ignoring control message <{other}/>");
 
