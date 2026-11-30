@@ -211,3 +211,38 @@ with a pointer position and button bits. What it does not: the meaning of bytes 
 exact key encoding (no key events were captured), and what the three `u` values sent at
 session start (before any input) mean — they have the same shape and were most likely the
 session's opening messages rather than events.
+
+## 6. The two event kinds, with keys observed
+
+A second capture, this time with typing, settles the rest.
+
+**Pointer, ten bytes, first byte `03`:**
+
+```
+03 00 da 03 3f ab 32 c7 3e 01
+03 80 d5 02 3f 8e 7b c4 3e 01
+03 40 6c 01 3f 00 f8 c0 3e 01
+```
+
+`[1]` is the button state seen as `00`, `80`, `40` and `c0`; `[2..4]` and `[4..6]` are the
+pointer x and y, little-endian and normalised to sixteen bits; `[6..8]` moves with the
+pointer as well and is not yet separated from position; `[8..10]` is a small counter.
+
+**Keyboard, nine bytes, first byte `0c`:**
+
+```
+0c 61 00 00 00 01 00 00 00    'a' pressed
+0c 61 00 00 00 00 00 00 00    'a' released
+0c 20 00 00 00 00 00 00 00    space, released
+0c 70 00 00 00 01 00 00 00    'p' pressed
+0c 70 00 00 00 00 00 00 00    'p' released
+```
+
+`[1]` is the key, and it is the ASCII code of the character: `61` is `a`, `20` is space,
+`70` is `p`. `[5]` is `01` while the key is held and `00` when it is released, which is the
+release the reference binding's public API warns about. A captured session of ordinary
+typing produced 38 of these, each press followed by its release.
+
+Both kinds travel as the value of the element described in §5, on the channel §5 locates.
+What remains open is only the sixth and seventh bytes of the pointer event and whether a key
+outside ASCII (an arrow, a modifier) uses the same nine-byte shape or a longer one.
