@@ -290,3 +290,8 @@ is what makes it one, and the last green run is the one worth quoting.
   of the same experiment left the pointer at the centre every time. The chapter records both
   and does not claim the mapping is settled; what is settled is that the frame is accepted,
   not that an event this library composed lands where it names.
+
+- The sending direction is **unverified**, and the earlier positive readings are withdrawn:
+  a six-point run with the session held produced the same pointer position for every value
+  pair, which a value that is applied cannot do. What remains established is that the session
+  accepts the frame without error. The unmodelled pairs and the counter are the suspects.

@@ -458,3 +458,30 @@ What is settled: **the values are applied while the session holds control**, so 
 all-centre results were a session-state effect, not a rejection. What is not: the exact axis
 order, the inversion, and the scale against a multi-display desktop. Repeating this table with
 the session held is what would settle them.
+
+## 11. The six-point run, and why §10 cannot stand
+
+Repeating §10 with the session held, and moving one pair at a time through three values
+while the other stayed at 0x4000, gave the **same position for all six**:
+
+```
+[4..6]=0000 [8..10]=4000 -> (1919, 1079)
+[4..6]=4000 [8..10]=4000 -> (1919, 1079)
+[4..6]=7fff [8..10]=4000 -> (1919, 1079)
+[4..6]=4000 [8..10]=0000 -> (1919, 1079)
+[4..6]=4000 [8..10]=4000 -> (1919, 1079)
+[4..6]=4000 [8..10]=7fff -> (1919, 1079)
+```
+
+A value that changes the pointer must change where it lands. None of these did, so **the
+events in this run were not applied at all**, and the positions seen in §10 — and the single
+field-isolation run in §8 — were the operator's pointer, not this library's values.
+
+What that leaves standing is only this: the frame, its kind, its zero extension header and
+its document shape are accepted by the session, because a replayed event did not end the
+session or draw an error. **No experiment has shown a value this library composed moving a
+real pointer.** The unmodelled pairs and the counter are the remaining suspects: an event
+that carries a sequence or a value derived from its own fields would be dropped silently,
+which is exactly what this looks like.
+
+Treat §8 and §10 as withdrawn. The honest state of the sending direction is unverified.
