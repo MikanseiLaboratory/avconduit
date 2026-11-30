@@ -348,13 +348,19 @@ impl Receiver {
 
     /// Sends one remote-input value exactly as given, without re-encoding it.
     ///
-    /// Diagnostic only: the value is the base64 text that goes in the element, so a
-    /// captured event can be replayed byte for byte. Not part of the supported API and
-    /// not covered by any compatibility promise.
+    /// **Diagnostic only.** This is not part of the supported API and carries no
+    /// compatibility promise: it exists so a captured event can be replayed verbatim
+    /// while one field is changed at a time, which is how `kvm.md` §8 settled the
+    /// pointer layout. A caller that wants to send input should use
+    /// [`Receiver::send_kvm`] with a [`KvmEvent`].
+    ///
+    /// The value is the base64 text that goes in the element's `u` attribute, so an
+    /// arbitrary string can be written there.
     ///
     /// # Errors
     ///
     /// Returns [`ConduitError::Disconnected`] when the session is gone.
+    #[doc(hidden)]
     pub fn send_kvm_raw(&self, value: &str) -> Result<(), ConduitError> {
         let document = format!(
             "<{kvm} {u}=\"{value}\"/>",

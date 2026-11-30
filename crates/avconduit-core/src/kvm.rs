@@ -12,8 +12,12 @@
 //!   pretends to know it. Which physical button each observed bit is cannot be told
 //!   from the capture either.
 //! - **No wheel.** The reference API has a vertical and a horizontal wheel; the
-//!   capture has not separated the pointer event's fourth and fifth bytes from the
-//!   position, so this model has no wheel field and sends no scroll semantics.
+//!   capture has not identified the pointer event's `[2..4]` and `[6..8]` fields,
+//!   so this model has no wheel field and sends no scroll semantics.
+//! - **Coordinates are on the wire's own scale.** A pointer position is
+//!   `0..=32767` per axis, with larger values saturating at the far edge. A decoded
+//!   event may carry more than `32767` because captured events do; the scale
+//!   saturates, so such a value describes the same far edge.
 //! - **ASCII key codes only.** A captured key event carries the ASCII code of the
 //!   character in one byte. Modifiers and arrows were not captured and are not
 //!   represented.
@@ -91,10 +95,19 @@ impl KvmButtons {
 pub enum KvmEvent {
     /// The pointer moved, with the buttons it reports at the same time.
     Pointer {
-        /// The horizontal position, normalised to `0..=65535`.
+        /// The horizontal position on the wire's scale, `0..=32767`.
+        ///
+        /// [`KvmEvent::pointer`] clamps a larger value to
+        /// [`KvmEvent::MAX_POINTER_COORDINATE`]. A decoded event keeps whatever the
+        /// wire carried, which can exceed the scale because captured events do: the
+        /// scale saturates, so a larger value places the pointer at the same far
+        /// edge as `32767`.
         x: u16,
 
-        /// The vertical position, normalised to `0..=65535`.
+        /// The vertical position on the wire's scale, `0..=32767`.
+        ///
+        /// The same rule as the horizontal position: the constructor clamps, a
+        /// decoded value may exceed the scale, and the scale saturates.
         y: u16,
 
         /// The buttons held while the pointer is at this position.
@@ -115,9 +128,35 @@ pub enum KvmEvent {
 }
 
 impl KvmEvent {
+    /// The largest coordinate the pointer event's wire scale represents: `0x7fff`.
+    ///
+    /// A source places the pointer at `coordinate / MAX_POINTER_COORDINATE` of the
+    /// picture and saturates above that, so `0xffff` lands at the same far edge as
+    /// `0x7fff`.
+    pub const MAX_POINTER_COORDINATE: u16 = 0x7fff;
+
     /// Builds a pointer event at a normalised position with the buttons held there.
+    ///
+    /// `x` and `y` are on the wire scale `0..=KvmEvent::MAX_POINTER_COORDINATE`. A
+    /// larger value is clamped to that constant, because the scale saturates at the
+    /// far edge. This constructor is the clamping boundary; the [`KvmEvent::Pointer`]
+    /// variant itself keeps a raw wire value, since a decoded event can carry more
+    /// than the scale and must not be altered on its way back out.
     pub const fn pointer(x: u16, y: u16, buttons: KvmButtons) -> Self {
-        Self::Pointer { x, y, buttons }
+        Self::Pointer {
+            x: Self::saturate(x),
+            y: Self::saturate(y),
+            buttons,
+        }
+    }
+
+    /// One coordinate reduced to the wire scale by saturation.
+    const fn saturate(coordinate: u16) -> u16 {
+        if coordinate > Self::MAX_POINTER_COORDINATE {
+            Self::MAX_POINTER_COORDINATE
+        } else {
+            coordinate
+        }
     }
 
     /// Builds a key press or release.
@@ -160,6 +199,28 @@ mod tests {
 
         // Bits outside the observed pair are not part of this model.
         assert_eq!(KvmButtons::from_bits(0xff).bits(), 0xc0);
+    }
+
+    #[test]
+    fn the_pointer_constructor_saturates_at_the_wire_scale() {
+        assert_eq!(KvmEvent::MAX_POINTER_COORDINATE, 0x7fff);
+
+        // The scale's own maximum and everything below it pass through.
+        let inside = KvmEvent::pointer(0x7fff, 0, KvmButtons::NONE);
+
+        assert_eq!(inside.as_pointer(), Some((0x7fff, 0, KvmButtons::NONE)));
+
+        let middle = KvmEvent::pointer(1_234, 4_567, KvmButtons::BOTH);
+
+        assert_eq!(middle.as_pointer(), Some((1_234, 4_567, KvmButtons::BOTH)));
+
+        // Above the scale the far edge is the limit, on both axes.
+        let beyond = KvmEvent::pointer(0x8000, u16::MAX, KvmButtons::NONE);
+
+        assert_eq!(
+            beyond.as_pointer(),
+            Some((0x7fff, 0x7fff, KvmButtons::NONE))
+        );
     }
 
     #[test]

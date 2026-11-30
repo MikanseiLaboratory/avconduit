@@ -1620,10 +1620,10 @@ fn loopback_carries_remote_input_events_in_order() {
     }
 
     let events = [
-        KvmEvent::pointer(0x1234, 0xabcd, KvmButtons::NONE),
+        KvmEvent::pointer(0x1234, 0x4abc, KvmButtons::NONE),
         KvmEvent::pointer(
             0x1234,
-            0xabcd,
+            0x4abc,
             KvmButtons {
                 first: true,
                 second: false,
