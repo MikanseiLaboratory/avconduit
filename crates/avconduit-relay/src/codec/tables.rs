@@ -508,7 +508,7 @@ pub fn read_dc_size(reader: &mut BitReader<'_>, chroma: bool) -> Result<u8, Cond
 ///
 /// The escape payload and the sign bit of a direct entry are left to the caller,
 /// because their layout differs (§5.3, §4.7). The code space is prefix-free, so a
-/// single 16-bit peek and one [`AC_LOOKUP`] lookup decide the symbol and its length.
+/// single 16-bit peek and one lookup in the table built from the same codes decide the symbol and its length.
 ///
 /// # Errors
 ///
