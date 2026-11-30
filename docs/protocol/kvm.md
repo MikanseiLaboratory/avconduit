@@ -436,3 +436,25 @@ header and its document shape are accepted** — that is established — and **n
 shows an event this library composed moving a real pointer to the place it names**. The axis
 positions in §8 are the best reading of a single run and should be treated as unconfirmed
 until the run is repeated with the session held in the same state.
+
+## 10. With a session held, the values are applied
+
+The earlier run that parked the pointer at the centre was made while no session held control.
+Repeating it while a receiver held a session on the source gave different results, and they
+are the first evidence that a value this library composes reaches the pointer:
+
+| sent | pointer landed at |
+|---|---|
+| the captured event, unchanged | (3839, 1079) |
+| the captured event with `[4..6] = 0x7fff` | (3839, 1079) |
+| the captured event with `[8..10] = 0x7fff` | (3000, 1079) |
+
+The desktop here is 3840×1080, so the pointer reached the far corner of the whole desktop
+rather than of one display. Changing `[8..10]` moved the pointer horizontally while changing
+`[4..6]` did not: that suggests the axes are the other way round from §8, or one of them is
+inverted, and neither reading is settled by a single run.
+
+What is settled: **the values are applied while the session holds control**, so the earlier
+all-centre results were a session-state effect, not a rejection. What is not: the exact axis
+order, the inversion, and the scale against a multi-display desktop. Repeating this table with
+the session held is what would settle them.
