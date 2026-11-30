@@ -30,6 +30,13 @@
 //! stays where it is. This is the documented choice a receiver that does not follow
 //! routing makes.
 //!
+//! A source that accepts remote input names its endpoint in the remote-input element of
+//! `kvm.md` §1.2; the receiver keeps that address on [`PeerInfo::remote_input`],
+//! exposed through [`MediaSource::peer_info`]. A receiver configured with its own
+//! address ([`ReceiverConfig::remote_input`]) answers with it once per session. No
+//! input event is written or read and neither address is dialled: the event framing is
+//! not known, so the caller serves its own endpoint itself.
+//!
 //! End of stream exactly at a frame boundary is the clean end of §4.4 and becomes
 //! [`Event::State`] with [`State::Disconnected`]; end of stream inside a frame and
 //! any oversized header ends the session the same way, having been logged. When the
@@ -181,6 +188,14 @@ struct Shared {
     /// the opening sequence of a new session asks for it again.
     requested_quality: Mutex<StreamQuality>,
 
+    /// The address this receiver names for its own remote-input endpoint, when the
+    /// caller configured one (`kvm.md` §1.2).
+    own_remote_input: Option<String>,
+
+    /// Whether the current session has already answered the source's remote-input
+    /// element. Reset by every opening sequence, so a reconnect answers again.
+    remote_input_answered: AtomicBool,
+
     /// Whether a routing message is followed (`control.md` §3.7).
     ///
     /// Held here because the text handler, not the reconnecting loop, sees the
@@ -244,6 +259,10 @@ struct Peer {
 
     /// Capabilities the source advertised (`control.md` §3.7), attribute by attribute.
     capabilities: Vec<(String, String)>,
+
+    /// The address the source named for its own remote-input endpoint, if it named
+    /// one (`kvm.md` §1.2).
+    remote_input: Option<String>,
 }
 
 impl Receiver {
@@ -269,12 +288,23 @@ impl Receiver {
     ///
     /// The same errors as [`Receiver::connect`].
     pub fn connect_with(target: &str, config: &ReceiverConfig) -> Result<Self, ConduitError> {
+        let own_remote_input = match config.remote_input.as_deref() {
+            Some(address) if address.trim().is_empty() => {
+                return Err(ConduitError::Config(
+                    "a remote-input endpoint needs an address".to_owned(),
+                ));
+            }
+            Some(address) => Some(address.to_owned()),
+            None => None,
+        };
         let shared = Arc::new(Shared {
             writer: Mutex::new(None),
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
+            own_remote_input,
+            remote_input_answered: AtomicBool::new(false),
             follow_routing: config.follow_routing,
             routing: Mutex::new(Routing::default()),
             #[cfg(test)]
@@ -520,6 +550,7 @@ impl MediaSource for Receiver {
         Some(PeerInfo {
             name: peer.name.clone(),
             capabilities: peer.capabilities.clone(),
+            remote_input: peer.remote_input.clone(),
             on_program: peer.on_program,
             on_preview: peer.on_preview,
         })
@@ -617,6 +648,10 @@ fn open_session(
 ) -> Result<Connection, ConduitError> {
     let stream = connect_within_budget(target)?;
     let mut connection = Connection::new(stream, Limits::DEFAULT)?;
+
+    // A new session answers the source's remote-input element once more, even though
+    // the previous one already did (`kvm.md` §1.2).
+    shared.remote_input_answered.store(false, Ordering::Relaxed);
 
     *lock(&shared.writer) = Some(connection.try_clone()?);
 
@@ -1024,6 +1059,7 @@ fn handle_text(element: &Element, shared: &Shared) -> Step {
 
             Step::Continue
         }
+        names::KVM => remote_input(element, shared),
         names::REFUSED => {
             log::warn!(
                 "source refused the session: {}",
@@ -1041,6 +1077,50 @@ fn handle_text(element: &Element, shared: &Shared) -> Step {
             Step::Continue
         }
     }
+}
+
+/// Applies one remote-input element from the source (`kvm.md` §1.2).
+///
+/// The source's address is kept on the peer, where [`MediaSource::peer_info`]
+/// exposes it. When the caller configured an address of its own, the receiver answers
+/// with it once per session; a caller that configured none sends nothing at all,
+/// because the library does not invent an address. The library does not connect to
+/// either address: the event framing on it is not known yet.
+fn remote_input(element: &Element, shared: &Shared) -> Step {
+    let Some(address) = element
+        .attribute(names::KVM_SOURCE)
+        .filter(|address| !address.is_empty())
+    else {
+        log::debug!("ignoring a remote-input element with no source address");
+
+        return Step::Continue;
+    };
+
+    lock(&shared.peer).remote_input = Some(address.to_owned());
+
+    let Some(own) = shared.own_remote_input.as_deref() else {
+        // The default: no answer is sent, and no address is made up for it
+        // (`kvm.md` §1.2).
+        return Step::Continue;
+    };
+
+    if shared.remote_input_answered.swap(true, Ordering::Relaxed) {
+        // A source that repeats its element within one session gets one answer.
+        return Step::Continue;
+    }
+
+    let document = xml::remote_input_receiver(own);
+    let mut writer = lock(&shared.writer);
+
+    if let Some(connection) = writer.as_mut()
+        && let Err(error) = connection.write_text(Kind::Metadata, &document)
+    {
+        log::warn!("cannot answer the source's remote-input element: {error}");
+    }
+
+    log::debug!("named this receiver's remote-input endpoint at {own}");
+
+    Step::Continue
 }
 
 /// Applies one routing message: follow it, or keep the caller's choice
@@ -1381,6 +1461,8 @@ mod tests {
             closed: AtomicBool::new(false),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
+            own_remote_input: None,
+            remote_input_answered: AtomicBool::new(false),
             follow_routing: true,
             routing: Mutex::new(Routing::default()),
             last_header: Mutex::new(None),
@@ -1461,6 +1543,56 @@ mod tests {
             .iter()
             .map(|bytes| u32::from_le_bytes(*bytes))
             .collect()
+    }
+
+    /// One synthetic text container carrying `document`, as a peer would send it.
+    fn control_frame(document: &str) -> Frame {
+        let mut payload = document.as_bytes().to_vec();
+
+        payload.push(0);
+
+        Frame {
+            kind: Kind::Control,
+            version: crate::session::frame::TEXT_VERSION,
+            extension: Vec::new(),
+            payload,
+        }
+    }
+
+    /// The source's remote-input element is parsed out of a control frame and its
+    /// address survives on the peer (`kvm.md` §1.2).
+    #[test]
+    fn a_source_remote_input_element_is_parsed_and_kept() {
+        let shared = detached();
+        let address = "192.0.2.10:5960";
+        let document = xml::remote_input_source(address);
+
+        assert_eq!(
+            handle_frame(control_frame(&document), &shared),
+            Step::Continue
+        );
+        assert_eq!(
+            lock(&shared.peer).remote_input.as_deref(),
+            Some(address),
+            "the address the source named was not kept"
+        );
+    }
+
+    /// No element, an element without the attribute, and an empty attribute are all
+    /// `None`; none of them becomes an empty string that looks like an address
+    /// (`kvm.md` §1.2).
+    #[test]
+    fn an_absent_remote_input_address_is_none_not_an_empty_string() {
+        let shared = detached();
+
+        handle_frame(control_frame(&xml::identify("Peer")), &shared);
+        assert_eq!(lock(&shared.peer).remote_input, None);
+
+        handle_frame(control_frame(&format!("<{}/>", names::KVM)), &shared);
+        assert_eq!(lock(&shared.peer).remote_input, None);
+
+        handle_frame(control_frame(&xml::remote_input_source("")), &shared);
+        assert_eq!(lock(&shared.peer).remote_input, None);
     }
 
     #[test]

@@ -80,6 +80,20 @@ pub fn identify(name: &str) -> String {
     element(names::IDENTIFY, &[(names::NAME, name)])
 }
 
+/// The source-to-receiver remote-input element naming the source's own endpoint
+/// (`kvm.md` §1.2).
+#[must_use]
+pub fn remote_input_source(address: &str) -> String {
+    element(names::KVM, &[(names::KVM_SOURCE, address)])
+}
+
+/// The receiver-to-source remote-input element naming the receiver's own endpoint
+/// (`kvm.md` §1.2).
+#[must_use]
+pub fn remote_input_receiver(address: &str) -> String {
+    element(names::KVM, &[(names::KVM_RECEIVER, address)])
+}
+
 /// The stream quality request a receiver sends to a source (§3.7).
 ///
 /// `quality_timestamp` is always written as `0`; §3.7 and open question 7 record
@@ -524,6 +538,18 @@ mod tests {
     }
 
     #[test]
+    fn the_remote_input_elements_have_the_documented_bytes() {
+        assert_eq!(
+            remote_input_source("192.0.2.10:5960"),
+            documented_bytes(names::KVM, &[(names::KVM_SOURCE, "192.0.2.10:5960")])
+        );
+        assert_eq!(
+            remote_input_receiver("192.0.2.11:5961"),
+            documented_bytes(names::KVM, &[(names::KVM_RECEIVER, "192.0.2.11:5961")])
+        );
+    }
+
+    #[test]
     fn video_has_the_documented_bytes() {
         assert_eq!(
             video(Quality::High),
@@ -628,6 +654,8 @@ mod tests {
         let documents = [
             version(),
             identify("HOST (receiver)"),
+            remote_input_source("192.0.2.10:5960"),
+            remote_input_receiver("192.0.2.11:5961"),
             video(Quality::High),
             keyframe(),
             enabled_streams(true, false, true),

@@ -1,16 +1,18 @@
 # Remote input (keyboard, pointer)
 
-Status: **vocabulary confirmed, event framing not yet captured.** This chapter records
-what has been observed and what is still unknown. Everything below marked "confirmed"
-was read out of the reference tools' own string tables; nothing here has been observed
-on a wire yet, and the framing of the input events themselves is not known.
+Status: **handshake implemented, event framing not yet captured.** The capability and
+both handshake elements are implemented from the vocabulary read out of the reference
+tools' string tables. Nothing below has been observed on a wire yet, and the framing of
+the input events themselves is not known; this library therefore carries no input event
+and writes no client or server for the endpoint the handshake names.
 
-## 1. What is known
+## 1. What is implemented
 
 ### 1.1 The capability
 
-**Confirmed.** A source that accepts remote input advertises it in the connection
-metadata it sends after the receiver's opening sequence:
+**Confirmed from the reference tools' string tables.** A source that accepts remote
+input advertises it in the connection metadata it sends after the receiver's opening
+sequence:
 
 ```
 <ndi_capabilities ntk_ptz="false" ntk_record="false" web_control="" ntk_kvm="%s" ndi_type="NDI"/>
@@ -20,24 +22,65 @@ metadata it sends after the receiver's opening sequence:
 the other capability attributes. A receiver reads it to decide whether to offer the
 controls at all.
 
+**What this implementation does.** A source advertises the flag only when the caller
+sets `SenderConfig::remote_input` (or, on the session layer,
+`session::Sender::bind_named_with_remote_input`). The source then writes
+`ntk_kvm="true"` as the last attribute of its capability element. With nothing
+configured it writes the capability element exactly as before — no `ntk_kvm`
+attribute — and sends no handshake element at all; that default is pinned byte for
+byte by `session::tests::a_source_without_a_remote_input_endpoint_sends_its_documents_unchanged`.
+A receiver exposes the flag like any other capability through
+`PeerInfo::capability`.
+
 ### 1.2 The handshake
 
-**Confirmed as vocabulary, not as sequence.** Two elements exist, one per direction:
+**Confirmed as vocabulary.** Two elements exist, one per direction:
 
 | Direction | Element |
 |---|---|
 | source → receiver | `<ndi_kvm d="%s"/>` |
 | receiver → source | `<ndi_kvm u="%s"/>` |
 
-Both carry one address in a quoted attribute. The names suggest one is the endpoint a
-receiver connects to in order to send input and the other the endpoint the receiver
-offers back, but which is which, and what the address looks like ( `ip:port`, a URL, a
-bare port) has not been seen.
+Both carry one address in a quoted attribute. The source's `d` names the endpoint a
+receiver may use to send input; the receiver's `u` answers with an endpoint of its own.
+Nothing here says what the address looks like ( `ip:port`, a URL, a bare port) or what
+is served there; this implementation passes the text through verbatim and never
+connects to it.
 
 **Confirmed.** They travel as ordinary text containers on the control connection, the
-same way `ndi_identify` and the tally echo do: the element names appear beside the
-capability element names in the tool's string table, and the control channel is the only
-place those elements are built.
+same way `ndi_identify` and the tally echo do.
+
+**What this implementation does.**
+
+- **Receiving.** When a source sends `<ndi_kvm d="ADDRESS"/>`, the receiver keeps the
+  address on its peer state and exposes it as `PeerInfo::remote_input` through
+  `Receiver::peer_info`. An element with no address, an empty address, or no element
+  at all leaves it `None`; it is never an empty string standing in for "unknown".
+- **Sending.** When the caller configured an address with `SenderConfig::remote_input`,
+  the source sends `<ndi_kvm d="ADDRESS"/>` after its identify reply, immediately after
+  the capability element that advertises the feature. With nothing configured it sends
+  nothing. A source's own configured address is reported by
+  `session::Sender::remote_input`.
+- **Answering.** When the receiver has read the source's `d` and the caller configured
+  an address with `ReceiverConfig::remote_input`, the receiver answers with
+  `<ndi_kvm u="ADDRESS"/>` once per session, and again after a reconnect. With nothing
+  configured it sends nothing: the library does not invent an address to put there.
+  The answer the source receives is reported by
+  `session::Sender::remote_input_answers`, one entry per session that named one.
+- **Validation.** An empty configured address is refused with `ConduitError::Config`
+  on both sides rather than written as an empty attribute, and a routing source — which
+  sends no capability element at all — refuses a configured endpoint instead of
+  ignoring it.
+- **No endpoint client or server.** The library neither dials the source's `d` nor
+  listens on its own `u`. The events that would cross that endpoint are not known, so
+  the caller is expected to serve the endpoint it advertises itself.
+
+**Unverified in the implemented part.** The capture has not shown which message kind
+carries the two handshake elements. This implementation writes them as kind-3 text
+documents, beside the capability element and the tally echo; a capture may show that
+they use kind 1, or another shape, and only the message kind would have to change. The
+order — capability element first, then `d` — is likewise a local choice that matches
+the vocabulary but has not been observed.
 
 ### 1.3 The events
 
@@ -53,20 +96,21 @@ to express, not the wire itself:
 - the notion of *held* input: a session that ends must release every key and button it
   pressed, or the remote machine keeps them down.
 
-**Not known:** how any of that is encoded, whether events are text or binary, whether
-the connection is the control connection itself or the endpoint the handshake names, and
-what the first message on that endpoint is.
+**Not known, and not implemented:** how any of that is encoded, whether events are text
+or binary, whether they travel on the endpoint the handshake names or on the control
+connection itself, and what the first message on that endpoint is. No event is written
+or read by this library.
 
 ## 2. Open questions
 
-1. Which of `d` and `u` names the endpoint the receiver connects to, and what its value
-   looks like.
-2. The first exchange on that endpoint: greeting, version, refusal.
-3. The encoding of every event in §1.3, including coordinate ranges and the key code
+1. What an address in `d` or `u` looks like: `ip:port`, a URL, a bare port.
+2. Which message kind carries `<ndi_kvm/>` in each direction.
+3. The first exchange on the named endpoint: greeting, version, refusal.
+4. The encoding of every event in §1.3, including coordinate ranges and the key code
    space.
-4. Whether the endpoint is obfuscated the way the device protocol of the discovery
+5. Whether the endpoint is obfuscated the way the device protocol of the discovery
    service is (`discovery.md` §3.12).
-5. Whether the clipboard is a separate stream and how it is bounded.
+6. Whether the clipboard is a separate stream and how it is bounded.
 
 ## 3. How to settle them
 
@@ -75,11 +119,15 @@ receiver driving it. Two arrangements, both of which keep this repository's own 
 one end and therefore need no packet-level privileges:
 
 1. **Our receiver, their source.** Enable the source's remote-input control, connect with
-   `avconduit`, and read `<ndi_kvm d="…"/>` out of the control channel; then connect to
-   that endpoint and record what the server says first.
-2. **Their receiver, our source.** Advertise `ntk_kvm="true"` and send
-   `<ndi_kvm d="…"/>` pointing at a listener of ours; the reference receiver will connect
-   to it, and everything it sends is then visible byte for byte.
+   `avconduit`, and read `<ndi_kvm d="…"/>` out of the control channel; the receiver
+   already records it in `PeerInfo::remote_input`. Then connect to that endpoint and
+   record what the server says first.
+2. **Their receiver, our source.** Configure our source with
+   `SenderConfig::remote_input` and point it at a listener of ours, then watch the
+   reference receiver connect to it; everything that arrives is then visible byte for
+   byte. The source's received answers are already reported by
+   `session::Sender::remote_input_answers`, which shows whether the reference receiver
+   answered with a `u` address at all.
 
 Arrangement 2 is the one to reach for first: it observes the client's messages, which is
 the half this library needs to emit.

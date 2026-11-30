@@ -60,6 +60,17 @@ fn a_source_carries_at_least_one_kind() {
 }
 
 #[test]
+fn a_routing_source_cannot_advertise_a_remote_input_endpoint() {
+    let config = SenderConfig::default()
+        .with_routing(RoutingTarget::new("192.0.2.1:5961"))
+        .with_remote_input("192.0.2.10:5960");
+    let error =
+        Sender::create("Router", Kinds::empty(), config).expect_err("a router sends no caps");
+
+    assert!(matches!(error, ConduitError::Config(_)));
+}
+
+#[test]
 fn a_video_source_binds_a_listening_port() {
     let sender = Sender::create("Program", Kinds::video(), SenderConfig::default())
         .expect("a video source opens a listener");
@@ -67,6 +78,51 @@ fn a_video_source_binds_a_listening_port() {
     let port = sender.port().expect("the local transport listens");
 
     assert_ne!(port, 0);
+}
+
+/// The facade configures the source's remote-input endpoint and exposes the source's
+/// endpoint on `PeerInfo`, without the caller naming a protocol element
+/// (`docs/protocol/kvm.md` §1.2).
+#[test]
+fn the_facade_exposes_the_source_remote_input_endpoint() {
+    let source_address = "192.0.2.10:5960";
+    let sender = Sender::create(
+        "Input Source",
+        Kinds::video(),
+        SenderConfig::default().with_remote_input(source_address),
+    )
+    .expect("a source with a remote-input endpoint");
+    let port = sender.port().expect("the local transport listens");
+    let receiver = Receiver::open_at(
+        &format!("127.0.0.1:{port}"),
+        ReceiverConfig {
+            remote_input: Some("192.0.2.11:5961".to_owned()),
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("open the source");
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        if receiver
+            .peer_info()
+            .and_then(|info| info.remote_input)
+            .as_deref()
+            == Some(source_address)
+        {
+            receiver.close();
+
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the source's remote-input endpoint never reached the caller: {:?}",
+            receiver.peer_info()
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

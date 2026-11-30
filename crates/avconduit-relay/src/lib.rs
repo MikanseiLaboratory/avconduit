@@ -54,13 +54,25 @@ impl BackendFactory for Relay {
             ));
         }
 
+        if config.routing.is_some() && config.remote_input.is_some() {
+            // A router never sends a capability element: the routing message is the
+            // whole of its business, so an endpoint it named would never reach anyone.
+            return Err(ConduitError::Config(
+                "a routing source cannot advertise a remote-input endpoint".to_owned(),
+            ));
+        }
+
         let interface = config.interface.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
         let address = std::net::SocketAddr::new(std::net::IpAddr::V4(interface), 0);
         // UNVERIFIED: SenderConfig has no port and this layer does not announce, so
         // the source takes an ephemeral port and a caller reads `local_addr`.
         let sender = match &config.routing {
             Some(target) => session::Sender::bind_router_named(address, name, target.clone())?,
-            None => session::Sender::bind_named(address, name)?,
+            None => session::Sender::bind_named_with_remote_input(
+                address,
+                name,
+                config.remote_input.as_deref(),
+            )?,
         };
 
         // Announce only once the port is known: the record carries it, and a source

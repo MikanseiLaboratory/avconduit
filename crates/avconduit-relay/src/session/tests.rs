@@ -6,6 +6,7 @@
 //! behave as documented. They are the only tests in this crate that exercise the
 //! handshake in both directions at once.
 
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,11 @@ use avconduit_core::{
 };
 
 use super::encoder::{PictureEncoder, ShqEncoder};
+use super::frame::{Connection, Limits, Wait};
 use super::receiver::{MAX_ROUTING_HOPS, Receiver, RoutingRedirect};
 use super::sender::{MAX_SESSIONS_PER_ADDRESS, Sender};
+use super::xml;
+use crate::wire::Kind;
 use crate::wire::names;
 
 /// How long the test waits for each stage of the session.
@@ -47,6 +51,133 @@ fn no_reconnect() -> ReceiverConfig {
         reconnect: ReconnectPolicy::None,
         ..ReceiverConfig::default()
     }
+}
+
+/// Builds the exact bytes of one empty element from the protocol's vocabulary.
+///
+/// The expected documents are spelled outside the writer under test, so a change to
+/// the serialisation or to an attribute would be caught byte for byte.
+fn documented_element(name: &str, attributes: &[(&str, &str)]) -> String {
+    let mut out = format!("<{name}");
+
+    for (key, value) in attributes {
+        out.push_str(&format!(" {key}=\"{value}\""));
+    }
+
+    out.push_str("/>");
+    out
+}
+
+/// The payload a text writer produces for `document`: the bytes and the terminating
+/// NUL (`control.md` §3.3).
+fn text_payload(document: &str) -> Vec<u8> {
+    let mut payload = document.as_bytes().to_vec();
+
+    payload.push(0);
+    payload
+}
+
+/// Connects a bare receiver to `sender` and sends its identify element.
+fn raw_peer(sender: &Sender) -> Connection {
+    let stream = TcpStream::connect(sender.local_addr()).expect("connect a bare receiver");
+    let mut connection =
+        Connection::new(stream, Limits::DEFAULT).expect("configure the connection");
+
+    connection
+        .write_text(Kind::Control, &xml::identify("Raw receiver"))
+        .expect("send the identify element");
+
+    connection
+}
+
+/// Reads the next text container's payload, failing on any other outcome.
+fn next_text_payload(connection: &mut Connection) -> Vec<u8> {
+    match connection
+        .read_frame_within(TIMEOUT)
+        .expect("read a source frame")
+    {
+        Wait::Frame(frame) if frame.is_text() => frame.payload,
+        other => panic!("expected a text frame, got {other:?}"),
+    }
+}
+
+/// A source that configures no remote-input endpoint sends exactly the documents it
+/// sent before that setting existed, byte for byte, and nothing extra (`kvm.md` §1.2).
+#[test]
+fn a_source_without_a_remote_input_endpoint_sends_its_documents_unchanged() {
+    let sender = Sender::bind_named("127.0.0.1:0", "Probe Source").expect("bind the source");
+    let mut peer = raw_peer(&sender);
+    let expected = vec![
+        text_payload(&documented_element(
+            names::VERSION,
+            &[
+                (names::TEXT, "3"),
+                (names::VIDEO, "7"),
+                (names::AUDIO, "5"),
+                (names::SDK, "6.3.2.0"),
+                (names::PLATFORM, "OPENSRC"),
+            ],
+        )),
+        text_payload(&documented_element(
+            names::IDENTIFY,
+            &[(names::NAME, "Probe Source")],
+        )),
+        text_payload(&documented_element(
+            names::CAPABILITIES,
+            &[(names::QUALITY_CHANGE_SLOW, "true")],
+        )),
+    ];
+    let actual: Vec<Vec<u8>> = (0..expected.len())
+        .map(|_| next_text_payload(&mut peer))
+        .collect();
+
+    assert_eq!(actual, expected, "the source's documents changed");
+
+    assert_eq!(
+        peer.read_frame_within(Duration::from_millis(150))
+            .expect("an idle read after the opening sequence"),
+        Wait::Idle,
+        "an unconfigured source sent an extra frame"
+    );
+}
+
+/// A configured source adds the remote-input capability and names its endpoint after
+/// the identify reply, in that order (`kvm.md` §1.1, §1.2).
+#[test]
+fn a_source_with_a_remote_input_endpoint_advertises_it_after_the_identify_reply() {
+    let address = "192.0.2.10:5960";
+    let sender = Sender::bind_named_with_remote_input("127.0.0.1:0", "Probe Source", Some(address))
+        .expect("bind the source");
+    let mut peer = raw_peer(&sender);
+    let expected = vec![
+        text_payload(&documented_element(
+            names::VERSION,
+            &[
+                (names::TEXT, "3"),
+                (names::VIDEO, "7"),
+                (names::AUDIO, "5"),
+                (names::SDK, "6.3.2.0"),
+                (names::PLATFORM, "OPENSRC"),
+            ],
+        )),
+        text_payload(&documented_element(
+            names::IDENTIFY,
+            &[(names::NAME, "Probe Source")],
+        )),
+        text_payload(&documented_element(
+            names::CAPABILITIES,
+            &[
+                (names::QUALITY_CHANGE_SLOW, "true"),
+                (names::KVM_CAPABILITY, "true"),
+            ],
+        )),
+        text_payload(&xml::remote_input_source(address)),
+    ];
+    let actual: Vec<Vec<u8>> = (0..expected.len())
+        .map(|_| next_text_payload(&mut peer))
+        .collect();
+
+    assert_eq!(actual, expected);
 }
 
 /// A mid-grey RGBA frame of `width` × `height`.
@@ -1344,6 +1475,12 @@ fn loopback_learns_the_peer_name_and_capabilities() {
             && info.name.as_deref() == Some("Probe Source")
             && info.capability(names::QUALITY_CHANGE_SLOW) == Some("true")
         {
+            // Neither side configured a remote-input endpoint: no capability, no
+            // address and no answer (`kvm.md` §1.2).
+            assert_eq!(info.remote_input, None);
+            assert_eq!(info.capability(names::KVM_CAPABILITY), None);
+            assert!(sender.remote_input_answers().is_empty());
+
             return;
         }
 
@@ -1356,6 +1493,111 @@ fn loopback_learns_the_peer_name_and_capabilities() {
         std::thread::sleep(POLL);
     }
 }
+
+/// Both directions of the remote-input handshake: the receiver reads the source's
+/// endpoint out of its remote-input element, and the source reads the receiver's
+/// answer (`kvm.md` §1.2). Neither side is expected to connect to the address it
+/// observed.
+#[test]
+fn a_remote_input_handshake_is_visible_on_both_sides() {
+    let source_address = "192.0.2.10:5960";
+    let receiver_address = "192.0.2.11:5961";
+    let sender =
+        Sender::bind_named_with_remote_input("127.0.0.1:0", "Input Source", Some(source_address))
+            .expect("bind the source");
+    let config = ReceiverConfig {
+        remote_input: Some(receiver_address.to_owned()),
+        ..no_reconnect()
+    };
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &config)
+        .expect("connect the receiver");
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let peer = receiver.peer_info();
+        let answers = sender.remote_input_answers();
+        let saw_source = peer
+            .as_ref()
+            .is_some_and(|info| info.remote_input.as_deref() == Some(source_address));
+        let advertised = peer
+            .as_ref()
+            .and_then(|info| info.capability(names::KVM_CAPABILITY))
+            == Some("true");
+        let saw_answer = answers.iter().any(|answer| answer == receiver_address);
+
+        if saw_source && advertised && saw_answer {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the handshake did not complete: the receiver saw {peer:?}, the source saw \
+             {answers:?}"
+        );
+
+        std::thread::sleep(POLL);
+    }
+}
+
+/// A receiver with no endpoint of its own stays silent even when the source names
+/// one; the library does not make up an answer (`kvm.md` §1.2).
+#[test]
+fn a_receiver_without_a_remote_input_endpoint_sends_no_answer() {
+    let source_address = "192.0.2.10:5960";
+    let sender =
+        Sender::bind_named_with_remote_input("127.0.0.1:0", "Input Source", Some(source_address))
+            .expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        if receiver
+            .peer_info()
+            .is_some_and(|info| info.remote_input.as_deref() == Some(source_address))
+        {
+            break;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the receiver never read the source's endpoint: {:?}",
+            receiver.peer_info()
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    // The answer, were one sent, would follow the address being stored by the same
+    // handler; this grace period is far longer than that write.
+    std::thread::sleep(Duration::from_millis(100));
+
+    assert!(
+        sender.remote_input_answers().is_empty(),
+        "a receiver with no configured endpoint sent an answer"
+    );
+}
+
+/// An empty configured address is refused rather than written as an empty attribute
+/// (`kvm.md` §1.2).
+#[test]
+fn an_empty_remote_input_address_is_refused_on_both_sides() {
+    assert!(matches!(
+        Sender::bind_named_with_remote_input("127.0.0.1:0", "Source", Some("   ")),
+        Err(ConduitError::Config(_))
+    ));
+
+    let config = ReceiverConfig {
+        remote_input: Some(String::new()),
+        ..no_reconnect()
+    };
+
+    assert!(matches!(
+        Receiver::connect_with("127.0.0.1:1", &config),
+        Err(ConduitError::Config(_))
+    ));
+}
+
 /// A picture the caller encoded travels unchanged, and comes back as compressed bytes.
 #[test]
 fn loopback_carries_a_compressed_picture() {

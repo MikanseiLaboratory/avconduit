@@ -400,8 +400,9 @@ mod tests {
 /// What the source told us about itself on the connection.
 ///
 /// A receiver learns this from the text frames the source sends while opening the
-/// session: its name, what it says it can do, and whether it considers us on program
-/// or preview. Empty capabilities mean the source advertised none.
+/// session: its name, what it says it can do, where its remote-input endpoint is, and
+/// whether it considers us on program or preview. Empty capabilities mean the source
+/// advertised none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeerInfo {
     /// The name the source reported, if it reported one.
@@ -409,6 +410,14 @@ pub struct PeerInfo {
 
     /// The capabilities the source advertised, as attribute name and value.
     pub capabilities: Vec<(String, String)>,
+
+    /// The address the source named for its own remote-input endpoint
+    /// (`docs/protocol/kvm.md` §1.2), if it named one.
+    ///
+    /// `None` means the source sent no remote-input element, or an element with no
+    /// address; it is never an empty string standing in for "unknown". The library
+    /// does not yet carry input events, so the address is reported rather than used.
+    pub remote_input: Option<String>,
 
     /// Whether the source considers this receiver on program.
     pub on_program: bool,

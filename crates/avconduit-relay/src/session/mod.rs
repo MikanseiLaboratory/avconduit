@@ -57,6 +57,16 @@
 //!   [`receiver::Receiver::last_routing`]. [`avconduit_core::ReceiverConfig::follow_routing`] can turn
 //!   following off, which is the documented choice of a receiver that keeps its own
 //!   source; such a receiver records the message and stays where it is.
+//! - **The remote-input handshake is vocabulary, not a capture.** `kvm.md` §1.2 fixes
+//!   the two elements and their attributes but not the message kind, the address form
+//!   or the endpoint's own protocol. A source configured with
+//!   [`avconduit_core::SenderConfig::remote_input`] advertises the capability and names
+//!   its endpoint after the identify reply; a receiver configured with
+//!   [`avconduit_core::ReceiverConfig::remote_input`] answers with its own. Neither side
+//!   connects to either address, and no input event is written or read: the event
+//!   framing has not been captured, so the caller serves the endpoint it advertises
+//!   itself. Both elements are written as kind-3 documents, the choice a capture still
+//!   has to confirm.
 //! - **Audio frames carry the clock.** The header's timecode and timestamp are what a
 //!   receiver pairs audio to video by; all-zeroes reads as epoch-old media and is
 //!   discarded rather than played. Both directions work: a kind-5 frame is decoded and

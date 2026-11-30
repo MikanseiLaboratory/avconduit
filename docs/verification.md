@@ -43,6 +43,14 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The reduced stream also follows a non-RGBA input layout, at the same payload as the RGBA picture when the conversion is exact | `session::encoder::tests::a_reduced_picture_from_a_packed_layout_is_the_reduced_rgba_picture` |
 | The 10-bit 4:2:2 layout the core already converted is reachable through the sender | `frame::tests::to_rgba_converts_the_ten_bit_layout_that_has_always_been_accepted` |
 | The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
+| A configured source advertises remote input and names its endpoint after the identify reply, in order; an unconfigured source sends exactly its old documents, byte for byte, and nothing else | `session::tests::a_source_with_a_remote_input_endpoint_advertises_it_after_the_identify_reply`, `session::tests::a_source_without_a_remote_input_endpoint_sends_its_documents_unchanged` |
+| The source's remote-input element is parsed and its address is exposed as `PeerInfo::remote_input`; an absent or empty address is `None`, never an empty string | `session::receiver::tests::a_source_remote_input_element_is_parsed_and_kept`, `session::receiver::tests::an_absent_remote_input_address_is_none_not_an_empty_string` |
+| A receiver configured with an endpoint answers the source, and each side can read the address the other named | `session::tests::a_remote_input_handshake_is_visible_on_both_sides` |
+| A receiver with no configured endpoint sends no answer at all, and an empty address is refused on both sides | `session::tests::a_receiver_without_a_remote_input_endpoint_sends_no_answer`, `session::tests::an_empty_remote_input_address_is_refused_on_both_sides` |
+| An unconfigured source and receiver exchange no remote-input document at all | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
+| The facade configures a source's remote-input endpoint and exposes it through `Receiver::peer_info` | `tests/facade.rs::the_facade_exposes_the_source_remote_input_endpoint` |
+| A routing source refuses a remote-input endpoint instead of silently ignoring it | `tests/facade.rs::a_routing_source_cannot_advertise_a_remote_input_endpoint` |
+| The remote-input elements carry the documented element and attribute names, and the receiver's answer is the same element with the other attribute | `session::xml::tests::the_remote_input_elements_have_the_documented_bytes`, `names::tests::the_vocabulary_is_the_documented_one` |
 | A caller-encoded picture crosses unchanged | `session::tests::loopback_carries_a_compressed_picture` |
 | A received compressed picture is relayed without decoding | `tests/forward.rs::a_compressed_picture_crosses_a_relay_unchanged` |
 | A caller-encoded audio access unit crosses unchanged, tagged with its codec and carrying the geometry and timestamp the caller gave | `session::tests::loopback_carries_a_compressed_audio_unit` |
@@ -197,6 +205,14 @@ implementations are not redistributable. What is repeatable in this repository i
   do not say the router closes it; keeping it open lets the all-false element arrive
   and is what this implementation does. A source that closes immediately after the
   message is not exercised.
+- The remote-input handshake is implemented from the vocabulary in the reference
+  tools' string tables, not from a capture. Which message kind carries `<ndi_kvm/>`,
+  what an address in `d` or `u` looks like, and what the named endpoint says first are
+  all still unknown; this implementation writes both elements as kind-3 text documents
+  and passes the address through verbatim. The events of `protocol/kvm.md` §1.3 and the
+  endpoint itself are not implemented at all — no client and no server — so the tests
+  above prove the handshake only between this library's own source and receiver, and
+  none of them observes an input event.
 - What a discovered source carries: the record's documented keys are the groups, the
   listing port, the routing marker and the extension tokens — there is no key for the
   stream kinds. A browse result therefore describes every source the same way, and a

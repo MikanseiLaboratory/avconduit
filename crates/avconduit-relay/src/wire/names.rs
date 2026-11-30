@@ -27,6 +27,12 @@ pub const ENABLED_STREAMS: &str = "ndi_enabled_streams";
 /// (`control.md` §3.7).
 pub const CAPABILITIES: &str = "ndi_capabilities";
 
+/// Root element naming a remote-input endpoint (`kvm.md` §1.2).
+///
+/// The source writes it with [`KVM_SOURCE`]; the receiver answers with
+/// [`KVM_RECEIVER`].
+pub const KVM: &str = "ndi_kvm";
+
 /// Root element of the receiver-to-source tally (`control.md` §3.7).
 pub const TALLY: &str = "ndi_tally";
 
@@ -103,6 +109,18 @@ pub const ON_PREVIEW: &str = "on_preview";
 
 /// Attribute carrying why a session was refused ([`REFUSED`]).
 pub const REASON: &str = "reason";
+
+/// Attribute of [`CAPABILITIES`] by which a source states that it accepts remote
+/// input (`kvm.md` §1.1).
+pub const KVM_CAPABILITY: &str = "ntk_kvm";
+
+/// Attribute with which a source names its own remote-input endpoint ([`KVM`],
+/// `kvm.md` §1.2).
+pub const KVM_SOURCE: &str = "d";
+
+/// Attribute with which a receiver answers with its own remote-input endpoint
+/// ([`KVM`], `kvm.md` §1.2).
+pub const KVM_RECEIVER: &str = "u";
 
 /// Attribute carrying the socket address a receiver is redirected to ([`ROUTING`]).
 pub const IP: &str = "ip";
@@ -453,6 +471,7 @@ mod tests {
             (VIDEO_REQUEST, "ndi_video"),
             (ENABLED_STREAMS, "ndi_enabled_streams"),
             (CAPABILITIES, "ndi_capabilities"),
+            (KVM, "ndi_kvm"),
             (TALLY, "ndi_tally"),
             (TALLY_ECHO, "ndi_tally_echo"),
             (ROUTING, "ndi_routing"),
@@ -476,6 +495,9 @@ mod tests {
             (ON_PROGRAM, "on_program"),
             (ON_PREVIEW, "on_preview"),
             (REASON, "reason"),
+            (KVM_CAPABILITY, "ntk_kvm"),
+            (KVM_SOURCE, "d"),
+            (KVM_RECEIVER, "u"),
             (IP, "ip"),
             (QUALITY_CHANGE_SLOW, "q_change_slow"),
             (EXTENSION_TOKENS, "x_idn_ext"),

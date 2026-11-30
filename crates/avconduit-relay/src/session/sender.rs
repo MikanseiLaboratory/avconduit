@@ -35,6 +35,14 @@
 //! streams on that connection before it opens the new one, so closing immediately
 //! would race the receiver's work. A router never marks a session active, so no
 //! picture or block is ever written on it.
+//!
+//! A caller that names its own remote-input endpoint
+//! ([`Sender::bind_named_with_remote_input`], or
+//! [`avconduit_core::SenderConfig::remote_input`] through the facade) makes the source
+//! add the remote-input capability to its capability element and name that endpoint
+//! after the identify reply (`kvm.md` §1.1, §1.2). The answers receivers send back are
+//! exposed by [`Sender::remote_input_answers`]. No input event is written or read: the
+//! framing is not known, so the caller serves the endpoint itself.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -102,6 +110,13 @@ pub struct Sender {
 struct Shared {
     /// The name to report in the identify element.
     name: String,
+
+    /// The address this source advertises for its own remote-input endpoint.
+    ///
+    /// `None` sends the capability element without the remote-input attribute and no
+    /// remote-input element at all, which is what every source sent before this
+    /// setting existed (kvm.md §1.2).
+    remote_input: Option<String>,
 
     /// Where this source forwards receivers, when it is a router (`control.md` §3.7).
     ///
@@ -176,6 +191,10 @@ struct Session {
 
     /// The stream this receiver last asked for (`control.md` §3.7).
     quality: Mutex<StreamQuality>,
+
+    /// The address this receiver answered with in its remote-input element
+    /// (`kvm.md` §1.2), when it named one.
+    remote_input: Mutex<Option<String>>,
 }
 
 impl Session {
@@ -215,6 +234,7 @@ impl Session {
             active: AtomicBool::new(false),
             tally: Mutex::new(Tally::default()),
             quality: Mutex::new(StreamQuality::Full),
+            remote_input: Mutex::new(None),
         }
     }
 }
@@ -253,7 +273,28 @@ impl Sender {
         name: &str,
         encoder: Arc<dyn PictureEncoder>,
     ) -> Result<Self, ConduitError> {
-        Self::bind_routing(addr, name, encoder, None)
+        Self::bind_routing(addr, name, encoder, None, None)
+    }
+
+    /// Listens on `addr`, reporting `name`, and advertises `remote_input` as this
+    /// source's own remote-input endpoint.
+    ///
+    /// `Some(address)` adds the remote-input capability attribute to the capability
+    /// element and sends the source-to-receiver remote-input element naming `address`
+    /// after the identify reply (`kvm.md` §1.2). `None` sends exactly what
+    /// [`Sender::bind_named`] sends. This library does not yet carry any input event,
+    /// so the address only advertises an endpoint the caller serves itself.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Sender::bind`], and [`ConduitError::Config`] when the
+    /// address is empty.
+    pub fn bind_named_with_remote_input(
+        addr: impl ToSocketAddrs,
+        name: &str,
+        remote_input: Option<&str>,
+    ) -> Result<Self, ConduitError> {
+        Self::bind_routing(addr, name, Arc::new(ShqEncoder), None, remote_input)
     }
 
     /// Listens on `addr` as a routing source that points every receiver at `target`
@@ -292,7 +333,7 @@ impl Sender {
             ));
         }
 
-        Self::bind_routing(addr, name, Arc::new(ShqEncoder), Some(target))
+        Self::bind_routing(addr, name, Arc::new(ShqEncoder), Some(target), None)
     }
 
     /// The one constructor: a source, optionally a router.
@@ -301,12 +342,23 @@ impl Sender {
         name: &str,
         encoder: Arc<dyn PictureEncoder>,
         routing: Option<RoutingTarget>,
+        remote_input: Option<&str>,
     ) -> Result<Self, ConduitError> {
+        let remote_input = match remote_input {
+            Some(address) if address.trim().is_empty() => {
+                return Err(ConduitError::Config(
+                    "a remote-input endpoint needs an address".to_owned(),
+                ));
+            }
+            Some(address) => Some(address.to_owned()),
+            None => None,
+        };
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
         let shared = Arc::new(Shared {
             name: name.to_owned(),
+            remote_input,
             routing: Mutex::new(routing),
             encoder,
             sessions: Mutex::new(Vec::new()),
@@ -379,6 +431,28 @@ impl Sender {
     /// this is also how a test or an embedding host finds the source.
     pub fn local_addr(&self) -> SocketAddr {
         self.local
+    }
+
+    /// The address this source advertises for its own remote-input endpoint.
+    ///
+    /// `None` when the caller configured none, which is also the case in which no
+    /// remote-input element is sent (`kvm.md` §1.2).
+    pub fn remote_input(&self) -> Option<String> {
+        self.shared.remote_input.clone()
+    }
+
+    /// The addresses receivers have answered with their own remote-input element.
+    ///
+    /// One entry per session that named one, in arrival order; a receiver that sent no
+    /// element, or an element with no address, contributes nothing. The library does
+    /// not connect to these addresses: it only observes what the other side named
+    /// (`kvm.md` §1.2, §2).
+    pub fn remote_input_answers(&self) -> Vec<String> {
+        self.shared
+            .snapshot()
+            .iter()
+            .filter_map(|session| lock(&session.remote_input).clone())
+            .collect()
     }
 
     /// Whether at least one receiver has built the inline media path.
@@ -1235,13 +1309,39 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
 
                     // Step 4 of §4.3 also allows the source to say what it can do.
                     // This one changes quality slowly and nothing else, which is what a
-                    // receiver needs before asking for a lower bitrate.
-                    let capabilities = xml::capabilities(&[(names::QUALITY_CHANGE_SLOW, "true")]);
+                    // receiver needs before asking for a lower bitrate. A configured
+                    // remote-input endpoint is the one other capability it states
+                    // (`kvm.md` §1.1).
+                    let mut advertised = vec![(names::QUALITY_CHANGE_SLOW, "true")];
+
+                    if shared.remote_input.is_some() {
+                        advertised.push((names::KVM_CAPABILITY, "true"));
+                    }
+
+                    let capabilities = xml::capabilities(&advertised);
 
                     if let Err(error) = write_text(session, Kind::Metadata, &capabilities) {
                         log::warn!("cannot advertise capabilities: {error}");
 
                         return false;
+                    }
+
+                    // `kvm.md` §1.2: the source names the endpoint a receiver may use
+                    // for remote input after the identify reply. A source that has no
+                    // endpoint configured sends nothing here, and its document stream is
+                    // exactly what it was before this setting existed.
+                    //
+                    // UNVERIFIED: the capture has not shown which message kind carries
+                    // this element. It is written as a kind-3 text document, beside the
+                    // capability element that announces the same feature.
+                    if let Some(address) = shared.remote_input.as_deref() {
+                        let document = xml::remote_input_source(address);
+
+                        if let Err(error) = write_text(session, Kind::Metadata, &document) {
+                            log::warn!("cannot advertise the remote-input endpoint: {error}");
+
+                            return false;
+                        }
                     }
 
                     // §3.7 sends the echo to a receiver that joins while the
@@ -1273,6 +1373,20 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                         element.attribute(names::SDK),
                         element.attribute(names::PLATFORM)
                     );
+
+                    true
+                }
+                names::KVM => {
+                    // `kvm.md` §1.2: the receiver answers the source's endpoint with its
+                    // own. This side only records it; no client for it is written.
+                    if let Some(address) = element.attribute(names::KVM_RECEIVER)
+                        && !address.is_empty()
+                    {
+                        *lock(&session.remote_input) = Some(address.to_owned());
+                        log::debug!("receiver named its remote-input endpoint at {address}");
+                    } else {
+                        log::debug!("ignoring a remote-input element with no receiver address");
+                    }
 
                     true
                 }
