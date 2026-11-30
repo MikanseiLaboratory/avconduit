@@ -295,3 +295,19 @@ is what makes it one, and the last green run is the one worth quoting.
 - Keys are **not verified** from a real peer in either direction: no real peer's key event
   has been observed, and no key event this library sends has been shown to type anywhere.
   A green local loopback proves the frames agree with each other, not that a peer types.
+
+### Interoperability against the reference bindings and the reference tools
+
+Run on this machine against the reference bindings at version 3 and the reference tools
+installed here, with a harness that drives either side through that bindings' public API:
+
+| case | result |
+|---|---|
+| reference bindings sender → this library's receiver | source found, **340 frames** at 1280×720 |
+| this library's sender → reference bindings receiver | source found, **168 frames** at 1280×720 |
+| this library's source → the reference monitor tool | played, window title `NDI - DESKTOP-BUIITN0 (avconduitInterop) (720/29.97p)` |
+| the reference screen capture tool → this library's receiver | **216 frames** at 1920×1080 |
+
+The bindings' own KVM API is behind their advanced edition, which needs the advanced SDK at
+build time; only the standard SDK is installed here, so that path could not be built. Remote
+input was therefore verified against the reference tools directly, as the rows above record.
