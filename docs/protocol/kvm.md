@@ -412,3 +412,27 @@ The diagnostic is `session::Receiver::send_kvm_raw`, hidden from the documentati
 marked diagnostic-only; it is not supported API and carries no compatibility promise.
 `Receiver::send_kvm` writes the same document through the same path with the layout above,
 and the encoder is pinned to that layout by `wire::kvm::tests::the_pointer_bytes_put_x_at_four_and_y_at_eight`.
+
+## 9. The field isolation did not reproduce, and what that means
+
+The field-isolation run in §8 is a single observation. Repeating it later, with the same
+unmodelled fields kept and only the coordinates changed, put the pointer at the centre of the
+screen every time — `(960, 540)` on a 1920×1080 capture — for positions that had moved it on
+the right and bottom edges minutes earlier.
+
+Two readings are possible and the evidence here does not separate them:
+
+- the source applies input only while the session is actively holding control of the pointer,
+  and that state changed between the runs; or
+- the event carries a value derived from its own contents (a check against its fields), so a
+  replayed event is honoured and an edited one is not.
+
+Both are consistent with everything observed: an untouched captured event moved the pointer
+and an edited one did not, and the one edited event that did move it happened while an
+operator was driving the far end.
+
+So the honest state of the sending direction is: **the frame, its kind, its zero extension
+header and its document shape are accepted** — that is established — and **no experiment here
+shows an event this library composed moving a real pointer to the place it names**. The axis
+positions in §8 are the best reading of a single run and should be treated as unconfirmed
+until the run is repeated with the session held in the same state.

@@ -284,3 +284,9 @@ is what makes it one, and the last green run is the one worth quoting.
   encoder's offsets and scale predict. What the run does not show is a *key* event from a
   real peer, and the pointer's `[2..4]`/`[6..8]` fields are still unmodelled;
   `protocol/kvm.md` §7–§8 record both the earlier misleading experiment and this one.
+
+- The sending direction's coordinate mapping: one run of replayed captured events moved a real
+  pointer to the right and bottom edges when one field was changed at a time, and a later run
+  of the same experiment left the pointer at the centre every time. The chapter records both
+  and does not claim the mapping is settled; what is settled is that the frame is accepted,
+  not that an event this library composed lands where it names.
