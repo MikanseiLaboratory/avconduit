@@ -60,10 +60,10 @@ fn a_source_carries_at_least_one_kind() {
 }
 
 #[test]
-fn a_routing_source_cannot_advertise_a_remote_input_endpoint() {
+fn a_routing_source_cannot_accept_remote_input() {
     let config = SenderConfig::default()
         .with_routing(RoutingTarget::new("192.0.2.1:5961"))
-        .with_remote_input("192.0.2.10:5960");
+        .with_input(true);
     let error =
         Sender::create("Router", Kinds::empty(), config).expect_err("a router sends no caps");
 
@@ -80,36 +80,34 @@ fn a_video_source_binds_a_listening_port() {
     assert_ne!(port, 0);
 }
 
-/// The facade configures the source's remote-input endpoint and exposes the source's
-/// endpoint on `PeerInfo`, without the caller naming a protocol element
-/// (`docs/protocol/kvm.md` §1.2).
+/// The facade turns remote input on, and the source advertises only the capability:
+/// it names no endpoint, so `PeerInfo::remote_input` stays `None` (`kvm.md` §1.1,
+/// §1.2).
 #[test]
-fn the_facade_exposes_the_source_remote_input_endpoint() {
-    let source_address = "192.0.2.10:5960";
+fn the_facade_advertises_remote_input_without_naming_an_endpoint() {
     let sender = Sender::create(
         "Input Source",
         Kinds::video(),
-        SenderConfig::default().with_remote_input(source_address),
+        SenderConfig::default().with_input(true),
     )
-    .expect("a source with a remote-input endpoint");
+    .expect("a source that accepts remote input");
     let port = sender.port().expect("the local transport listens");
-    let receiver = Receiver::open_at(
-        &format!("127.0.0.1:{port}"),
-        ReceiverConfig {
-            remote_input: Some("192.0.2.11:5961".to_owned()),
-            ..ReceiverConfig::default()
-        },
-    )
-    .expect("open the source");
+    let receiver = Receiver::open_at(&format!("127.0.0.1:{port}"), ReceiverConfig::default())
+        .expect("open the source");
     let deadline = Instant::now() + Duration::from_secs(10);
 
     loop {
-        if receiver
+        let advertised = receiver
             .peer_info()
-            .and_then(|info| info.remote_input)
-            .as_deref()
-            == Some(source_address)
-        {
+            .is_some_and(|info| info.capability("ntk_kvm") == Some("true"));
+
+        if advertised {
+            let info = receiver.peer_info().expect("the peer info is present");
+
+            assert_eq!(
+                info.remote_input, None,
+                "the source named a remote-input endpoint instead of only advertising it"
+            );
             receiver.close();
 
             return;
@@ -117,7 +115,7 @@ fn the_facade_exposes_the_source_remote_input_endpoint() {
 
         assert!(
             Instant::now() < deadline,
-            "the source's remote-input endpoint never reached the caller: {:?}",
+            "the source never advertised remote input: {:?}",
             receiver.peer_info()
         );
 
@@ -133,9 +131,9 @@ fn the_facade_carries_remote_input_events() {
     let sender = Sender::create(
         "Input Source",
         Kinds::video(),
-        SenderConfig::default().with_remote_input("192.0.2.10:5960"),
+        SenderConfig::default().with_input(true),
     )
-    .expect("a source with a remote-input endpoint");
+    .expect("a source that accepts remote input");
     let port = sender.port().expect("the local transport listens");
     let receiver = Receiver::open_at(
         &format!("127.0.0.1:{port}"),

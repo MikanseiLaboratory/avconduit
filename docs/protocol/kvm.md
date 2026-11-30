@@ -1,13 +1,16 @@
 # Remote input (keyboard, pointer)
 
-Status: **implemented from a two-machine capture.** The capability, both handshake
-elements and the two event kinds are implemented. An event is one kind-3 text
-document on the control connection the session already has, carrying a base64 value
-that decodes to a ten-byte pointer event or a nine-byte key event (§5, §6). The
-separate input connection §5 observed on `control + 2` is recorded but not dialled:
+Status: **implemented from a two-machine capture, and verified in one direction
+against a real peer.** The capability and the two event kinds are implemented. A source
+advertises only the capability and sends **no** source-to-receiver endpoint element; a
+real source with input enabled was observed doing exactly that, and a real client
+engaged input against this implementation while the element was suppressed. An event is
+one kind-3 text document on the control connection the session already has, carrying a
+base64 value that decodes to a ten-byte pointer event or a nine-byte key event (§5, §6).
+The separate input connection §5 observed on `control + 2` is recorded but not dialled:
 what is implemented here keeps every event on the control connection. What is still
-open — the pointer event's sixth and seventh bytes, keys outside ASCII, a wheel,
-touch and clipboard — is listed in §2.
+open — the pointer event's sixth and seventh bytes, keys outside ASCII, a wheel, touch
+and clipboard — is listed in §2.
 
 ## 1. What is implemented
 
@@ -25,17 +28,19 @@ sequence:
 the other capability attributes. A receiver reads it to decide whether to offer the
 controls at all.
 
-**What this implementation does.** A source advertises the flag only when the caller
-sets `SenderConfig::remote_input` (or, on the session layer,
-`session::Sender::bind_named_with_remote_input`). The source then writes
-`ntk_kvm="true"` as the last attribute of its capability element. With nothing
-configured it writes the capability element exactly as before — no `ntk_kvm`
-attribute — and sends no handshake element at all; that default is pinned byte for
-byte by `session::tests::a_source_without_a_remote_input_endpoint_sends_its_documents_unchanged`.
-A receiver exposes the flag like any other capability through
-`PeerInfo::capability`.
+**What this implementation does.** A source advertises the flag when the caller turns
+remote input on with `SenderConfig::accepts_input` (or, on the session layer,
+`session::Sender::bind_named_accepting_input`). The source then writes
+`ntk_kvm="true"` as the last attribute of its capability element. With it off the source
+writes the capability element exactly as before — no `ntk_kvm` attribute — and accepts
+no event; that default is pinned byte for byte by
+`session::tests::a_source_with_input_disabled_sends_its_documents_unchanged`. With it on
+the capability element is the last thing the source sends: the whole document stream a
+peer sees is pinned by
+`session::tests::a_source_with_input_advertises_only_the_capability`. A receiver exposes
+the flag like any other capability through `PeerInfo::capability`.
 
-### 1.2 The handshake
+### 1.2 The endpoint element
 
 **Confirmed as vocabulary.** Two elements exist, one per direction:
 
@@ -44,46 +49,52 @@ A receiver exposes the flag like any other capability through
 | source → receiver | `<ndi_kvm d="%s"/>` |
 | receiver → source | `<ndi_kvm u="%s"/>` |
 
-Both carry one address in a quoted attribute. The source's `d` names the endpoint a
+Both carry one address in a quoted attribute. The source's `d` would name the endpoint a
 receiver may use to send input; the receiver's `u` answers with an endpoint of its own.
-Nothing here says what the address looks like ( `ip:port`, a URL, a bare port) or what
-is served there; this implementation passes the text through verbatim and never
-connects to it.
+Nothing here says what the address looks like (`ip:port`, a URL, a bare port) or what
+is served there.
 
-**Confirmed.** They travel as ordinary text containers on the control connection, the
-same way `ndi_identify` and the tally echo do.
+**Observed against a real peer.** A screen-capture source with input enabled advertised
+`ntk_kvm="true"` and sent **no** `d` element at all. Its client engaged input against
+this implementation's source while the element was suppressed. A source that advertises
+the capability and sends no endpoint element is therefore the shape that works. §5 and
+§6 then identified the `u` values the client sends as the input events themselves, on
+the control connection — they are the value of the element, not a separate connection
+and not an address.
 
 **What this implementation does.**
 
-- **Receiving.** When a source sends `<ndi_kvm d="ADDRESS"/>`, the receiver keeps the
-  address on its peer state and exposes it as `PeerInfo::remote_input` through
-  `Receiver::peer_info`. An element with no address, an empty address, or no element
-  at all leaves it `None`; it is never an empty string standing in for "unknown".
-- **Sending.** When the caller configured an address with `SenderConfig::remote_input`,
-  the source sends `<ndi_kvm d="ADDRESS"/>` after its identify reply, immediately after
-  the capability element that advertises the feature. With nothing configured it sends
-  nothing. A source's own configured address is reported by
-  `session::Sender::remote_input`.
-- **Answering.** When the receiver has read the source's `d` and the caller configured
-  an address with `ReceiverConfig::remote_input`, the receiver answers with
+- **Advertising.** A source with input enabled writes only `ntk_kvm="true"`; it sends no
+  `<ndi_kvm d="…"/>` element. There is no endpoint to name: the library opens and
+  serves none. The exact document stream a peer sees is pinned by
+  `session::tests::a_source_with_input_advertises_only_the_capability`.
+- **Receiving from a peer.** When a peer does send `<ndi_kvm d="ADDRESS"/>`, the receiver
+  keeps the address on its peer state and exposes it as `PeerInfo::remote_input` through
+  `Receiver::peer_info`. An element with no address, an empty address, or no element at
+  all leaves it `None`; it is never an empty string standing in for "unknown". Parsing
+  is kept because a peer may send it and it diagnoses what the peer believes; nothing
+  here dials it.
+- **Answering.** When the receiver has read a peer's `d` and the caller configured an
+  address with `ReceiverConfig::remote_input`, the receiver answers with
   `<ndi_kvm u="ADDRESS"/>` once per session, and again after a reconnect. With nothing
-  configured it sends nothing: the library does not invent an address to put there.
-  The answer the source receives is reported by
-  `session::Sender::remote_input_answers`, one entry per session that named one.
-- **Validation.** An empty configured address is refused with `ConduitError::Config`
-  on both sides rather than written as an empty attribute, and a routing source — which
-  sends no capability element at all — refuses a configured endpoint instead of
-  ignoring it.
-- **No endpoint client or server.** The library neither dials the source's `d` nor
-  listens on its own `u`. The events that would cross that endpoint are not known, so
-  the caller is expected to serve the endpoint it advertises itself.
+  configured it sends nothing: the library does not invent an address to put there. The
+  answer a source receives is reported by `session::Sender::remote_input_answers`, one
+  entry per session that named one. This source sends no `d`, so a receiver connected to
+  it has nothing to answer.
+- **Events are the same element.** A `u` value that is base64-shaped is an input event
+  of §5 and §6 on the control connection, not an endpoint address. A value that is not
+  base64 is still a peer's endpoint answer, recorded and not dialled.
+- **Validation.** An empty configured receiver address is refused with
+  `ConduitError::Config` rather than written as an empty attribute, and a routing source
+  — which sends no capability element at all — refuses remote input instead of ignoring
+  it.
+- **No endpoint client or server.** The library neither dials a peer's `d` nor listens
+  on its own `u`.
 
-**Unverified in the implemented part.** The capture has not shown which message kind
-carries the two handshake elements. This implementation writes them as kind-3 text
-documents, beside the capability element and the tally echo; a capture may show that
-they use kind 1, or another shape, and only the message kind would have to change. The
-order — capability element first, then `d` — is likewise a local choice that matches
-the vocabulary but has not been observed.
+**Unverified in the implemented part.** Whether any peer sends `d` at all is now open:
+the one real source observed sent none. If one does, which message kind carries it is
+unknown; this implementation reads it as a kind-3 text document, beside the capability
+element and the tally echo. What an address in it means is likewise unconfirmed.
 
 ### 1.3 The events
 
@@ -132,11 +143,13 @@ what the chapter still cannot say:
   to a source that advertised nothing, is counted by `Sender::dropped_input_events`
   and dropped; the session carries on.
 - **What the source advertises and accepts are one setting.** A source configured with
-  `SenderConfig::remote_input` adds `ntk_kvm="true"` and accepts events; a source
-  without it advertises nothing and accepts nothing.
+  `SenderConfig::accepts_input` adds `ntk_kvm="true"` and accepts events; it sends no
+  endpoint element. A source without it advertises nothing and accepts nothing.
 - **The two uses of `u`.** A base64-shaped value is an event; any other value is still
-  the receiver's endpoint answer of §1.2. That is how the handshake and the events
-  share the attribute without a second element.
+  a peer's endpoint answer of §1.2. That is how the peer element and the events share
+  the attribute without a second element. This is also what a real client does: its
+  events are the value of the element on the control connection, one kind-3 document
+  per event.
 - **Coordinates and keys.** x and y are `u16` normalised to `0..=65535`; a key code is
   the ASCII byte the capture showed; `pressed` is the held/released state.
 
@@ -165,15 +178,17 @@ receiver driving it. Two arrangements, both of which keep this repository's own 
 one end and therefore need no packet-level privileges:
 
 1. **Our receiver, their source.** Enable the source's remote-input control, connect with
-   `avconduit`, and read `<ndi_kvm d="…"/>` out of the control channel; the receiver
-   already records it in `PeerInfo::remote_input`. Then connect to that endpoint and
-   record what the server says first.
-2. **Their receiver, our source.** Configure our source with
-   `SenderConfig::remote_input` and point it at a listener of ours, then watch the
-   reference receiver connect to it; everything that arrives is then visible byte for
-   byte. The source's received answers are already reported by
-   `session::Sender::remote_input_answers`, which shows whether the reference receiver
-   answered with a `u` address at all.
+   `avconduit`, and watch for a `<ndi_kvm d="…"/>` element; the receiver records it in
+   `PeerInfo::remote_input` if the peer sends one. The source observed so far sent none,
+   so this arrangement may show only the capability. If a `d` arrives, record what the
+   named endpoint says first and whether receiving events over the control connection
+   still works without connecting to it.
+2. **Their receiver, our source.** Turn remote input on with
+   `SenderConfig::with_input(true)` and let the reference receiver drive it; every event
+   arrives on the control connection and is reported field by field through
+   `Sender::recv_event`, so what the client sends is visible byte for byte. A `d`-style
+   endpoint answer, if the client sends one, is reported by
+   `session::Sender::remote_input_answers`.
 
 Arrangement 2 is the one to reach for first: it observes the client's messages, which is
 the half this library needs to emit.
@@ -198,21 +213,17 @@ Three in one session. Each decodes to **ten bytes**:
 03 40 e8 01 3a b3 51 1e 3d 01
 ```
 
-Every sample begins with `03` and ends with `01`. They are **not** a plain address: no
-sample is readable as text, and the key-table XOR that the discovery service uses does not
-turn any of them into text at any of the table's 125 offsets (both were checked). So the
-value is an encoded endpoint or token whose encoding is still unknown.
+Every sample begins with `03` and ends with `01`. When first read they looked like an
+encoded endpoint or token, because §5 and §6 had not been captured yet; those sections
+identify the same shape as a pointer event, `03` being the pointer tag, so these were
+the session's first input events.
 
-The source sent **no** `d` element back, in either direction of that connection. That
-changes the picture in §1.2: the source does not hand its endpoint to the receiver here.
-Either it dials the address inside `u`, or the endpoint is implied by something else.
-
-Consequences for this implementation, which currently writes and expects a plain
-`ip:port` in both attributes:
-
-- the attribute values it sends will not be understood by a real peer;
-- so the handshake is **unverified even in the direction it is implemented**;
-- what remains to be learned is the ten-byte encoding, and who dials whom.
+The source sent **no** `d` element back, in either direction of that connection: the
+source does not hand its endpoint to the receiver. That is the shape §1.2 records and
+this implementation follows — advertise `ntk_kvm="true"`, send no endpoint element, and
+read the client's events as the `u` values on the control connection. The early "KVM
+unavailable" symptom seen while testing was a host firewall rule blocking the port, not
+the protocol.
 
 ## 5. The input channel, observed between two machines
 
@@ -292,3 +303,10 @@ typing produced 38 of these, each press followed by its release.
 Both kinds travel as the value of the element described in §5, on the channel §5 locates.
 What remains open is only the sixth and seventh bytes of the pointer event and whether a key
 outside ASCII (an arrow, a modifier) uses the same nine-byte shape or a longer one.
+
+**Against this implementation.** A real client sent pointer events to this library's
+source and they arrived on the ordinary control connection, as the `u` values above,
+while the source advertised only `ntk_kvm="true"` and never opened the `control + 2`
+socket §5 observed. The separate connection is therefore a fact about that reference
+pair, not a requirement on a source that advertises the capability this way. Only pointer
+events were produced; a key event from a real peer is not yet observed.

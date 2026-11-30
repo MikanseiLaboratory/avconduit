@@ -43,13 +43,13 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The reduced stream also follows a non-RGBA input layout, at the same payload as the RGBA picture when the conversion is exact | `session::encoder::tests::a_reduced_picture_from_a_packed_layout_is_the_reduced_rgba_picture` |
 | The 10-bit 4:2:2 layout the core already converted is reachable through the sender | `frame::tests::to_rgba_converts_the_ten_bit_layout_that_has_always_been_accepted` |
 | The name and the advertised capabilities arrive | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
-| A configured source advertises remote input and names its endpoint after the identify reply, in order; an unconfigured source sends exactly its old documents, byte for byte, and nothing else | `session::tests::a_source_with_a_remote_input_endpoint_advertises_it_after_the_identify_reply`, `session::tests::a_source_without_a_remote_input_endpoint_sends_its_documents_unchanged` |
-| The source's remote-input element is parsed and its address is exposed as `PeerInfo::remote_input`; an absent or empty address is `None`, never an empty string | `session::receiver::tests::a_source_remote_input_element_is_parsed_and_kept`, `session::receiver::tests::an_absent_remote_input_address_is_none_not_an_empty_string` |
-| A receiver configured with an endpoint answers the source, and each side can read the address the other named | `session::tests::a_remote_input_handshake_is_visible_on_both_sides` |
-| A receiver with no configured endpoint sends no answer at all, and an empty address is refused on both sides | `session::tests::a_receiver_without_a_remote_input_endpoint_sends_no_answer`, `session::tests::an_empty_remote_input_address_is_refused_on_both_sides` |
+| A source with input enabled advertises only the capability: the document stream a peer sees is exactly the version, identify and capability elements, with no source-to-receiver endpoint element; a source with input off sends its old documents byte for byte | `session::tests::a_source_with_input_advertises_only_the_capability`, `session::tests::a_source_with_input_disabled_sends_its_documents_unchanged` |
+| A peer's remote-input element is parsed and its address is exposed as `PeerInfo::remote_input`; an absent or empty address is `None`, never an empty string | `session::receiver::tests::a_source_remote_input_element_is_parsed_and_kept`, `session::receiver::tests::an_absent_remote_input_address_is_none_not_an_empty_string` |
+| A peer's remote-input element is still recorded by the source, and a source that names no endpoint leaves a configured receiver with nothing to answer | `session::tests::a_peer_remote_input_endpoint_is_still_recorded`, `session::tests::a_source_names_no_endpoint_so_a_configured_receiver_sends_no_answer` |
+| A receiver with no configured endpoint invents no answer, a configured one records that it answered a peer's element once, and an empty address is refused | `session::receiver::tests::a_peer_element_is_kept_and_no_answer_is_made_up`, `session::receiver::tests::a_configured_endpoint_answers_a_peers_element_once`, `session::tests::an_empty_receiver_remote_input_address_is_refused` |
 | An unconfigured source and receiver exchange no remote-input document at all | `session::tests::loopback_learns_the_peer_name_and_capabilities` |
-| The facade configures a source's remote-input endpoint and exposes it through `Receiver::peer_info` | `tests/facade.rs::the_facade_exposes_the_source_remote_input_endpoint` |
-| A routing source refuses a remote-input endpoint instead of silently ignoring it | `tests/facade.rs::a_routing_source_cannot_advertise_a_remote_input_endpoint` |
+| The facade turns remote input on and the source advertises the capability without naming an endpoint | `tests/facade.rs::the_facade_advertises_remote_input_without_naming_an_endpoint` |
+| A routing source refuses remote input instead of silently ignoring it | `tests/facade.rs::a_routing_source_cannot_accept_remote_input` |
 | The remote-input elements carry the documented element and attribute names, and the receiver's answer is the same element with the other attribute | `session::xml::tests::the_remote_input_elements_have_the_documented_bytes`, `names::tests::the_vocabulary_is_the_documented_one` |
 | A pointer event is the documented ten bytes and a key event the documented nine, and the captured samples decode to the coordinates, buttons, key and held state `kvm.md` §5–§6 records | `wire::kvm::tests::the_captured_pointer_events_decode_to_the_documented_fields`, `wire::kvm::tests::the_captured_key_events_decode_to_the_documented_fields`, `wire::kvm::tests::the_captured_element_value_decodes` |
 | Both event kinds round trip through their bytes, their base64 value and the complete element, and the documented key value is pinned byte for byte | `wire::kvm::tests::both_kinds_round_trip`, `wire::kvm::tests::the_documented_value_and_element_are_pinned`, `tests/properties.rs::a_remote_input_event_round_trips` |
@@ -147,6 +147,27 @@ cells were checked). Those nine cells are **not** part of CI: two of the three
 implementations are not redistributable. What is repeatable in this repository is the
 `interop/` pair above.
 
+### Remote input
+
+Remote input was verified in **one direction** against a real Mac-side reference client
+on one host, outside `interop/`. The client connected to this library's source, which
+advertised `ntk_kvm="true"`, and its pointer events arrived through
+`Sender::recv_event` as `Event::Kvm` carrying `Pointer { x, y, buttons }`, in arrival
+order. The evidence is those delivered events, not a packet capture. The source sent no
+`<ndi_kvm d="…"/>` element while this worked; that is why it now sends none.
+
+Not verified in that run:
+
+- a **key** event from a real peer; only pointer events were produced;
+- the **other direction**: this library's receiver sent events to a real source, and every
+  write succeeded, but whether the source acted on them could not be isolated because the
+  same machine was being controlled at the time.
+
+The early "KVM unavailable" failure in that work was a host firewall rule blocking the
+port, not the protocol. None of this is repeatable in CI: the peer is not
+redistributable, so the in-repository tests above still prove only this library against
+itself.
+
 ## Not verified
 
 - The trust handshake that shares the discovery server's port: the documents here say it
@@ -213,17 +234,19 @@ implementations are not redistributable. What is repeatable in this repository i
   do not say the router closes it; keeping it open lets the all-false element arrive
   and is what this implementation does. A source that closes immediately after the
   message is not exercised.
-- The remote-input handshake is implemented from the vocabulary in the reference
-  tools' string tables, not from a capture. Which message kind carries the handshake
-  element, what an address in `d` or `u` looks like, and what the named endpoint says
-  first are all still unknown; this implementation writes both handshake elements as
-  kind-3 text documents and passes the address through verbatim. The events themselves
-  are implemented from a capture (`protocol/kvm.md` §5, §6) and are kind-3 text
-  documents on the existing control connection; the separate `control + 2` connection
-  §5 observed is not dialled. The pointer's bytes 6–7 and counter are accepted but not
-  represented, only ASCII keys and the two observed pointer buttons are modelled, and
-  there is no wheel, touch or clipboard. The tests above prove input between this
-  library's own source and receiver; none observes a real peer's event.
+- The remote-input endpoint element is implemented from the vocabulary in the reference
+  tools' string tables, not from a capture. A source here never sends one: the one real
+  source observed sent none, so whether any peer sends `d` at all, which message kind
+  would carry it, what an address in it looks like, and what the named endpoint says
+  first are all still unknown. If a peer does send one, this implementation reads and
+  records it as a kind-3 text document and passes the address through verbatim. The
+  events themselves are implemented from a capture (`protocol/kvm.md` §5, §6) and are
+  kind-3 text documents on the existing control connection; the separate `control + 2`
+  connection §5 observed is not dialled. The pointer's bytes 6–7 and counter are accepted
+  but not represented, only ASCII keys and the two observed pointer buttons are modelled,
+  and there is no wheel, touch or clipboard. The tests above prove input between this
+  library's own source and receiver; the one real-peer run recorded above proves pointer
+  events in one direction only.
 - What a discovered source carries: the record's documented keys are the groups, the
   listing port, the routing marker and the extension tokens — there is no key for the
   stream kinds. A browse result therefore describes every source the same way, and a

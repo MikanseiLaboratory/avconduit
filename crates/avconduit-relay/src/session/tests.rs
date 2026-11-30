@@ -101,10 +101,10 @@ fn next_text_payload(connection: &mut Connection) -> Vec<u8> {
     }
 }
 
-/// A source that configures no remote-input endpoint sends exactly the documents it
-/// sent before that setting existed, byte for byte, and nothing extra (`kvm.md` §1.2).
+/// A source that does not accept remote input sends exactly the documents it sent
+/// before that capability existed, byte for byte, and nothing extra (`kvm.md` §1.1).
 #[test]
-fn a_source_without_a_remote_input_endpoint_sends_its_documents_unchanged() {
+fn a_source_with_input_disabled_sends_its_documents_unchanged() {
     let sender = Sender::bind_named("127.0.0.1:0", "Probe Source").expect("bind the source");
     let mut peer = raw_peer(&sender);
     let expected = vec![
@@ -137,17 +137,17 @@ fn a_source_without_a_remote_input_endpoint_sends_its_documents_unchanged() {
         peer.read_frame_within(Duration::from_millis(150))
             .expect("an idle read after the opening sequence"),
         Wait::Idle,
-        "an unconfigured source sent an extra frame"
+        "a source without input sent an extra frame"
     );
 }
 
-/// A configured source adds the remote-input capability and names its endpoint after
-/// the identify reply, in that order (`kvm.md` §1.1, §1.2).
+/// A source that accepts remote input advertises only the capability: its document
+/// stream is exactly the version, identify and capability elements a peer sees, with
+/// no source-to-receiver remote-input element (`kvm.md` §1.1, §1.2).
 #[test]
-fn a_source_with_a_remote_input_endpoint_advertises_it_after_the_identify_reply() {
-    let address = "192.0.2.10:5960";
-    let sender = Sender::bind_named_with_remote_input("127.0.0.1:0", "Probe Source", Some(address))
-        .expect("bind the source");
+fn a_source_with_input_advertises_only_the_capability() {
+    let sender =
+        Sender::bind_named_accepting_input("127.0.0.1:0", "Probe Source").expect("bind the source");
     let mut peer = raw_peer(&sender);
     let expected = vec![
         text_payload(&documented_element(
@@ -171,13 +171,22 @@ fn a_source_with_a_remote_input_endpoint_advertises_it_after_the_identify_reply(
                 (names::KVM_CAPABILITY, "true"),
             ],
         )),
-        text_payload(&xml::remote_input_source(address)),
     ];
     let actual: Vec<Vec<u8>> = (0..expected.len())
         .map(|_| next_text_payload(&mut peer))
         .collect();
 
-    assert_eq!(actual, expected);
+    assert_eq!(
+        actual, expected,
+        "the source's documents are not exactly the capability-bearing opening sequence"
+    );
+
+    assert_eq!(
+        peer.read_frame_within(Duration::from_millis(150))
+            .expect("an idle read after the opening sequence"),
+        Wait::Idle,
+        "the source named a remote-input endpoint instead of only advertising it"
+    );
 }
 
 /// A mid-grey RGBA frame of `width` × `height`.
@@ -1475,8 +1484,8 @@ fn loopback_learns_the_peer_name_and_capabilities() {
             && info.name.as_deref() == Some("Probe Source")
             && info.capability(names::QUALITY_CHANGE_SLOW) == Some("true")
         {
-            // Neither side configured a remote-input endpoint: no capability, no
-            // address and no answer (`kvm.md` §1.2).
+            // Neither side enabled remote input: no capability, no address and no
+            // answer (`kvm.md` §1.1, §1.2).
             assert_eq!(info.remote_input, None);
             assert_eq!(info.capability(names::KVM_CAPABILITY), None);
             assert!(sender.remote_input_answers().is_empty());
@@ -1494,17 +1503,44 @@ fn loopback_learns_the_peer_name_and_capabilities() {
     }
 }
 
-/// Both directions of the remote-input handshake: the receiver reads the source's
-/// endpoint out of its remote-input element, and the source reads the receiver's
-/// answer (`kvm.md` §1.2). Neither side is expected to connect to the address it
-/// observed.
+/// A peer's remote-input element is still parsed: this source sends no endpoint
+/// element of its own, but a receiver's answer is recorded and exposed (`kvm.md`
+/// §1.2). Keeping the reader is harmless and useful for diagnosing a peer.
 #[test]
-fn a_remote_input_handshake_is_visible_on_both_sides() {
-    let source_address = "192.0.2.10:5960";
+fn a_peer_remote_input_endpoint_is_still_recorded() {
     let receiver_address = "192.0.2.11:5961";
     let sender =
-        Sender::bind_named_with_remote_input("127.0.0.1:0", "Input Source", Some(source_address))
-            .expect("bind the source");
+        Sender::bind_named_accepting_input("127.0.0.1:0", "Input Source").expect("bind the source");
+    let mut peer = raw_peer(&sender);
+
+    peer.write_text(Kind::Control, &xml::remote_input_receiver(receiver_address))
+        .expect("send a peer's remote-input element");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let answers = sender.remote_input_answers();
+
+        if answers.iter().any(|answer| answer == receiver_address) {
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the source did not record the peer's element: {answers:?}"
+        );
+
+        std::thread::sleep(POLL);
+    }
+}
+
+/// A source that accepts remote input still names no endpoint, so a receiver that
+/// configured one of its own has nothing to answer and stays silent (`kvm.md` §1.2).
+#[test]
+fn a_source_names_no_endpoint_so_a_configured_receiver_sends_no_answer() {
+    let receiver_address = "192.0.2.11:5961";
+    let sender =
+        Sender::bind_named_accepting_input("127.0.0.1:0", "Input Source").expect("bind the source");
     let config = ReceiverConfig {
         remote_input: Some(receiver_address.to_owned()),
         ..no_reconnect()
@@ -1514,79 +1550,44 @@ fn a_remote_input_handshake_is_visible_on_both_sides() {
     let deadline = Instant::now() + TIMEOUT;
 
     loop {
-        let peer = receiver.peer_info();
-        let answers = sender.remote_input_answers();
-        let saw_source = peer
-            .as_ref()
-            .is_some_and(|info| info.remote_input.as_deref() == Some(source_address));
-        let advertised = peer
-            .as_ref()
-            .and_then(|info| info.capability(names::KVM_CAPABILITY))
-            == Some("true");
-        let saw_answer = answers.iter().any(|answer| answer == receiver_address);
-
-        if saw_source && advertised && saw_answer {
-            return;
-        }
-
-        assert!(
-            Instant::now() < deadline,
-            "the handshake did not complete: the receiver saw {peer:?}, the source saw \
-             {answers:?}"
-        );
-
-        std::thread::sleep(POLL);
-    }
-}
-
-/// A receiver with no endpoint of its own stays silent even when the source names
-/// one; the library does not make up an answer (`kvm.md` §1.2).
-#[test]
-fn a_receiver_without_a_remote_input_endpoint_sends_no_answer() {
-    let source_address = "192.0.2.10:5960";
-    let sender =
-        Sender::bind_named_with_remote_input("127.0.0.1:0", "Input Source", Some(source_address))
-            .expect("bind the source");
-    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
-        .expect("connect the receiver");
-    let deadline = Instant::now() + TIMEOUT;
-
-    loop {
-        if receiver
+        let advertised = receiver
             .peer_info()
-            .is_some_and(|info| info.remote_input.as_deref() == Some(source_address))
-        {
+            .is_some_and(|info| info.capability(names::KVM_CAPABILITY) == Some("true"));
+
+        if advertised {
             break;
         }
 
         assert!(
             Instant::now() < deadline,
-            "the receiver never read the source's endpoint: {:?}",
+            "the source never advertised remote input: {:?}",
             receiver.peer_info()
         );
 
         std::thread::sleep(POLL);
     }
 
-    // The answer, were one sent, would follow the address being stored by the same
-    // handler; this grace period is far longer than that write.
-    std::thread::sleep(Duration::from_millis(100));
+    // An endpoint element, were one sent, would follow the capability element; give it
+    // time to arrive and be answered before asserting that neither happened.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let info = receiver.peer_info().expect("the peer info is present");
+
+    assert_eq!(
+        info.remote_input, None,
+        "the source named an endpoint although it accepts input without one"
+    );
 
     assert!(
         sender.remote_input_answers().is_empty(),
-        "a receiver with no configured endpoint sent an answer"
+        "a receiver answered an element the source never sent"
     );
 }
 
-/// An empty configured address is refused rather than written as an empty attribute
-/// (`kvm.md` §1.2).
+/// An empty configured receiver address is refused rather than written as an empty
+/// attribute (`kvm.md` §1.2).
 #[test]
-fn an_empty_remote_input_address_is_refused_on_both_sides() {
-    assert!(matches!(
-        Sender::bind_named_with_remote_input("127.0.0.1:0", "Source", Some("   ")),
-        Err(ConduitError::Config(_))
-    ));
-
+fn an_empty_receiver_remote_input_address_is_refused() {
     let config = ReceiverConfig {
         remote_input: Some(String::new()),
         ..no_reconnect()
@@ -1603,12 +1604,8 @@ fn an_empty_remote_input_address_is_refused_on_both_sides() {
 /// (`kvm.md` §5, §6).
 #[test]
 fn loopback_carries_remote_input_events_in_order() {
-    let sender = Sender::bind_named_with_remote_input(
-        "127.0.0.1:0",
-        "Input Source",
-        Some("192.0.2.10:5960"),
-    )
-    .expect("bind the source");
+    let sender =
+        Sender::bind_named_accepting_input("127.0.0.1:0", "Input Source").expect("bind the source");
     let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
         .expect("connect the receiver");
     let deadline = Instant::now() + TIMEOUT;
@@ -1712,12 +1709,8 @@ fn a_source_that_does_not_advertise_remote_input_accepts_no_event() {
 /// succeeding silently (`kvm.md` §5).
 #[test]
 fn sending_an_event_after_close_reports_the_session_gone() {
-    let sender = Sender::bind_named_with_remote_input(
-        "127.0.0.1:0",
-        "Input Source",
-        Some("192.0.2.10:5960"),
-    )
-    .expect("bind the source");
+    let sender =
+        Sender::bind_named_accepting_input("127.0.0.1:0", "Input Source").expect("bind the source");
     let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
         .expect("connect the receiver");
 
@@ -1733,12 +1726,8 @@ fn sending_an_event_after_close_reports_the_session_gone() {
 /// arrives (`kvm.md` §5, §6).
 #[test]
 fn a_malformed_remote_input_event_is_counted_and_the_session_carries_on() {
-    let sender = Sender::bind_named_with_remote_input(
-        "127.0.0.1:0",
-        "Input Source",
-        Some("192.0.2.10:5960"),
-    )
-    .expect("bind the source");
+    let sender =
+        Sender::bind_named_accepting_input("127.0.0.1:0", "Input Source").expect("bind the source");
     let mut peer = raw_peer(&sender);
 
     // Ten bytes with an unknown first byte: the right length for a pointer event,

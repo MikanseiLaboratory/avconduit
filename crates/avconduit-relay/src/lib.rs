@@ -55,11 +55,12 @@ impl BackendFactory for Relay {
             ));
         }
 
-        if config.routing.is_some() && config.remote_input.is_some() {
+        if config.routing.is_some() && config.accepts_input {
             // A router never sends a capability element: the routing message is the
-            // whole of its business, so an endpoint it named would never reach anyone.
+            // whole of its business, so a capability it advertised would never reach
+            // anyone.
             return Err(ConduitError::Config(
-                "a routing source cannot advertise a remote-input endpoint".to_owned(),
+                "a routing source cannot accept remote input".to_owned(),
             ));
         }
 
@@ -69,11 +70,10 @@ impl BackendFactory for Relay {
         // the source takes an ephemeral port and a caller reads `local_addr`.
         let sender = match &config.routing {
             Some(target) => session::Sender::bind_router_named(address, name, target.clone())?,
-            None => session::Sender::bind_named_with_remote_input(
-                address,
-                name,
-                config.remote_input.as_deref(),
-            )?,
+            None if config.accepts_input => {
+                session::Sender::bind_named_accepting_input(address, name)?
+            }
+            None => session::Sender::bind_named(address, name)?,
         };
 
         // Announce only once the port is known: the record carries it, and a source

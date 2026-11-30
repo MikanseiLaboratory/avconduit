@@ -36,17 +36,19 @@
 //! would race the receiver's work. A router never marks a session active, so no
 //! picture or block is ever written on it.
 //!
-//! A caller that names its own remote-input endpoint
-//! ([`Sender::bind_named_with_remote_input`], or
-//! [`avconduit_core::SenderConfig::remote_input`] through the facade) makes the source
-//! add the remote-input capability to its capability element and name that endpoint
-//! after the identify reply (`kvm.md` §1.1, §1.2). The answers receivers send back are
-//! exposed by [`Sender::remote_input_answers`]. A receiver that sends an event as the
-//! `u` attribute of a kind-3 remote-input element — the shape `kvm.md` §5 and §6
-//! captured — is decoded and queued for the caller, in arrival order, through
-//! [`Sender::recv_event`]. Only a source that advertised the capability accepts
-//! events: one configured with no endpoint discards them and counts the drop, so what
-//! the source advertises and what it accepts are the same setting.
+//! A caller that turns remote input on ([`Sender::bind_named_accepting_input`], or
+//! [`avconduit_core::SenderConfig::accepts_input`] through the facade) makes the source
+//! add the remote-input capability to its capability element and accept the input
+//! events of `kvm.md` §5 and §6. It sends no source-to-receiver remote-input element:
+//! the real source observed in `kvm.md` §1.2 sends none, and the client's events are
+//! the value of the element on the control connection, which is what this source
+//! reads. A receiver that answers with an endpoint of its own is still understood;
+//! those answers are exposed by [`Sender::remote_input_answers`]. A receiver that
+//! sends an event as the `u` attribute of a kind-3 remote-input element is decoded and
+//! queued for the caller, in arrival order, through [`Sender::recv_event`]. Only a
+//! source that advertised the capability accepts events: one with input turned off
+//! discards them and counts the drop, so what the source advertises and what it
+//! accepts are the same setting.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -123,12 +125,14 @@ struct Shared {
     /// The name to report in the identify element.
     name: String,
 
-    /// The address this source advertises for its own remote-input endpoint.
+    /// Whether this source advertises the remote-input capability and accepts
+    /// events.
     ///
-    /// `None` sends the capability element without the remote-input attribute and no
-    /// remote-input element at all, which is what every source sent before this
-    /// setting existed (kvm.md §1.2).
-    remote_input: Option<String>,
+    /// `false` sends the capability element without a remote-input attribute and
+    /// discards every event, which is what every source sent before this setting
+    /// existed (`kvm.md` §1.1, §1.2). There is no endpoint address to report: this
+    /// library neither opens nor serves one.
+    accepts_input: bool,
 
     /// Where this source forwards receivers, when it is a router (`control.md` §3.7).
     ///
@@ -296,28 +300,27 @@ impl Sender {
         name: &str,
         encoder: Arc<dyn PictureEncoder>,
     ) -> Result<Self, ConduitError> {
-        Self::bind_routing(addr, name, encoder, None, None)
+        Self::bind_routing(addr, name, encoder, None, false)
     }
 
-    /// Listens on `addr`, reporting `name`, and advertises `remote_input` as this
-    /// source's own remote-input endpoint.
+    /// Listens on `addr`, reporting `name`, and accepts remote input.
     ///
-    /// `Some(address)` adds the remote-input capability attribute to the capability
-    /// element and sends the source-to-receiver remote-input element naming `address`
-    /// after the identify reply (`kvm.md` §1.2). `None` sends exactly what
-    /// [`Sender::bind_named`] sends. This library does not yet carry any input event,
-    /// so the address only advertises an endpoint the caller serves itself.
+    /// The source advertises the remote-input capability in its capability element and
+    /// accepts the keyboard and pointer events of `kvm.md` §5 and §6 through
+    /// [`Sender::recv_event`]. It deliberately sends no source-to-receiver
+    /// remote-input element: the real source observed in §1.2 sends none, and the
+    /// client's events arrive as the value of that element on the control connection.
+    /// This library neither opens nor serves an input endpoint, so there is no
+    /// address to configure.
     ///
     /// # Errors
     ///
-    /// The same errors as [`Sender::bind`], and [`ConduitError::Config`] when the
-    /// address is empty.
-    pub fn bind_named_with_remote_input(
+    /// The same errors as [`Sender::bind`].
+    pub fn bind_named_accepting_input(
         addr: impl ToSocketAddrs,
         name: &str,
-        remote_input: Option<&str>,
     ) -> Result<Self, ConduitError> {
-        Self::bind_routing(addr, name, Arc::new(ShqEncoder), None, remote_input)
+        Self::bind_routing(addr, name, Arc::new(ShqEncoder), None, true)
     }
 
     /// Listens on `addr` as a routing source that points every receiver at `target`
@@ -356,7 +359,7 @@ impl Sender {
             ));
         }
 
-        Self::bind_routing(addr, name, Arc::new(ShqEncoder), Some(target), None)
+        Self::bind_routing(addr, name, Arc::new(ShqEncoder), Some(target), false)
     }
 
     /// The one constructor: a source, optionally a router.
@@ -365,23 +368,14 @@ impl Sender {
         name: &str,
         encoder: Arc<dyn PictureEncoder>,
         routing: Option<RoutingTarget>,
-        remote_input: Option<&str>,
+        accepts_input: bool,
     ) -> Result<Self, ConduitError> {
-        let remote_input = match remote_input {
-            Some(address) if address.trim().is_empty() => {
-                return Err(ConduitError::Config(
-                    "a remote-input endpoint needs an address".to_owned(),
-                ));
-            }
-            Some(address) => Some(address.to_owned()),
-            None => None,
-        };
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
         let shared = Arc::new(Shared {
             name: name.to_owned(),
-            remote_input,
+            accepts_input,
             routing: Mutex::new(routing),
             encoder,
             sessions: Mutex::new(Vec::new()),
@@ -458,12 +452,12 @@ impl Sender {
         self.local
     }
 
-    /// The address this source advertises for its own remote-input endpoint.
+    /// Whether this source advertises the remote-input capability and accepts events.
     ///
-    /// `None` when the caller configured none, which is also the case in which no
-    /// remote-input element is sent (`kvm.md` §1.2).
-    pub fn remote_input(&self) -> Option<String> {
-        self.shared.remote_input.clone()
+    /// There is no endpoint address to report: this library neither opens nor serves
+    /// one, and sends no source-to-receiver remote-input element (`kvm.md` §1.2).
+    pub fn accepts_input(&self) -> bool {
+        self.shared.accepts_input
     }
 
     /// The addresses receivers have answered with their own remote-input element.
@@ -515,8 +509,8 @@ impl Sender {
     /// oldest event once the queue is full, and the drop is counted by
     /// [`Sender::dropped_input_events`].
     ///
-    /// Only a source configured with a remote-input endpoint accepts events: a source
-    /// that advertises no `ntk_kvm` capability drops them instead of reporting them.
+    /// Only a source with remote input turned on accepts events: a source that
+    /// advertises no `ntk_kvm` capability drops them instead of reporting them.
     ///
     /// The library does not synthesise the releases the reference binding's API
     /// warns about: a caller that presses a key or a button is responsible for
@@ -1386,12 +1380,12 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
 
                     // Step 4 of §4.3 also allows the source to say what it can do.
                     // This one changes quality slowly and nothing else, which is what a
-                    // receiver needs before asking for a lower bitrate. A configured
-                    // remote-input endpoint is the one other capability it states
-                    // (`kvm.md` §1.1).
+                    // receiver needs before asking for a lower bitrate. Accepting
+                    // remote input is the one other capability it states (`kvm.md`
+                    // §1.1).
                     let mut advertised = vec![(names::QUALITY_CHANGE_SLOW, "true")];
 
-                    if shared.remote_input.is_some() {
+                    if shared.accepts_input {
                         advertised.push((names::KVM_CAPABILITY, "true"));
                     }
 
@@ -1403,23 +1397,14 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                         return false;
                     }
 
-                    // `kvm.md` §1.2: the source names the endpoint a receiver may use
-                    // for remote input after the identify reply. A source that has no
-                    // endpoint configured sends nothing here, and its document stream is
-                    // exactly what it was before this setting existed.
-                    //
-                    // UNVERIFIED: the capture has not shown which message kind carries
-                    // this element. It is written as a kind-3 text document, beside the
-                    // capability element that announces the same feature.
-                    if let Some(address) = shared.remote_input.as_deref() {
-                        let document = xml::remote_input_source(address);
-
-                        if let Err(error) = write_text(session, Kind::Metadata, &document) {
-                            log::warn!("cannot advertise the remote-input endpoint: {error}");
-
-                            return false;
-                        }
-                    }
+                    // `kvm.md` §1.2: the source sends no source-to-receiver
+                    // remote-input element, only the capability above. The real
+                    // source that accepts pointer events was observed sending none;
+                    // the client's events are the value of the element on the control
+                    // connection, which is the shape this source reads. A peer's
+                    // element is still parsed when one arrives, so its endpoint
+                    // answer can be recorded, but this library has no endpoint to
+                    // name and opens none.
 
                     // §3.7 sends the echo to a receiver that joins while the
                     // combination is not all-false, even though nothing changed; it
@@ -1558,9 +1543,9 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
 /// attribute apart without a second element.
 ///
 /// Only a source that advertised the capability accepts an event: the setting that
-/// makes it advertise is the same one that enables this branch. A source without it
-/// counts the event as dropped and carries on. A malformed event is dropped and
-/// counted too; it never ends the session.
+/// makes it advertise is the same one that enables this branch. A source with input
+/// turned off counts the event as dropped and carries on. A malformed event is
+/// dropped and counted too; it never ends the session.
 fn handle_remote_input(element: &Element, shared: &Shared, session: &Arc<Session>) {
     let Some(value) = element.attribute(names::KVM_RECEIVER) else {
         if element.attribute(names::KVM_SOURCE).is_some() {
@@ -1573,7 +1558,7 @@ fn handle_remote_input(element: &Element, shared: &Shared, session: &Arc<Session
     };
 
     if kvm::is_event_value(value) {
-        if shared.remote_input.is_none() {
+        if !shared.accepts_input {
             // The source does not advertise remote input, so it accepts nothing. What
             // it advertises and what it accepts are the same configuration.
             log::debug!("dropping a remote-input event: this source does not accept input");

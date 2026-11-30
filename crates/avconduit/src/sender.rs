@@ -231,9 +231,9 @@ impl Sender {
     /// The session's reading thread queues it, so a wait here never holds up the
     /// media path.
     ///
-    /// Only a source configured with
-    /// [`SenderConfig::with_remote_input`](avconduit_core::SenderConfig::with_remote_input)
-    /// advertises remote input and accepts events; a source without it drops them and
+    /// Only a source whose configuration enables remote input
+    /// ([`SenderConfig::with_input`](avconduit_core::SenderConfig::with_input))
+    /// advertises the capability and accepts events; a source without it drops them and
     /// keeps serving. A malformed event is counted and dropped rather than reported.
     ///
     /// What this does not do: there is no wheel event, key codes are the ASCII codes

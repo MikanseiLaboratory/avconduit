@@ -1630,6 +1630,43 @@ mod tests {
         assert_eq!(lock(&shared.peer).remote_input, None);
     }
 
+    /// A peer's remote-input element is recorded, but a receiver that configured no
+    /// endpoint of its own invents no answer (`kvm.md` §1.2).
+    #[test]
+    fn a_peer_element_is_kept_and_no_answer_is_made_up() {
+        let shared = detached();
+        let address = "192.0.2.10:5960";
+
+        handle_frame(control_frame(&xml::remote_input_source(address)), &shared);
+
+        assert_eq!(lock(&shared.peer).remote_input.as_deref(), Some(address));
+        assert!(
+            !shared.remote_input_answered.load(Ordering::Relaxed),
+            "a receiver with no endpoint of its own answered a peer's element"
+        );
+    }
+
+    /// A receiver that configured an endpoint answers a peer's element once, and a
+    /// repeated element does not make it answer again (`kvm.md` §1.2).
+    #[test]
+    fn a_configured_endpoint_answers_a_peers_element_once() {
+        let mut shared = detached();
+        shared.own_remote_input = Some("192.0.2.11:5961".to_owned());
+        let document = xml::remote_input_source("192.0.2.10:5960");
+
+        handle_frame(control_frame(&document), &shared);
+
+        assert!(
+            shared.remote_input_answered.load(Ordering::Relaxed),
+            "a configured endpoint did not answer a peer's element"
+        );
+
+        // The flag stays set, which is what suppresses the second answer.
+        handle_frame(control_frame(&document), &shared);
+
+        assert!(shared.remote_input_answered.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn a_zero_wire_timestamp_is_unknown_not_1970() {
         // A peer that does not stamp its media writes zero; reporting it as 1970

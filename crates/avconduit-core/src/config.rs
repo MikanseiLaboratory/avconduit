@@ -115,18 +115,20 @@ pub struct SenderConfig {
     /// key (`discovery.md` §3.4), and its media kinds may therefore be empty.
     pub routing: Option<RoutingTarget>,
 
-    /// The address of this source's own remote-input endpoint, when it has one.
+    /// Whether this source accepts remote input, advertising only the capability.
     ///
-    /// Setting it makes the source advertise that it accepts remote input in its
-    /// capability element, name this address in the source-to-receiver handshake
-    /// element of `docs/protocol/kvm.md` §1.2, and accept the input events of §5 and
-    /// §6, which the caller reads with `Sender::recv_event`. The address itself is not
-    /// dialled: the caller serves that endpoint if it wants one. `None`, the default,
-    /// sends exactly what the source sent before this setting existed: no remote-input
-    /// attribute, no handshake element, and no accepted event. A routing source carries
-    /// no media and sends no capability element, so setting this together with
+    /// Setting it makes the source write `ntk_kvm="true"` in its capability element
+    /// and accept the keyboard and pointer events of `docs/protocol/kvm.md` §5 and §6,
+    /// which the caller reads with `Sender::recv_event`. It sends no source-to-receiver
+    /// remote-input element, because the real source observed in §1.2 sends none: the
+    /// client's events are the value of the element on the control connection, which
+    /// is what this implementation reads and writes. This library neither opens nor
+    /// serves an input endpoint, so there is no address to configure. `false`, the
+    /// default, sends exactly what the source sent before remote input existed: no
+    /// capability attribute and no accepted event. A routing source carries no media
+    /// and sends no capability element, so setting this together with
     /// [`SenderConfig::routing`] is refused rather than silently ignored.
-    pub remote_input: Option<String>,
+    pub accepts_input: bool,
 }
 
 impl Default for SenderConfig {
@@ -138,7 +140,7 @@ impl Default for SenderConfig {
             queue_depth: 4,
             groups: alloc::vec![String::from("public")],
             routing: None,
-            remote_input: None,
+            accepts_input: false,
         }
     }
 }
@@ -240,14 +242,14 @@ impl SenderConfig {
         self
     }
 
-    /// Names this source's own remote-input endpoint.
+    /// Chooses whether this source accepts remote input.
     ///
-    /// See [`SenderConfig::remote_input`]: this advertises the endpoint, enables the
-    /// acceptance of input events, and the caller serves the endpoint itself if it
-    /// wants one.
+    /// See [`SenderConfig::accepts_input`]: this advertises the capability and enables
+    /// the acceptance of input events. No endpoint address is involved; the library
+    /// neither opens nor serves one.
     #[must_use]
-    pub fn with_remote_input(mut self, address: impl Into<String>) -> Self {
-        self.remote_input = Some(address.into());
+    pub fn with_input(mut self, accepts: bool) -> Self {
+        self.accepts_input = accepts;
         self
     }
 }

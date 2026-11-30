@@ -61,15 +61,17 @@
 //!   one event per kind-3 text document, as the base64 value of the remote-input
 //!   element's `u` attribute. [`receiver::Receiver::send_kvm`] writes one such document
 //!   on the connection the receiver already has, and a source configured with
-//!   [`avconduit_core::SenderConfig::remote_input`] decodes it and queues
+//!   [`avconduit_core::SenderConfig::accepts_input`] decodes it and queues
 //!   [`Event::Kvm`](avconduit_core::Event) for [`sender::Sender::recv_event`], in
 //!   arrival order and without blocking the media path. Only that configured source
 //!   advertises the capability, so what it advertises and what it accepts are one
-//!   setting; a malformed event is counted and dropped, never fatal. A `u` value that
-//!   is not base64 is still the receiver's endpoint answer of §1.2, and neither side
-//!   dials either address. The capture's separate connection to `control + 2` is
-//!   recorded but not dialled, and the pointer's sixth and seventh bytes, the wheel,
-//!   non-ASCII keys, touch and clipboard remain open (see `kvm.md` §2).
+//!   setting, and it sends no endpoint element: the real source observed in §1.2 sends
+//!   none, and the client's events are the value of the element on the control
+//!   connection. A malformed event is counted and dropped, never fatal. A `u` value
+//!   that is not base64 is still a receiver's endpoint answer of §1.2, recorded but not
+//!   dialled. The capture's separate connection to `control + 2` is recorded but not
+//!   dialled, and the pointer's sixth and seventh bytes, the wheel, non-ASCII keys,
+//!   touch and clipboard remain open (see `kvm.md` §2).
 //! - **Audio frames carry the clock.** The header's timecode and timestamp are what a
 //!   receiver pairs audio to video by; all-zeroes reads as epoch-old media and is
 //!   discarded rather than played. Both directions work: a kind-5 frame is decoded and
