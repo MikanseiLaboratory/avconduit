@@ -34,9 +34,9 @@
 //! `kvm.md` §1.2; the receiver keeps that address on [`PeerInfo::remote_input`],
 //! exposed through [`MediaSource::peer_info`]. A receiver configured with its own
 //! address ([`ReceiverConfig::remote_input`]) answers with it once per session. A
-//! caller drives the source with [`Receiver::send_kvm`], which writes one captured
-//! event (`kvm.md` §5, §6) as a kind-3 document on this same connection; neither
-//! address is dialled, and the events the caller sends do not need an endpoint.
+//! caller drives the source with [`Receiver::send_kvm`], which writes one event
+//! (`kvm.md` §6, §12) as a kind-3 document on this same connection; neither address is
+//! dialled, and the events the caller sends do not need an endpoint.
 //!
 //! End of stream exactly at a frame boundary is the clean end of §4.4 and becomes
 //! [`Event::State`] with [`State::Disconnected`]; end of stream inside a frame and
@@ -350,8 +350,8 @@ impl Receiver {
     ///
     /// **Diagnostic only.** This is not part of the supported API and carries no
     /// compatibility promise: it exists so a captured event can be replayed verbatim
-    /// while one field is changed at a time, which is how `kvm.md` §8 settled the
-    /// pointer layout. A caller that wants to send input should use
+    /// while one field is changed at a time, which is how the field-isolation runs in
+    /// `kvm.md` §8 and §12 were made. A caller that wants to send input should use
     /// [`Receiver::send_kvm`] with a [`KvmEvent`].
     ///
     /// The value is the base64 text that goes in the element's `u` attribute, so an
@@ -432,12 +432,13 @@ impl Receiver {
         lock(&self.shared.routing).hops
     }
 
-    /// Sends one remote-input event to the source (`kvm.md` §5, §6).
+    /// Sends one remote-input event to the source (`kvm.md` §6, §12).
     ///
     /// The event is one remote-input element carrying a base64 `u` value in an
     /// ordinary kind-3 text frame on the control connection this session already has;
-    /// no endpoint is dialled and no second connection is opened. The write takes the
-    /// same
+    /// no endpoint is dialled and no second connection is opened. The pointer layout is
+    /// the one verified against a real peer in `kvm.md` §12: x at `[4..6]`, y at
+    /// `[8..10]`, on a saturating `0..=0x7fff` scale. The write takes the same
     /// per-session lock as the tally, quality and keyframe requests, so it is never
     /// interleaved with another control write; the socket's five-second write
     /// timeout is the bound on a stalled peer.

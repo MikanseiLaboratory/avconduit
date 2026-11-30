@@ -51,8 +51,8 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The facade turns remote input on and the source advertises the capability without naming an endpoint | `tests/facade.rs::the_facade_advertises_remote_input_without_naming_an_endpoint` |
 | A routing source refuses remote input instead of silently ignoring it | `tests/facade.rs::a_routing_source_cannot_accept_remote_input` |
 | The remote-input elements carry the documented element and attribute names, and the receiver's answer is the same element with the other attribute | `session::xml::tests::the_remote_input_elements_have_the_documented_bytes`, `names::tests::the_vocabulary_is_the_documented_one` |
-| A pointer event is the documented ten bytes and a key event the documented nine, and the captured samples decode to the coordinates, buttons, key and held state `kvm.md` §5, §6 and §12 record, with the timestamp at `[2..4]`, x at `[4..6]` and y at `[6..8]` as the live capture of a real client gives them; the layout is pinned with x = `0x1234` and y = `0xabcd` at those offsets, the timestamp advances between two encodes, and the full 0–65535 coordinate range passes through unchanged | `wire::kvm::tests::the_captured_pointer_events_decode_to_the_documented_fields`, `wire::kvm::tests::the_captured_key_events_decode_to_the_documented_fields`, `wire::kvm::tests::the_captured_element_value_decodes`, `wire::kvm::tests::the_pointer_bytes_put_the_timestamp_at_two_x_at_four_and_y_at_six`, `wire::kvm::tests::the_encoder_writes_the_full_sixteen_bit_range_unchanged`, `kvm::tests::the_pointer_constructor_keeps_the_full_sixteen_bit_range` |
-| Both event kinds round trip through their bytes, their base64 value and the complete element — a decoded pointer comes back with x and y at the wire's offsets and the unmodelled field zero — and the documented key value is pinned byte for byte | `wire::kvm::tests::both_kinds_round_trip`, `wire::kvm::tests::a_decoded_pointer_event_is_encoded_with_x_and_y_where_the_capture_puts_them`, `wire::kvm::tests::the_documented_value_and_element_are_pinned`, `tests/properties.rs::a_remote_input_event_round_trips` |
+| A pointer event is the documented ten bytes and a key event the documented nine, and the captured samples decode to the coordinates, buttons, key and held state `kvm.md` §5, §6 and §12 record, with the timestamp at `[2..4]`, x at `[4..6]`, zero at `[6..8]` and y at `[8..10]`; the layout is pinned with `0x1234` at `[4..6]` and `0xabcd` at `[8..10]` and zero at `[6..8]` through the raw variant (because `0xabcd` is above the scale), the constructor clamps above `0x7fff`, and the encoder writes every coordinate it is given | `wire::kvm::tests::the_captured_pointer_events_decode_to_the_documented_fields`, `wire::kvm::tests::the_captured_key_events_decode_to_the_documented_fields`, `wire::kvm::tests::the_captured_element_value_decodes`, `wire::kvm::tests::a_pointer_at_1234_and_abcd_writes_x_at_four_y_at_eight_and_zero_at_six`, `wire::kvm::tests::a_coordinate_above_the_scale_is_written_as_given`, `kvm::tests::the_pointer_constructor_clamps_to_the_saturating_scale` |
+| Both event kinds round trip through their bytes, their base64 value and the complete element — a decoded pointer comes back with x and y at the wire's offsets and `[6..8]` zero — and the documented key value is pinned byte for byte | `wire::kvm::tests::both_kinds_round_trip`, `wire::kvm::tests::a_decoded_pointer_event_is_encoded_with_x_and_y_where_the_capture_puts_them`, `wire::kvm::tests::the_documented_value_and_element_are_pinned`, `tests/properties.rs::a_remote_input_event_round_trips` |
 | A remote-input event with a wrong length, an unknown first byte, unobserved button bits, non-zero key padding or a bad held byte is refused without panicking, as are arbitrary bytes and documents | `wire::kvm::tests::malformed_events_are_refused_without_panicking`, `tests/properties.rs::remote_input_bytes_never_panic`, `tests/properties.rs::remote_input_documents_never_panic`, `tests/fuzz_corpus.rs::mutated_remote_input_events_never_panic` |
 | A receiver's pointer move, button press, key press and key release reach the source's caller in order with the same fields, over the existing control connection | `session::tests::loopback_carries_remote_input_events_in_order` |
 | Sending an event after the session ended reports the session as gone instead of succeeding silently | `session::tests::sending_an_event_after_close_reports_the_session_gone` |
@@ -149,39 +149,39 @@ implementations are not redistributable. What is repeatable in this repository i
 
 ### Remote input
 
-Remote input was verified in **the receiving direction** against a real reference peer on
-one host, outside `interop/`. The sending direction's layout was corrected from a live
-capture of a real client, but whether an event this library composes moves a real pointer
-is still unverified.
+Remote input was verified against a real reference peer on one host, outside `interop/`,
+in **both directions for pointer events**.
 
 - **Their client to this library's source.** The client connected to this library's
   source, which advertised `ntk_kvm="true"`, and its pointer events arrived through
   `Sender::recv_event` as `Event::Kvm` carrying `Pointer { x, y, buttons }`, in arrival
   order. The evidence is those delivered events, not a packet capture. The source sent
   no `<ndi_kvm d="…"/>` element while this worked; that is why it now sends none.
-- **This library's receiver to their source.** **Not verified that it moves the pointer.**
-  The frame, its kind, its zero extension header and its document shape were accepted by a
-  real source: a replayed event did not end the session or draw an error. The earlier
-  positive readings (`kvm.md` §8 and §10) did not reproduce — §11's six-point rerun put
-  the pointer in the same place for every value — so they are withdrawn. What the sending
-  direction now has is the layout from a live capture of a real client (`kvm.md` §12):
-  `[2..4]` timestamp, x at `[4..6]`, y at `[6..8]`, `[8..10]` unmodelled, and that is what
-  the encoder writes. The capture observes the client's bytes; it does not show a composed
-  event being honoured.
+- **This library's receiver to their source.** **Verified.** `Receiver::send_kvm` drove a
+  real screen-capture source with input enabled, and the real pointer landed where the
+  event named, on a 1920×1080 display: `(0, 0)` at `(0, 0)`, `(32767, 32767)` at the far
+  corner `(1919, 1079)`, and `(65535, 65535)` at the same corner, saturating. A raw-field
+  run that changed one pair at a time put `[4..6] = 0x7fff, [8..10] = 0x0000` at
+  `(1919, 0)` and `[4..6] = 0x0000, [8..10] = 0x7fff` at `(0, 1079)`, so x is `[4..6]`
+  and y is `[8..10]`. `kvm.md` §12 records both tables. The earlier readings that failed
+  (`kvm.md` §8–§11) are withdrawn; §12 explains why and records the run that replaced
+  them.
 
-The coordinates are `u16` over the full `0..=65535` range: the live capture's x reaches
-58,428, so there is no `0x7fff` scale and no saturation. `KvmEvent::pointer` and the
-decoder both keep the value unchanged, and `KvmEvent::MAX_POINTER_COORDINATE` is
-`u16::MAX`.
+The coordinates are the little-endian `u16` at `[4..6]` and `[8..10]`, on a saturating
+`0..=0x7fff` scale: the peer reached the far corner at `32767` and stayed there at
+`65535`. `KvmEvent::MAX_POINTER_COORDINATE` is `0x7fff`, `KvmEvent::pointer` clamps above
+it, and the decoder keeps whatever the wire carried. The earlier reading that put y at
+`[6..8]` is wrong; that pair moves with x and is unmodelled.
 
-What remains unmodelled is written down rather than implied: the pointer's `[8..10]`
-field, constant while the pointer moves in the capture and written as zero; the
-timestamp's unit, which a constant step does not reveal; the wheel; and keys outside
-ASCII. The third pointer button, touch, clipboard and release-on-disconnect are likewise
-not implemented.
+What remains unmodelled is written down rather than implied: the pointer's `[6..8]`
+field, written as zero; the timestamp at `[2..4]`, which a peer advances but which is not
+required to change (the encoder writes zero); the wheel; and keys
+outside ASCII. The third pointer button, touch, clipboard and release-on-disconnect are
+likewise not implemented.
 
-Not verified: a **key** event from a real peer, in either direction — only pointer events
-were produced; and any pointer movement caused by an event this library composed.
+Not verified: a **key** event from a real peer, in either direction — no real peer's key
+event has been observed, and no key event this library sends has been shown to type
+anywhere. Only pointer events were produced and observed.
 
 The early "KVM unavailable" failure in that work was a host firewall rule blocking the
 port, not the protocol. None of this is repeatable in CI: the peer is not
@@ -263,12 +263,12 @@ itself.
   events themselves are implemented from captures (`protocol/kvm.md` §5, §6): kind-3 text
   documents on the existing control connection, with the separate `control + 2`
   connection §5 observed not dialled. The pointer layout — timestamp `[2..4]`, x `[4..6]`,
-  y `[6..8]`, unmodelled `[8..10]`, full 0–65535 coordinates — comes from the live capture
-  of a real client in §12. Only ASCII keys and the two observed pointer buttons are
+  unmodelled `[6..8]`, y `[8..10]`, saturating 0–32767 coordinates — is the one verified
+  against a real peer in §12. Only ASCII keys and the two observed pointer buttons are
   modelled, and there is no wheel, touch or clipboard. The tests above prove input between
-  this library's own source and receiver; the real-peer run recorded above proves the
-  receiving direction, while a key event from a real peer and any movement caused by an
-  event this library composed are still not observed.
+  this library's own source and receiver; the real-peer run recorded above proves both
+  directions for pointer events, while a key event from a real peer, and any key this
+  library sends typing anywhere, are still not observed.
 - What a discovered source carries: the record's documented keys are the groups, the
   listing port, the routing marker and the extension tokens — there is no key for the
   stream kinds. A browse result therefore describes every source the same way, and a
@@ -281,20 +281,17 @@ The rule this page exists to enforce: a claim is either named here with the test
 proves it, or marked as not verified. A green local run is not evidence on its own — CI
 is what makes it one, and the last green run is the one worth quoting.
 
-- Remote input's **receiving** half is verified against a real peer: the client's pointer
-  events arrived through `Sender::recv_event`. Its **sending** half is not: the frame,
-  kind, extension header and document shape are accepted by a real source, but no run has
-  shown a composed event moving the pointer. `protocol/kvm.md` §7–§12 record the misleading
-  experiments, their withdrawal, and the live capture that settled the layout.
+- Remote input is verified against a real peer in **both directions for pointer events**:
+  the client's pointer events arrived through `Sender::recv_event`, and pointer events this
+  library composed through `Receiver::send_kvm` moved a real pointer to the positions they
+  named. `protocol/kvm.md` §7–§12 record the experiments that misled, why they failed, and
+  the run that settled the layout and the scale.
 
-- The sending direction's layout is known from a live capture of a real client, not from
-  field isolation: `[2..4]` is a timestamp, x is `[4..6]`, y is `[6..8]`, and `[8..10]` is
-  unmodelled. The field-isolation readings in §8 and §10 did not reproduce and were
-  withdrawn in §11. Knowing where the bytes go is not the same as showing the event is
-  applied, and this page does not claim the latter.
+- The pointer layout is verified from that run, not from a live capture's field reading: x
+  is `[4..6]`, y is `[8..10]` on a saturating `0..=0x7fff` scale, and `[6..8]` and the
+  `[2..4]` timestamp are unmodelled but optional. The earlier reading that put y at
+  `[6..8]` is wrong, and §12 says so.
 
-- The sending direction is **unverified**: a six-point run with the session held produced
-  the same pointer position for every value pair, which a value that is applied cannot do.
-  What remains established is that the session accepts the frame without error. The
-  unmodelled field and the timestamp counter are the suspects, and the live capture
-  identifies the counter without showing whether it is what a source requires.
+- Keys are **not verified** from a real peer in either direction: no real peer's key event
+  has been observed, and no key event this library sends has been shown to type anywhere.
+  A green local loopback proves the frames agree with each other, not that a peer types.

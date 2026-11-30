@@ -4,6 +4,12 @@
 //! keyboard or pointer. They are transport-agnostic: the protocol that carries them
 //! fixes their wire form, and this module only names what an event is.
 //!
+//! The pointer layout is the one verified against a real peer (`docs/protocol/kvm.md`
+//! §12): x is the little-endian `u16` at `[4..6]` and y the one at `[8..10]`, on a
+//! saturating `0..=0x7fff` scale. The `[6..8]` pair and the `[2..4]` timestamp are not
+//! part of this model; a peer advances them and accepts a constant, and the encoder
+//! writes constants there.
+//!
 //! What this model does **not** carry is as deliberate as what it does:
 //!
 //! - **Two pointer buttons, not three.** The observed pointer event has two button
@@ -11,13 +17,14 @@
 //!   three buttons, but the third has never been seen on a wire, so no field here
 //!   pretends to know it. Which physical button each observed bit is cannot be told
 //!   from the capture either.
-//! - **No wheel.** The reference API has a vertical and a horizontal wheel; the
-//!   pointer event's `[8..10]` field is constant in the live capture and could be a
-//!   wheel, but its meaning is unknown, so this model has no wheel field and sends
-//!   no scroll semantics.
-//! - **Coordinates span the full sixteen-bit range.** A pointer position is
-//!   `0..=65535` per axis. The live capture of a real client carries an x of 58,428,
-//!   so there is no evidence of a narrower scale and nothing has to saturate.
+//! - **No wheel.** The reference API has a vertical and a horizontal wheel, and the
+//!   pointer event has no field this model can identify as one: `[6..8]` is
+//!   unmodelled, so this model has no wheel field and sends no scroll semantics.
+//! - **Coordinates saturate at `0x7fff`.** A real peer maps `(0, 0)` to the top-left
+//!   corner of a 1920×1080 display and both `0x7fff` and `0xffff` to its bottom-right
+//!   corner, so [`KvmEvent::pointer`] clamps above
+//!   [`KvmEvent::MAX_POINTER_COORDINATE`]. A decoded event keeps whatever the wire
+//!   carried, above the scale included.
 //! - **ASCII key codes only.** A captured key event carries the ASCII code of the
 //!   character in one byte. Modifiers and arrows were not captured and are not
 //!   represented.
@@ -95,18 +102,20 @@ impl KvmButtons {
 pub enum KvmEvent {
     /// The pointer moved, with the buttons it reports at the same time.
     Pointer {
-        /// The horizontal position on the wire's scale, `0..=65535`.
+        /// The horizontal position on the wire's scale, `0..=0x7fff`.
         ///
-        /// The wire carries a little-endian `u16`, and the live capture of a real
-        /// client reaches 58,428 on this axis, so the whole sixteen-bit range is
-        /// valid. [`KvmEvent::pointer`] and a decoded event both keep the value
-        /// unchanged.
+        /// The wire carries it as a little-endian `u16` at `[4..6]`; a verified real
+        /// peer maps `0` to the left edge of its display and saturates at `0x7fff` on
+        /// the right edge (`docs/protocol/kvm.md` §12). [`KvmEvent::pointer`] clamps a
+        /// larger value to [`KvmEvent::MAX_POINTER_COORDINATE`]; a decoded event keeps
+        /// every `u16` the wire carried.
         x: u16,
 
-        /// The vertical position on the wire's scale, `0..=65535`.
+        /// The vertical position on the wire's scale, `0..=0x7fff`.
         ///
-        /// The same range as the horizontal position: a decoded event keeps every
-        /// `u16` exactly as the wire carried it.
+        /// The wire carries it as a little-endian `u16` at `[8..10]`, not at `[6..8]`:
+        /// the earlier reading that put y at `[6..8]` is wrong, and `[6..8]` is
+        /// unmodelled. The range and the saturation are the same as x's.
         y: u16,
 
         /// The buttons held while the pointer is at this position.
@@ -127,20 +136,35 @@ pub enum KvmEvent {
 }
 
 impl KvmEvent {
-    /// The largest coordinate a pointer event can carry: `u16::MAX` (`65535`).
+    /// The largest coordinate a pointer event can carry: `0x7fff` (`32767`).
     ///
-    /// The live capture of a real client shows values across the sixteen-bit range
-    /// (an x of 58,428 appears), so every `u16` is a valid wire coordinate and
-    /// [`KvmEvent::pointer`] does not clamp. The constant names the wire's own
-    /// maximum for callers that normalise a position themselves.
-    pub const MAX_POINTER_COORDINATE: u16 = u16::MAX;
+    /// This is the wire's own saturating maximum, not a `u16` limit. A verified real
+    /// peer put the pointer at the bottom-right corner of a 1920×1080 display for
+    /// `(0x7fff, 0x7fff)` and left it there for `(0xffff, 0xffff)`
+    /// (`docs/protocol/kvm.md` §12), so [`KvmEvent::pointer`] clamps to this value and
+    /// nothing above it means anything further.
+    pub const MAX_POINTER_COORDINATE: u16 = 0x7fff;
+
+    /// One coordinate clamped to the wire's saturating scale.
+    const fn clamp_coordinate(value: u16) -> u16 {
+        if value > Self::MAX_POINTER_COORDINATE {
+            Self::MAX_POINTER_COORDINATE
+        } else {
+            value
+        }
+    }
 
     /// Builds a pointer event at a position with the buttons held there.
     ///
-    /// `x` and `y` are the wire's own little-endian `u16` coordinates; the capture
-    /// shows the full `0..=65535` range, so every `u16` passes through unchanged.
+    /// `x` and `y` are clamped to `0..=0x7fff`, because the verified wire scale
+    /// saturates at [`KvmEvent::MAX_POINTER_COORDINATE`]; a value inside the range is
+    /// kept unchanged.
     pub const fn pointer(x: u16, y: u16, buttons: KvmButtons) -> Self {
-        Self::Pointer { x, y, buttons }
+        Self::Pointer {
+            x: Self::clamp_coordinate(x),
+            y: Self::clamp_coordinate(y),
+            buttons,
+        }
     }
 
     /// Builds a key press or release.
@@ -186,16 +210,28 @@ mod tests {
     }
 
     #[test]
-    fn the_pointer_constructor_keeps_the_full_sixteen_bit_range() {
-        assert_eq!(KvmEvent::MAX_POINTER_COORDINATE, u16::MAX);
+    fn the_pointer_constructor_clamps_to_the_saturating_scale() {
+        assert_eq!(KvmEvent::MAX_POINTER_COORDINATE, 0x7fff);
 
-        // Both endpoints and the 58,428 a live capture reaches are valid wire
-        // coordinates, so the constructor changes none of them.
-        for (x, y) in [(0, 0), (0x7fff, 0x8000), (58_428, u16::MAX), (1_234, 4_567)] {
+        // Both endpoints and an ordinary position are kept exactly.
+        for (x, y) in [(0, 0), (0x7fff, 0x7fff), (1_234, 4_567), (0x1234, 0x4abc)] {
             let event = KvmEvent::pointer(x, y, KvmButtons::NONE);
 
             assert_eq!(event.as_pointer(), Some((x, y, KvmButtons::NONE)));
         }
+
+        // Above the scale both axes saturate, which is what a verified real peer does
+        // with (0xffff, 0xffff); the raw variant still holds what it is given.
+        let clamped = KvmEvent::pointer(0x8000, u16::MAX, KvmButtons::NONE);
+
+        assert_eq!(
+            clamped.as_pointer(),
+            Some((0x7fff, 0x7fff, KvmButtons::NONE))
+        );
+        assert_eq!(
+            KvmEvent::pointer(0x1234, 0xabcd, KvmButtons::NONE).as_pointer(),
+            Some((0x1234, 0x7fff, KvmButtons::NONE))
+        );
     }
 
     #[test]

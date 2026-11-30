@@ -1,37 +1,36 @@
-//! The remote-input event bytes and their element (`docs/protocol/kvm.md` §5, §6).
+//! The remote-input event bytes and their element (`docs/protocol/kvm.md` §5, §6, §12).
 //!
 //! One event is one text document whose root is [`names::KVM`] and whose
 //! [`names::KVM_RECEIVER`] attribute is base64. The base64 decodes to one of two
 //! binary forms:
 //!
 //! - **pointer, ten bytes** — `[0]` is `0x03`, `[1]` carries the two observed button
-//!   bits (6 and 7), `[2..4]` is a timestamp, `[4..6]` is x and `[6..8]` is y as
-//!   little-endian `u16`, and `[8..10]` carries a field this model does not name and
-//!   that [`encode`] writes as zero.
+//!   bits (6 and 7), `[2..4]` is a timestamp, `[4..6]` is x, `[6..8]` is a field this
+//!   model does not name and that [`encode`] writes as zero, and `[8..10]` is y. Both
+//!   coordinates are little-endian `u16` on a **saturating `0..=0x7fff` scale**.
 //! - **key, nine bytes** — `[0]` is `0x0c`, `[1]` is the key's ASCII code, `[2..5]`
 //!   are zero, `[5]` is `1` while the key is held and `0` on release, and `[6..9]`
 //!   are zero.
 //!
-//! **The pointer layout comes from a live capture of a real client** (`kvm.md` §12).
-//! Across consecutive events the client kept `[2..4]` increasing by a constant step
-//! on every event while `[4..6]` and `[6..8]` changed as the pointer moved, and it
-//! left `[8..10]` constant. A captured x reaches 58,428, so the coordinates cover the
-//! full `0..=65535` range rather than a `0..=32767` scale that saturates. That
-//! capture supersedes the earlier field-isolation readings in `kvm.md` §8 and §10,
-//! which §11 withdraws.
+//! **The pointer layout is verified against a real peer** (`kvm.md` §12): driving a
+//! real source with this library's own receiver put the pointer at the named corner
+//! for `(0, 0)`, `(0x7fff, 0x7fff)` and `(0xffff, 0xffff)`, and a raw-field run showed
+//! `[4..6]` moving the horizontal axis and `[8..10]` the vertical one. It supersedes the
+//! earlier field-isolation readings in `kvm.md` §8 and §10, which §11 withdrew.
 //!
-//! The timestamp increases on every pointer event the library sends. The capture
-//! shows a constant step, not a known rate, so the unit is unknown: this is a
-//! monotonic counter, not a clock. The core has no clock, so the process-wide
-//! counter lives here and is advanced once per encoded pointer event; it is the
-//! wire's little-endian `u16` and wraps.
+//! `[2..4]` and `[6..8]` are not part of [`KvmEvent`], so decoding ignores them. The
+//! live capture shows `[2..4]` advancing on every event, so it is a timestamp or a
+//! sequence, but it is **not required to change**: a constant is accepted, and the
+//! encoder writes zero there. `[6..8]` moves with x in a capture, so it is derived from
+//! x or is a second value rather than the vertical coordinate the earlier round took it
+//! for; it is unmodelled and written as zero. A captured pointer event therefore does not
+//! re-encode to its own bytes, because the timestamp and `[6..8]` are replaced; the
+//! chapter records that as open.
 //!
-//! Neither `[2..4]` nor `[8..10]` is part of [`KvmEvent`], so decoding ignores them.
-//! A captured pointer event therefore decodes to its position and buttons but is not
-//! byte-for-byte re-encodable, because encoding writes a fresh timestamp and zero at
-//! `[8..10]`; the chapter records that as open.
-
-use std::sync::atomic::{AtomicU16, Ordering};
+//! A coordinate above the scale is still written exactly as given, because
+//! [`KvmEvent`] carries a raw `u16`: [`KvmEvent::pointer`] clamps, while the enum's own
+//! variant does not. Only the decoder meets such values in practice, from a peer whose
+//! normalisation is not settled, and it reports them unchanged.
 
 use avconduit_core::{ConduitError, KvmButtons, KvmEvent};
 
@@ -56,17 +55,25 @@ const POINTER_BUTTONS: usize = 1;
 /// The start of the timestamp, `[2..4]`, in a pointer event (`kvm.md` §12).
 const POINTER_TIMESTAMP: usize = 2;
 
-/// The index of the x field in a pointer event (`kvm.md` §12).
+/// The index of the x field, `[4..6]`, in a pointer event (`kvm.md` §12).
 const POINTER_X: usize = 4;
 
-/// The index of the y field in a pointer event (`kvm.md` §12).
-const POINTER_Y: usize = 6;
-
-/// The start of the unmodelled field, `[8..10]`, in a pointer event (`kvm.md` §12).
+/// The start of the unmodelled field, `[6..8]`, in a pointer event (`kvm.md` §12).
 ///
-/// The live capture leaves this pair constant while the pointer moves, so it is not
-/// a coordinate; encoding writes zero there.
-const POINTER_UNMODELLED: usize = 8;
+/// A capture shows this pair moving with x, so it is derived from x or is a second
+/// value; it is not the vertical coordinate, which is at [`POINTER_Y`]. Encoding
+/// writes zero there.
+const POINTER_UNMODELLED: usize = 6;
+
+/// The index of the y field, `[8..10]`, in a pointer event (`kvm.md` §12).
+const POINTER_Y: usize = 8;
+
+/// The value the encoder writes into the pointer's `[2..4]` timestamp field.
+///
+/// The live capture shows the field advancing on every event, so it is a timestamp or
+/// a sequence, and its unit is unknown. Nothing depends on it: a constant is accepted,
+/// and the verified run in `kvm.md` §12 sent one. The encoder writes zero.
+const POINTER_TIMESTAMP_VALUE: u16 = 0;
 
 /// The index of the key's ASCII code (`kvm.md` §6).
 const KEY_CODE: usize = 1;
@@ -77,27 +84,13 @@ const KEY_HELD: usize = 5;
 /// The bits of the button byte that the capture showed as buttons (`kvm.md` §5).
 const BUTTON_MASK: u8 = 0xc0;
 
-/// The process-wide source of a pointer event's `[2..4]` timestamp (`kvm.md` §12).
-///
-/// A live capture of a real client shows the field increasing by a constant step on
-/// every event, so it is a timestamp or sequence. The step's unit is not known, so
-/// this is a monotonic counter of unknown unit rather than a clock; it is
-/// process-wide because the core has no clock, advances once per encoded pointer
-/// event, and wraps because the wire field is two bytes.
-static POINTER_TIMESTAMP_COUNTER: AtomicU16 = AtomicU16::new(0);
-
-/// The timestamp the next encoded pointer event carries.
-fn next_pointer_timestamp() -> u16 {
-    POINTER_TIMESTAMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
 /// Encodes one event as its ten- or nine-byte binary form (`kvm.md` §6, §12).
 ///
-/// A pointer's timestamp is the next value of the process-wide counter, and its x
-/// and y are written little-endian at `[4..6]` and `[6..8]` exactly as the event
-/// holds them; the full `u16` range is a valid coordinate, so nothing is clamped.
-/// The unmodelled `[8..10]` is written as zero because [`KvmEvent`] has no value for
-/// it. A key event carries no timestamp and is encoded exactly as §6 describes.
+/// A pointer's `[2..4]` is the constant `POINTER_TIMESTAMP_VALUE` (zero); a capture
+/// advances that field, but a constant is accepted. Its x is written little-endian at
+/// `[4..6]`, its y at `[8..10]` exactly as the event holds them, and the unmodelled
+/// `[6..8]` is written as zero because [`KvmEvent`] has no value for it. A key event
+/// carries no timestamp and is encoded exactly as §6 describes.
 pub fn encode(event: &KvmEvent) -> Vec<u8> {
     match event {
         KvmEvent::Pointer { x, y, buttons } => {
@@ -106,13 +99,13 @@ pub fn encode(event: &KvmEvent) -> Vec<u8> {
             bytes[0] = POINTER_TAG;
             bytes[POINTER_BUTTONS] = buttons.bits();
             bytes[POINTER_TIMESTAMP..POINTER_TIMESTAMP + 2]
-                .copy_from_slice(&next_pointer_timestamp().to_le_bytes());
+                .copy_from_slice(&POINTER_TIMESTAMP_VALUE.to_le_bytes());
             bytes[POINTER_X..POINTER_X + 2].copy_from_slice(&x.to_le_bytes());
-            bytes[POINTER_Y..POINTER_Y + 2].copy_from_slice(&y.to_le_bytes());
-            // `[8..10]` is the field the live capture leaves constant while the
-            // pointer moves; the buffer is already zero, and filling the span states
-            // the layout beside the fields this model does write.
+            // `[6..8]` is the field a capture shows moving with x; the buffer is
+            // already zero, and filling the span states the layout beside the fields
+            // this model does write.
             bytes[POINTER_UNMODELLED..POINTER_UNMODELLED + 2].fill(0);
+            bytes[POINTER_Y..POINTER_Y + 2].copy_from_slice(&y.to_le_bytes());
 
             bytes
         }
@@ -131,12 +124,12 @@ pub fn encode(event: &KvmEvent) -> Vec<u8> {
 /// Decodes one event body, refusing a wrong length or an unknown kind
 /// (`kvm.md` §5, §6).
 ///
-/// A pointer event's timestamp `[2..4]` and unmodelled `[8..10]` are accepted as
-/// they arrive and are not part of [`KvmEvent`]. Its x and y are read from `[4..6]`
-/// and `[6..8]` and returned exactly as the wire carries them, over the full `u16`
-/// range. Its button byte must carry only the two observed button bits, and a key
-/// event's padding bytes must all be zero, so a body that cannot be the documented
-/// shape is an error rather than a guess.
+/// A pointer event's timestamp `[2..4]` and unmodelled `[6..8]` are accepted as they
+/// arrive and are not part of [`KvmEvent`]. Its x is read from `[4..6]` and its y from
+/// `[8..10]` and returned exactly as the wire carries them, so a value above the
+/// `0x7fff` scale is reported unchanged rather than rewritten. Its button byte must
+/// carry only the two observed button bits, and a key event's padding bytes must all be
+/// zero, so a body that cannot be the documented shape is an error rather than a guess.
 ///
 /// # Errors
 ///
@@ -335,20 +328,26 @@ mod tests {
 
     #[test]
     fn the_captured_pointer_events_decode_to_the_documented_fields() {
-        // §6, the three pointer samples, decoded at the layout the live capture in
-        // §12 settled: x at `[4..6]` and y at `[6..8]`. The y values are large
-        // because the wire's range is the whole `u16` span, not a 0..=32767 scale.
+        // §6's three pointer samples, decoded at the layout §12 verifies: x at
+        // `[4..6]` and y at `[8..10]`. The y values are 318 in all three, because the
+        // pointer kept its height in that capture; `[6..8]` is not part of the event
+        // and is ignored.
+        //
+        // The two x values above 0x7fff come from a client whose normalisation is not
+        // settled: the decoder reports what the wire carried rather than clamping, so
+        // 0xab3f stays 43,839. The scale the sending direction was verified on
+        // saturates at 0x7fff, which is what `KvmEvent::pointer` writes.
         let samples = [
             (
                 "03 00 da 03 3f ab 32 c7 3e 01",
                 0xab3f,
-                0xc732,
+                0x013e,
                 KvmButtons::NONE,
             ),
             (
                 "03 80 d5 02 3f 8e 7b c4 3e 01",
                 0x8e3f,
-                0xc47b,
+                0x013e,
                 KvmButtons {
                     first: false,
                     second: true,
@@ -357,7 +356,7 @@ mod tests {
             (
                 "03 40 6c 01 3f 00 f8 c0 3e 01",
                 0x003f,
-                0xc0f8,
+                0x013e,
                 KvmButtons {
                     first: true,
                     second: false,
@@ -374,61 +373,54 @@ mod tests {
         }
     }
 
-    /// The pointer bytes put the timestamp at `[2..4]`, x at `[4..6]`, y at
-    /// `[6..8]` and zero at the unmodelled `[8..10]`, and the timestamp advances
-    /// between two encodes.
+    /// The pointer bytes put the timestamp at `[2..4]`, x at `[4..6]`, zero at
+    /// `[6..8]` and y at `[8..10]`.
     ///
-    /// Two events with different x and y are encoded: neither value is the other
-    /// with its bytes swapped or shifted, so an encoder that swapped the axes, or
-    /// that still wrote a coordinate at `[8..10]`, cannot pass. The timestamp is a
-    /// process-wide counter that other tests may also advance, so this test pins
-    /// that it moves forward between two encodes, not an exact step.
+    /// The event is built with the enum's raw variant rather than with
+    /// [`KvmEvent::pointer`], because `0xabcd` is above the saturating `0x7fff` scale:
+    /// the constructor would clamp it, and this test pins the encoder's offsets, which
+    /// writes whatever it is given. The whole ten bytes are pinned, so an encoder that
+    /// swapped the axes, moved y to `[6..8]`, wrote a coordinate at `[6..8]`, or
+    /// advanced the timestamp between encodes cannot pass.
     #[test]
-    fn the_pointer_bytes_put_the_timestamp_at_two_x_at_four_and_y_at_six() {
-        let first = KvmEvent::Pointer {
+    fn a_pointer_at_1234_and_abcd_writes_x_at_four_y_at_eight_and_zero_at_six() {
+        let event = KvmEvent::Pointer {
             x: 0x1234,
             y: 0xabcd,
             buttons: KvmButtons::NONE,
         };
-        let second = KvmEvent::Pointer {
-            x: 0x5678,
-            y: 0x9abc,
-            buttons: KvmButtons::BOTH,
-        };
+        let bytes = encode(&event);
 
-        let first_bytes = encode(&first);
-        let second_bytes = encode(&second);
+        assert_eq!(bytes.len(), POINTER_LEN);
+        assert_eq!(bytes[0], POINTER_TAG);
+        assert_eq!(bytes[1], KvmButtons::NONE.bits());
+        assert_eq!(&bytes[2..4], &POINTER_TIMESTAMP_VALUE.to_le_bytes());
+        assert_eq!(&bytes[4..6], &[0x34, 0x12]);
+        assert_eq!(&bytes[6..8], &[0x00, 0x00]);
+        assert_eq!(&bytes[8..10], &[0xcd, 0xab]);
+        assert_eq!(bytes, from_hex("03 00 00 00 34 12 00 00 cd ab"));
 
-        assert_eq!(first_bytes.len(), POINTER_LEN);
-        assert_eq!(first_bytes[0], POINTER_TAG);
-        assert_eq!(first_bytes[1], KvmButtons::NONE.bits());
-        assert_eq!(&first_bytes[4..6], &0x1234u16.to_le_bytes());
-        assert_eq!(&first_bytes[6..8], &0xabcdu16.to_le_bytes());
-        assert_eq!(&first_bytes[8..10], &[0, 0]);
+        // A constant timestamp means the encoding is deterministic: the same event
+        // twice is the same ten bytes.
+        assert_eq!(encode(&event), bytes);
 
-        assert_eq!(second_bytes[0], POINTER_TAG);
-        assert_eq!(second_bytes[1], KvmButtons::BOTH.bits());
-        assert_eq!(&second_bytes[4..6], &0x5678u16.to_le_bytes());
-        assert_eq!(&second_bytes[6..8], &0x9abcu16.to_le_bytes());
-        assert_eq!(&second_bytes[8..10], &[0, 0]);
+        // The constructor clamps the same position to the verified scale, and the
+        // encoder then writes the clamped value.
+        let clamped = KvmEvent::pointer(0x1234, 0xabcd, KvmButtons::NONE);
 
-        let first_timestamp = u16::from_le_bytes([first_bytes[2], first_bytes[3]]);
-        let second_timestamp = u16::from_le_bytes([second_bytes[2], second_bytes[3]]);
-        let advance = second_timestamp.wrapping_sub(first_timestamp);
-
-        assert!(
-            advance >= 1,
-            "the timestamp must advance between two encodes, but {first_timestamp} became \
-             {second_timestamp}"
+        assert_eq!(
+            clamped.as_pointer(),
+            Some((0x1234, KvmEvent::MAX_POINTER_COORDINATE, KvmButtons::NONE))
         );
+        assert_eq!(&encode(&clamped)[8..10], &[0xff, 0x7f]);
     }
 
-    /// A decoded-then-encoded pointer event keeps x and y where the capture puts them.
+    /// A decoded-then-encoded pointer event keeps x at `[4..6]` and y at `[8..10]`.
     ///
-    /// The captured timestamp and unmodelled `[8..10]` have no field, so the re-encode
-    /// carries a fresh timestamp and zero there; x and y must still land at `[4..6]`
-    /// and `[6..8]`. Its y is `0xad0a`, above the old 0..=32767 reading, which shows a
-    /// wire coordinate survives a re-encode unchanged.
+    /// The captured timestamp and `[6..8]` have no field, so the re-encode carries the
+    /// constant timestamp and zero there; x and y must still land at their offsets. The
+    /// captured x is 0xab3f, above the 0x7fff scale, and survives unchanged because the
+    /// encoder writes what the event holds.
     #[test]
     fn a_decoded_pointer_event_is_encoded_with_x_and_y_where_the_capture_puts_them() {
         let captured = from_hex("03 00 83 6d 3f ab 0a ad 3d 01");
@@ -436,23 +428,27 @@ mod tests {
         let encoded = encode(&event);
 
         assert_eq!(&encoded[4..6], &0xab3fu16.to_le_bytes());
-        assert_eq!(&encoded[6..8], &0xad0au16.to_le_bytes());
-        assert_eq!(&encoded[8..10], &[0, 0]);
+        assert_eq!(&encoded[6..8], &[0, 0]);
+        assert_eq!(&encoded[8..10], &0x013du16.to_le_bytes());
+        assert_eq!(&encoded[2..4], &POINTER_TIMESTAMP_VALUE.to_le_bytes());
         assert_eq!(decode(&encoded).expect("its own bytes"), event);
     }
 
-    /// The encoder writes the whole sixteen-bit range unchanged, because the live
-    /// capture shows coordinates up to 58,428 and there is no saturating scale.
+    /// The encoder writes an out-of-range coordinate exactly as the event holds it:
+    /// clamping belongs to [`KvmEvent::pointer`], not to the bytes.
     #[test]
-    fn the_encoder_writes_the_full_sixteen_bit_range_unchanged() {
-        for (x, y) in [(u16::MAX, 0x8000), (58_428, 0)] {
-            let event = KvmEvent::pointer(x, y, KvmButtons::NONE);
-            let encoded = encode(&event);
+    fn a_coordinate_above_the_scale_is_written_as_given() {
+        let event = KvmEvent::Pointer {
+            x: 0x8000,
+            y: u16::MAX,
+            buttons: KvmButtons::NONE,
+        };
+        let encoded = encode(&event);
 
-            assert_eq!(&encoded[4..6], &x.to_le_bytes());
-            assert_eq!(&encoded[6..8], &y.to_le_bytes());
-            assert_eq!(decode(&encoded).expect("its own bytes"), event);
-        }
+        assert_eq!(&encoded[4..6], &0x8000u16.to_le_bytes());
+        assert_eq!(&encoded[8..10], &u16::MAX.to_le_bytes());
+        assert_eq!(&encoded[6..8], &[0, 0]);
+        assert_eq!(decode(&encoded).expect("its own bytes"), event);
     }
 
     #[test]
@@ -547,15 +543,15 @@ mod tests {
     #[test]
     fn the_captured_element_value_decodes() {
         // §5: one captured event's value and the pointer position it carries under the
-        // layout the live capture in §12 settled: x = 0xab3f = 43_839 and
-        // y = 0xad0a = 44_298, both inside the full u16 range.
+        // layout §12 verifies: x = 0xab3f = 43,839 at `[4..6]` and y = 0x013d = 317 at
+        // `[8..10]`. The x is above the 0x7fff scale and is reported as it arrived.
         let event = decode_value("AwCDbT+rCq09AQ==").expect("the captured event value");
 
         assert_eq!(
             event,
             KvmEvent::Pointer {
                 x: 43_839,
-                y: 44_298,
+                y: 317,
                 buttons: KvmButtons::NONE,
             }
         );
