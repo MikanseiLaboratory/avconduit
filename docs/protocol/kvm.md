@@ -1,19 +1,22 @@
 # Remote input (keyboard, pointer)
 
-Status: **implemented from a two-machine capture, and verified in both directions
-against a real peer.** The capability and the two event kinds are implemented. A source
+Status: **implemented from captures, and verified against a real peer in the receiving
+direction.** The capability and the two event kinds are implemented. A source
 advertises only the capability and sends **no** source-to-receiver endpoint element; a
 real source with input enabled was observed doing exactly that, and a real client
 engaged input against this implementation while the element was suppressed. An event is
 one kind-3 text document on the control connection the session already has, carrying a
 base64 value that decodes to a ten-byte pointer event or a nine-byte key event (§5, §6).
-Sending in the other direction moved a real pointer, and replaying a captured event while
-changing one field at a time settled the pointer layout: x at `[4..6]`, y at `[8..10]`,
-both little-endian, on a scale of `0..=0x7fff` that saturates above it (§8). The separate
-input connection §5 observed on `control + 2` is recorded but not dialled: what is
-implemented here keeps every event on the control connection. What is still open — the
-pointer event's `[2..4]` and `[6..8]` fields, keys outside ASCII, a wheel, touch and
-clipboard — is listed in §2.
+The sending direction's pointer layout was corrected from a live capture of a real client
+(§12): `[2..4]` is a timestamp, x is at `[4..6]`, y is at `[6..8]`, both little-endian
+over the full `0..=65535` range, and `[8..10]` is unmodelled. That capture supersedes the
+earlier field-isolation readings in §8 and §10, which §11 withdraws. **Whether a pointer
+event this library composes moves a real pointer is still unverified**: the session
+accepts the frame, but no run has shown the composed position landing where it names.
+The separate input connection §5 observed on `control + 2` is recorded but not dialled:
+what is implemented here keeps every event on the control connection. What is still open
+— the meaning of `[8..10]`, keys outside ASCII, a wheel, touch and clipboard — is listed
+in §2.
 
 ## 1. What is implemented
 
@@ -115,7 +118,7 @@ to express:
 
 **Implemented from the capture** is the subset §5 and §6 pin down:
 
-- a pointer event with x and y on the wire scale `0..=32767` and the two buttons the
+- a pointer event with x and y over the full sixteen-bit range and the two buttons the
   capture showed;
 - a key event with an ASCII code, held or released;
 - both as one kind-3 text document per event, on the existing control connection.
@@ -153,21 +156,23 @@ what the chapter still cannot say:
   the attribute without a second element. This is also what a real client does: its
   events are the value of the element on the control connection, one kind-3 document
   per event.
-- **Coordinates and keys.** x and y are `u16` on the wire scale `0..=32767`: a source
-  maps the value over the picture and saturates above the scale, so `0x7fff` and
-  `0xffff` both name the far edge. `KvmEvent::pointer` clamps a caller's coordinate to
-  `KvmEvent::MAX_POINTER_COORDINATE`; the decoder keeps the raw wire value, which can
-  exceed the scale because captured events do. A key code is the ASCII byte the capture
-  showed; `pressed` is the held/released state.
+- **Coordinates and keys.** x and y are `u16` coordinates carried little-endian at
+  `[4..6]` and `[6..8]`. The live capture in §12 shows the full `0..=65535` range (an x of
+  58,428 appears), so there is no narrower scale and nothing saturates.
+  `KvmEvent::pointer` and the decoder both keep every `u16` unchanged. A key code is the
+  ASCII byte the capture showed; `pressed` is the held/released state.
 
 **Still open, and deliberately absent from the model.**
 
-1. **Pointer fields `[2..4]` and `[6..8]`.** They are accepted as they arrive and
-   ignored on decode; an event encodes them as zero, so a captured pointer event is not
-   byte-for-byte re-encodable. Both were once read as coordinates — `[2..4]` as x and
-   `[6..8]` as y — because they move from event to event. §8's field-isolation run
-   showed the source reads x from `[4..6]` and y from `[8..10]`, and that changing
-   `[6..8]` leaves the pointer at the centre.
+1. **The pointer's `[8..10]` field.** It is constant while the pointer moves in the live
+   capture (§12), so it is not a coordinate; it may be a wheel or something else. The
+   decoder accepts it as it arrives and ignores it, and an event encodes it as zero, so a
+   captured pointer event is not byte-for-byte re-encodable. `[2..4]` is no longer open:
+   it increases on every event and is a timestamp of unknown unit (§12). Both pairs were
+   once read as coordinates — `[2..4]` as x and `[6..8]` as y — because they move from
+   event to event; the `[6..8]` pair really is y, while `[2..4]` is the timestamp. §8's
+   field-isolation reading, which put y at `[8..10]`, did not reproduce and is withdrawn
+   in §11.
 2. **Key codes outside ASCII.** Only the one-byte ASCII form was captured; an arrow or
    a modifier may use a longer shape that this library would refuse.
 3. **The third pointer button, the wheel, touch and clipboard.** None was captured, so
@@ -256,34 +261,36 @@ same scrambled text form the control connection uses, and it decodes to:
 **That element is the event, not an address.** One message is one input event. The base64
 decodes to ten bytes, and across 504 captured events the fields line up:
 
-| Byte | Meaning (settled by §8's field-isolation run) |
+| Byte | Meaning (settled by the live capture in §12) |
 |---|---|
 | 0 | `03`, constant across every event |
 | 1 | button state: `00`, `40`, `80`, `c0` seen — bit 6 and bit 7 are two buttons |
-| 2–3 | varies per event; unmodelled and not a coordinate (written as zero when encoding) |
-| 4–5 | pointer x, little-endian, on the wire scale 0–32767 |
-| 6–7 | varies per event; unmodelled and not a coordinate — a changed value left the real pointer at the centre (§8) |
-| 8–9 | pointer y, little-endian, the same scale |
+| 2–3 | timestamp, little-endian; increases on every event, unit unknown |
+| 4–5 | pointer x, little-endian, the full 0–65535 range |
+| 6–7 | pointer y, little-endian, the full 0–65535 range |
+| 8–9 | constant while the pointer moves; unmodelled and written as zero when encoding |
 
 Two sample events, the second with both button bits set:
 
 ```
-03 00 83 6d 3f ab 0a ad 3d 01   x=0xab3f=43839 (saturates)  y=0x013d=317  no button
-03 c0 91 6d 3f ab 0a ad 3d 01   x=0xab3f=43839 (saturates)  y=0x013d=317  both button bits
+03 00 83 6d 3f ab 0a ad 3d 01   ts=0x6d83=28035  x=0xab3f=43839  y=0xad0a=44298  no button
+03 c0 91 6d 3f ab 0a ad 3d 01   ts=0x6d91=28049  x=0xab3f=43839  y=0xad0a=44298  both button bits
 ```
 
-**The captured values exceed the 0–32767 scale.** The x fields here are around 44,000,
-above `0x7fff`, and a real source saturates them at the right edge. That they run above
-the scale is part of what made the earlier field guesses wrong: `[2..4]` and `[6..8]`
-vary from event to event, so they looked like a coordinate pair, while the true x is a
-value the source clamps.
+The two samples have the same position and differ only in the button byte and the
+timestamp, which is what a button press at a stationary pointer looks like. The
+timestamp is not a coordinate: the live capture in §12 shows it advancing by a constant
+step on every event, including events where the position does not change, while `[8..10]`
+stays put. That the earlier readings took `[2..4]` and `[6..8]` for the coordinates is
+why they were wrong; `[6..8]` really is y, and `[2..4]` is the timestamp.
 
 What this settles: where the channel is, that it is the container format rather than a new
 one, that the extension header is a session constant, and that the event is the `u` value
-with a pointer position and button bits. What it does not: the meaning of bytes 2–3 and
-6–7, the exact key encoding (no key events were captured), and what the three `u` values
-sent at session start (before any input) mean — they have the same shape and were most
-likely the session's opening messages rather than events.
+with a timestamp, a pointer position and button bits. What it does not: the meaning of
+bytes 8–9, the timestamp's unit, the exact key encoding (no key events were captured in
+this session), and what the three `u` values sent at session start (before any input)
+mean — they have the same shape and were most likely the session's opening messages
+rather than events.
 
 ## 6. The two event kinds, with keys observed
 
@@ -292,30 +299,30 @@ A second capture, this time with typing, settles the rest.
 **Pointer, ten bytes, first byte `03`:**
 
 ```
-03 00 da 03 3f ab 32 c7 3e 01   x=0xab3f=43839 (saturates)  y=0x013e=318
-03 80 d5 02 3f 8e 7b c4 3e 01   x=0x8e3f=36415 (saturates)  y=0x013e=318
-03 40 6c 01 3f 00 f8 c0 3e 01   x=0x003f=63                 y=0x013e=318
+03 00 da 03 3f ab 32 c7 3e 01   ts=0x03da=986  x=0xab3f=43839  y=0xc732=50994
+03 80 d5 02 3f 8e 7b c4 3e 01   ts=0x02d5=725  x=0x8e3f=36415  y=0xc47b=50299
+03 40 6c 01 3f 00 f8 c0 3e 01   ts=0x016c=364  x=0x003f=63     y=0xc0f8=49400
 ```
 
-`[1]` is the button state seen as `00`, `80`, `40` and `c0`; `[4..6]` is the pointer x and
-`[8..10]` is y, both little-endian; `[2..4]` and `[6..8]` move from event to event and are
-not coordinates.
+`[1]` is the button state seen as `00`, `80`, `40` and `c0`; `[2..4]` is the timestamp,
+`[4..6]` is the pointer x and `[6..8]` is y, all little-endian; `[8..10]` is the constant
+`0x013e` in these three samples, the unmodelled field the live capture also leaves
+constant.
 
-**The layout was settled by isolating one field at a time.** A diagnostic path writes a
-captured value to a real source verbatim, so one field can be changed without re-encoding
-the rest. §8 records the run: with the pointer on a 1920×1080 display, `[4..6] = 0x7fff`
-put it on the right edge, `[8..10] = 0x7fff` on the bottom edge, and `[6..8] = 0xffff`
-left it at the centre. So x is at `[4..6]`, y at `[8..10]`, and neither `[2..4]` nor
-`[6..8]` is a coordinate. The full scale is `0x7fff` and the source saturates above it:
-`0xffff` lands at the same edge as `0x7fff`. The x and y beside each sample are the values
-at that layout.
+**The field layout is settled by the live capture in §12, not by §8.** A capture of a
+real client moving its pointer showed `[2..4]` increasing by a constant step on every
+event (a timestamp or sequence), `[4..6]` and `[6..8]` changing as the pointer moved (the
+two coordinates), and `[8..10]` constant (unmodelled). That supersedes the earlier
+field-isolation reading, which put y at `[8..10]`; the run itself did not reproduce and
+§11 withdraws it. The x and y beside each sample above are the values at the corrected
+layout.
 
-**The captured values exceed the 0–32767 scale.** The three x values above are 43,839,
-36,415 and 63: the first two are above `0x7fff` and saturate at the right edge. Earlier
-readings took `[2..4]` for x and `[6..8]` for y, which produced values inside the
-sixteen-bit range that looked like a normalised position; the fields that really are the
-coordinates carry values above the scale. That mismatch is why the earlier guesses were
-wrong.
+**The coordinates use the full sixteen-bit range.** The y values above are 50,994,
+50,299 and 49,400, and the live capture's x reaches 58,428, all well above 32,767. There
+is no evidence of a `0x7fff` ceiling or of saturation, so the range is the whole
+`0..=65535` span. Earlier readings took `[2..4]` for x and `[6..8]` for y, which put the
+coordinate pair on fields where only y really is one; the timestamp at `[2..4]` varies
+with every event and looked like a moving x.
 
 **Keyboard, nine bytes, first byte `0c`:**
 
@@ -333,34 +340,43 @@ release the reference binding's public API warns about. A captured session of or
 typing produced 38 of these, each press followed by its release.
 
 Both kinds travel as the value of the element described in §5, on the channel §5 locates.
-What remains open is the `[2..4]` and `[6..8]` fields of the pointer event and whether a
-key outside ASCII (an arrow, a modifier) uses the same nine-byte shape or a longer one.
+What remains open is the `[8..10]` field of the pointer event, the timestamp's unit, and
+whether a key outside ASCII (an arrow, a modifier) uses the same nine-byte shape or a
+longer one.
 
 **Against this implementation.** A real client sent pointer events to this library's
 source and they arrived on the ordinary control connection, as the `u` values above,
 while the source advertised only `ntk_kvm="true"` and never opened the `control + 2`
 socket §5 observed. The separate connection is therefore a fact about that reference
 pair, not a requirement on a source that advertises the capability this way. In the other
-direction, this library's receiver sent pointer positions to a real source and the source
-moved its pointer; §8's field-isolation run is that direction, and it settled the offsets
-and the scale. A key event in either direction from a real peer is not yet observed.
+direction, the pointer layout this library writes was corrected from a live capture of a
+real client (§12), and the frame is accepted by a real source; **no run has shown an
+event this library composed moving a real pointer**, and §8 and §10 are the withdrawn
+readings that once appeared to. A key event in either direction from a real peer is not
+yet observed.
 
 ## 7. What the earlier sending-side experiment did and did not prove
 
 Before the field layout was known, a repeated test sent `(65535,0)`, `(0,65535)`,
 `(16384,16384)` and `(8000,8000)`, each forty times over a second, and read the pointer
-immediately afterwards. **Every one of them left the pointer at `(0,0)`.** That is exactly
-what the encoding of the time wrote: it put x at `[2..4]` and y at `[6..8]`, while the
-source reads x from `[4..6]` and y from `[8..10]`, so both fields the source read were the
-zero padding the encoder wrote. The pointer went to the top-left whatever position was
-requested.
+immediately afterwards. **Every one of them left the pointer at `(0,0)`.** That is
+explained by what the encoding of the time wrote: it put x at `[2..4]` and y at `[6..8]`,
+and left `[4..6]` and `[8..10]` zero. The capture now shows `[2..4]` is the timestamp and
+x is at `[4..6]`, so the real x was always the zero padding; y happened to sit in the
+right pair, so either it was not applied or the run did not honour the event at all. The
+pointer went to the top-left whatever position was requested.
 
 An earlier single run had been read as one axis working and the other not, but a value
 that is never applied and a value that is applied as zero look the same from the outside.
-Only the replay of §8, which changes one field of a captured event at a time, could
-separate the frame from its fields and show which bytes the source reads.
+Only a replay that changes one field of a captured event at a time could separate the
+frame from its fields; §8 records the attempt and §11 records why its reading did not
+stand.
 
-## 8. Isolating one field at a time, which settled the pointer layout
+## 8. Isolating one field at a time (withdrawn)
+
+**This section records a run whose reading was withdrawn in §11.** The live capture in
+§12 supersedes it: x is at `[4..6]`, y at `[6..8]`, `[2..4]` is a timestamp, and the
+coordinates use the full sixteen-bit range.
 
 A diagnostic send (the value is written to the `u` attribute verbatim, not re-encoded) lets
 a captured pointer event be replayed with one field changed at a time. Replaying the same
@@ -383,35 +399,32 @@ changing only the named span each time:
 The number held at 91 or 1781 is the axis that was not being changed: it is the value the
 untouched field already carried.
 
-What this proves:
+The run was read at the time as showing that the frame is accepted, that x is at `[4..6]`,
+that y is at `[8..10]`, that the scale is `0x7fff` and saturates, that `[6..8]` is not a
+coordinate, and that `[2..4]` is unmodelled. **That reading does not stand.** §11's
+six-point rerun found no value moving the pointer, so the positions above were the
+operator's pointer rather than this library's values; and §12's live capture puts y at
+`[6..8]` over a full sixteen-bit range, with `[2..4]` the timestamp and `[8..10]` the
+constant field. What survives from this run is only that the frame, its kind, its zero
+extension header and its document shape were accepted by the session.
 
-- **the frame is accepted**: the extension header this library writes as zero, the message
-  kind and the document shape all pass, because a replayed value moves the real pointer;
-- **x is at `[4..6]`**: `0x0000` lands on the left edge and `0x7fff` on the right edge;
-- **y is at `[8..10]`**: `0x0000` lands on the top edge and `0x7fff` on the bottom edge;
-- **the scale is `0x7fff` per axis and saturates**: `0xffff` lands exactly where `0x7fff`
-  does, on both axes. A `0..=65535` scale would have put `0x7fff` at the midpoint;
-- **`[6..8]` is not a coordinate**: `0xffff` there leaves the pointer at the centre;
-- **`[2..4]` is not a coordinate**: neither axis needed it, and what it carries is still
-  unmodelled.
+The same captured values decode under the corrected layout as:
 
-The same captured values decode under the settled layout as:
+| captured value | timestamp `[2..4]` | x = `[4..6]` | y = `[6..8]` |
+|---|---|---|---|
+| `AwCDbT+rCq09AQ==` | `0x6d83` = 28035 | `0xab3f` = 43839 | `0xad0a` = 44298 |
+| `A4DVAj+Oe8Q+AQ==` | `0x02d5` = 725 | `0x8e3f` = 36415 | `0xc47b` = 50299 |
+| `A0BsAT8A+MA+AQ==` | `0x016c` = 364 | `0x003f` = 63 | `0xc0f8` = 49400 |
 
-| captured value | x = `[4..6]` | y = `[8..10]` |
-|---|---|---|
-| `AwCDbT+rCq09AQ==` | `0xab3f` = 43839 (above the scale) | `0x013d` = 317 |
-| `A4Bdbj+OI4k9AQ==` | `0x8e3f` = 36415 (above the scale) | `0x013d` = 317 |
-| `A0C0bj8AgHg9AQ==` | `0x003f` = 63 | `0x013d` = 317 |
-
-Those x values are why the earlier guesses were wrong: they run above `0x7fff`, so under
-the source's scale they saturate, and a reading that assumed a `0..=65535` scale would
-take them for mid-picture positions. The scale is `0..=32767` and saturates, so 43,839 and
-65,535 name the same right edge.
+The y values are the reason the earlier `0x7fff` reading was wrong: they run well above
+32,767, so a scale that saturated there would have put every one of them at the bottom
+edge. The wire has no such ceiling; the range is the whole `0..=65535` span.
 
 The diagnostic is `session::Receiver::send_kvm_raw`, hidden from the documentation and
 marked diagnostic-only; it is not supported API and carries no compatibility promise.
-`Receiver::send_kvm` writes the same document through the same path with the layout above,
-and the encoder is pinned to that layout by `wire::kvm::tests::the_pointer_bytes_put_x_at_four_and_y_at_eight`.
+`Receiver::send_kvm` writes the same document through the same path with the layout §12
+describes, and the encoder is pinned to that layout by
+`wire::kvm::tests::the_pointer_bytes_put_the_timestamp_at_two_x_at_four_and_y_at_six`.
 
 ## 9. The field isolation did not reproduce, and what that means
 
@@ -433,33 +446,39 @@ operator was driving the far end.
 
 So the honest state of the sending direction is: **the frame, its kind, its zero extension
 header and its document shape are accepted** — that is established — and **no experiment here
-shows an event this library composed moving a real pointer to the place it names**. The axis
-positions in §8 are the best reading of a single run and should be treated as unconfirmed
-until the run is repeated with the session held in the same state.
+shows an event this library composed moving a real pointer to the place it names**. The
+layout itself is settled independently by the live capture in §12; what remains unconfirmed
+is whether a composed event is applied at all.
 
-## 10. With a session held, the values are applied
+## 10. With a session held, the values appeared to be applied (withdrawn)
+
+**§11 withdraws this section.** The table is kept as the observation that prompted it, with
+the field labels under the layout §12 settles: `[4..6]` is x and `[8..10]` is the unmodelled
+field.
 
 The earlier run that parked the pointer at the centre was made while no session held control.
-Repeating it while a receiver held a session on the source gave different results, and they
-are the first evidence that a value this library composes reaches the pointer:
+Repeating it while a receiver held a session on the source gave different results, which
+were read as the first evidence that a value this library composes reaches the pointer:
 
 | sent | pointer landed at |
 |---|---|
 | the captured event, unchanged | (3839, 1079) |
-| the captured event with `[4..6] = 0x7fff` | (3839, 1079) |
-| the captured event with `[8..10] = 0x7fff` | (3000, 1079) |
+| the captured event with `[4..6] = 0x7fff` (x) | (3839, 1079) |
+| the captured event with `[8..10] = 0x7fff` (unmodelled) | (3000, 1079) |
 
 The desktop here is 3840×1080, so the pointer reached the far corner of the whole desktop
 rather than of one display. Changing `[8..10]` moved the pointer horizontally while changing
-`[4..6]` did not: that suggests the axes are the other way round from §8, or one of them is
-inverted, and neither reading is settled by a single run.
+`[4..6]` did not, which the run read as the axes being the other way round from §8. Under
+§12's layout that reading is backwards: `[4..6]` is x, and `[8..10]` is the constant
+unmodelled field, so a change there should not be a position at all.
 
-What is settled: **the values are applied while the session holds control**, so the earlier
-all-centre results were a session-state effect, not a rejection. What is not: the exact axis
-order, the inversion, and the scale against a multi-display desktop. Repeating this table with
-the session held is what would settle them.
+What the run claimed was that the values are applied while the session holds control, so the
+earlier all-centre results were a session-state effect. §11's six-point repeat contradicted
+it. Under the corrected layout the captured event this run replayed decodes to x = 43,839,
+y = 44,298 and a timestamp of 28,035, but the positions in the table are not attributable to
+those values.
 
-## 11. The six-point run, and why §10 cannot stand
+## 11. The six-point run, and why §8 and §10 cannot stand
 
 Repeating §10 with the session held, and moving one pair at a time through three values
 while the other stayed at 0x4000, gave the **same position for all six**:
@@ -480,8 +499,60 @@ field-isolation run in §8 — were the operator's pointer, not this library's v
 What that leaves standing is only this: the frame, its kind, its zero extension header and
 its document shape are accepted by the session, because a replayed event did not end the
 session or draw an error. **No experiment has shown a value this library composed moving a
-real pointer.** The unmodelled pairs and the counter are the remaining suspects: an event
+real pointer.** The unmodelled field and the counter are the remaining suspects: an event
 that carries a sequence or a value derived from its own fields would be dropped silently,
-which is exactly what this looks like.
+which is exactly what this looks like. The live capture in §12 identifies the counter as the
+timestamp at `[2..4]`; it does not show whether a composed event is honoured.
 
-Treat §8 and §10 as withdrawn. The honest state of the sending direction is unverified.
+Treat §8 and §10 as withdrawn. The honest state of the sending direction is unverified: its
+layout is now known from a real client, but no run has moved a real pointer with an event
+this library composed.
+
+## 12. The live capture that settles the pointer layout
+
+A capture of a real client moving its pointer produced the consecutive pointer events below.
+Each is ten bytes with first byte `03`; the values are the little-endian `u16` at the named
+offsets. The event numbers are the capture's own, so the gaps are events not reproduced here.
+
+| event | `[2..4]` | `[4..6]` | `[6..8]` | `[8..10]` |
+|---|---|---|---|---|
+| 1 | 7184 | 14652 | 9102 | 316 |
+| 2 | 8240 | 14652 | 9102 | 316 |
+| 3 | 9296 | 14652 | 9102 | 316 |
+| 4 | 10352 | 36412 | 10979 | 316 |
+| 5 | 11408 | 36412 | 10979 | 316 |
+| 6 | 12464 | 36412 | 10979 | 316 |
+| 7 | 13520 | 36412 | 10979 | 316 |
+| 8 | 14576 | 58428 | 12856 | 316 |
+| 13 | 19648 | 60 | 14592 | 316 |
+| 15 | 20608 | 21820 | 16469 | 316 |
+
+The reading:
+
+- **`[2..4]` is a timestamp or sequence.** It increases on every event, including runs of
+  events where the position does not change, and its step is roughly constant. Its unit is
+  not known: a constant step is not a rate, so this chapter does not call it milliseconds or
+  microseconds.
+- **`[4..6]` is x and `[6..8]` is y.** Both change in steps as the pointer moves, and they
+  stay put on the runs of events where `[2..4]` alone advances.
+- **`[8..10]` is unmodelled.** It is constant at 316 in this capture, so it is not a
+  coordinate; a wheel is one possibility and nothing here identifies it.
+- **The coordinates use the full `0..=65535` range.** `[4..6]` reaches 58,428, well above
+  32,767, and no value saturates or wraps, so there is no `0x7fff` scale.
+
+**This supersedes the earlier readings.** §8's field-isolation run put y at `[8..10]` and a
+`0x7fff` saturating scale, and §10 read changes at `[8..10]` as horizontal movement. Both
+were withdrawn in §11 when they did not reproduce, and this capture replaces their layout:
+`[2..4]` timestamp, `[4..6]` x, `[6..8]` y, `[8..10]` unmodelled, all over the full
+sixteen-bit range.
+
+The library writes this layout. Because the core has no clock, the timestamp is a
+process-wide counter advanced once per encoded pointer event; it is a `u16` on the wire and
+wraps, and its unit is unknown. The decoder reads x from `[4..6]` and y from `[6..8]` and
+ignores the timestamp and `[8..10]`; the encoder writes a fresh timestamp and zero at
+`[8..10]`, so a captured event is not byte-for-byte re-encodable.
+
+**What this capture does not settle is whether the event moves a pointer.** It observes the
+client's bytes, not this library's sending. The frame this library writes is accepted by a
+real source (§9), but no run has shown a composed event moving a real pointer to the place
+it names, and this chapter does not claim one.
