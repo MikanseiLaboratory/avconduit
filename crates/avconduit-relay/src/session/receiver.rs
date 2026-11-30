@@ -346,6 +346,28 @@ impl Receiver {
         lock(&self.shared.peer).name.clone()
     }
 
+    /// Sends one remote-input value exactly as given, without re-encoding it.
+    ///
+    /// Diagnostic only: the value is the base64 text that goes in the element, so a
+    /// captured event can be replayed byte for byte. Not part of the supported API and
+    /// not covered by any compatibility promise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Disconnected`] when the session is gone.
+    pub fn send_kvm_raw(&self, value: &str) -> Result<(), ConduitError> {
+        let document = format!(
+            "<{kvm} {u}=\"{value}\"/>",
+            kvm = crate::wire::names::KVM,
+            u = crate::wire::names::KVM_RECEIVER
+        );
+
+        let mut writer = lock(&self.shared.writer);
+        let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
+
+        connection.write_text(Kind::Metadata, &document)
+    }
+
     /// The most recent tally echo: `(on_program, on_preview)`.
     pub fn tally(&self) -> (bool, bool) {
         let peer = lock(&self.shared.peer);

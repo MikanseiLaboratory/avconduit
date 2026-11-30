@@ -347,3 +347,32 @@ sends without saying so.
 So the state of the sending direction is honest and limited: the write is accepted by the
 session, the session stays up, and no error comes back — but **no experiment here has shown
 a real pointer follow a value this library sent**. The chapter's §2 list keeps that open.
+
+## 8. Replaying captured events, which separates the frame from its fields
+
+A diagnostic send (the value is written verbatim, not re-encoded) was used to replay three
+captured pointer events at a real source. The pointer moved each time and stayed where it
+landed, so these results are the source's answer, not the operator's hand:
+
+| captured value | `[2..4]` | `[6..8]` | pointer landed at |
+|---|---|---|---|
+| `AwCDbT+rCq09AQ==` | 28035 | 44298 | (1781, 91) |
+| `A4Bdbj+OI4k9AQ==` | 28253 | 35107 | (1787, 72) |
+| `A0C0bj8AgHg9AQ==` | 28340 | 30848 | (1790, 65) |
+
+What this proves, and it is the first proof for this direction:
+
+- **the frame is accepted**: the extension header this library writes as zero, the message
+  kind and the document shape all pass, because a replayed value moves the real pointer;
+- **the x field is right**: the pointer moves with `[2..4]` at 1920/65535 per unit, which is
+  exactly how a normalised coordinate scales to the captured display;
+- **the y field is still wrong**: `[6..8]` moves the pointer too, but at a scale of roughly
+  1/517 per unit rather than 1080/65535 (about 1/60.7), so the value in those bytes is not a
+  normalised y in the same units as x, or the pointer is being placed by a different field.
+
+The first attempt with this library's own encoding left the pointer at the top-left for every
+position tried, which is what an unapplied event looks like; this experiment shows the frame
+arrives, so that earlier result says the encoding was producing values the source read as
+zero, not that the channel was closed.
+
+What remains open is one field: which bytes carry the vertical position and in what units.
