@@ -131,3 +131,39 @@ one end and therefore need no packet-level privileges:
 
 Arrangement 2 is the one to reach for first: it observes the client's messages, which is
 the half this library needs to emit.
+
+## 4. Observed on a real wire
+
+A captured session with remote input engaged settles more than the vocabulary did.
+
+The receiving side sends, on the control connection right after its `enabled_streams`:
+
+```
+<ndi_kvm u="A795Bz7bSiA9AQ=="/>
+<ndi_kvm u="AwAiCj8j54E6AQ=="/>
+<ndi_kvm u="A0DoATqzUR49AQ=="/>
+```
+
+Three in one session. Each decodes to **ten bytes**:
+
+```
+03 bf 79 07 3e db 4a 20 3d 01
+03 00 22 0a 3f 23 e7 81 3a 01
+03 40 e8 01 3a b3 51 1e 3d 01
+```
+
+Every sample begins with `03` and ends with `01`. They are **not** a plain address: no
+sample is readable as text, and the key-table XOR that the discovery service uses does not
+turn any of them into text at any of the table's 125 offsets (both were checked). So the
+value is an encoded endpoint or token whose encoding is still unknown.
+
+The source sent **no** `d` element back, in either direction of that connection. That
+changes the picture in §1.2: the source does not hand its endpoint to the receiver here.
+Either it dials the address inside `u`, or the endpoint is implied by something else.
+
+Consequences for this implementation, which currently writes and expects a plain
+`ip:port` in both attributes:
+
+- the attribute values it sends will not be understood by a real peer;
+- so the handshake is **unverified even in the direction it is implemented**;
+- what remains to be learned is the ten-byte encoding, and who dials whom.
