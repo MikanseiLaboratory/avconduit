@@ -273,3 +273,10 @@ itself.
 The rule this page exists to enforce: a claim is either named here with the test that
 proves it, or marked as not verified. A green local run is not evidence on its own — CI
 is what makes it one, and the last green run is the one worth quoting.
+
+- The sending half of remote input against a real peer: writes are accepted and the session
+  stays up, but a real pointer never followed a value this library sent. Sending the far
+  corner and then eight hundred other positions left the pointer at the top-left every time,
+  which is what an event that is parsed as zero, or ignored, looks like. The unmodelled bytes
+  between the coordinates and the counter are the suspects; `protocol/kvm.md` §7 records the
+  experiment and what it does not show.

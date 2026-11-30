@@ -327,3 +327,23 @@ pair, not a requirement on a source that advertises the capability this way. In 
 direction, this library's receiver sent pointer positions to a real source and the source
 moved its pointer; the far-corner run above is that direction, and it is what corrected
 y. A key event in either direction from a real peer is not yet observed.
+
+## 7. What an experiment on the sending side did and did not prove
+
+The pointer layout in §6 was corrected because sending the far corner put the real pointer
+on the right edge but at the top — the x was applied, the second coordinate was read from
+the wrong place. After the correction a repeated test sent `(65535,0)`, `(0,65535)`,
+`(16384,16384)` and `(8000,8000)`, each forty times over a second, and read the pointer
+immediately afterwards. **Every one of them left the pointer at `(0,0)`.** A value that is
+never applied and a value that is applied as zero look the same from the outside, so this
+does not show the events arrive; it shows only that this library's own values do not move a
+real pointer to where they name one.
+
+The two bytes this library writes as zero between the coordinates, and the counter after
+them, are the obvious suspects: a receiver that pairs an event with a counter, or that reads
+the second coordinate from a different pair again, would ignore or clamp what this library
+sends without saying so.
+
+So the state of the sending direction is honest and limited: the write is accepted by the
+session, the session stays up, and no error comes back — but **no experiment here has shown
+a real pointer follow a value this library sent**. The chapter's §2 list keeps that open.
