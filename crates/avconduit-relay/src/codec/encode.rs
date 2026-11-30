@@ -66,6 +66,11 @@
 
 use avconduit_core::ConduitError;
 
+use std::ops::Range;
+
+#[cfg(target_arch = "x86_64")]
+use avconduit_core::SimdCaps;
+
 use super::tables::{
     self, AC_CODES, DC_CHROMA_CODES, DC_LUMA_CODES, EOB_CODE, ESC_CODE, INTRA_QUANT, ZIGZAG,
 };
@@ -114,6 +119,18 @@ const SKIP_RUN_GROUP: &str = "00000";
 /// How many macroblocks one `00000` group of §5.1 stands for.
 const SKIP_RUN_GROUP_RUN: u32 = 31;
 
+/// The fewest macroblock rows worth splitting a picture over threads for.
+///
+/// The same floor the decoder uses ([`super::decode`]): below it the thread hand-off
+/// costs more than the rows it shares.
+const PARALLEL_MINIMUM_ROWS: u32 = 8;
+
+/// The fewest pixels worth splitting a picture over threads for, as the decoder has it.
+const PARALLEL_MINIMUM_PIXELS: u64 = 256 * 256;
+
+/// The most bands one picture is encoded in, however many cores there are.
+const MAXIMUM_BANDS: u32 = 16;
+
 /// The macroblock mode bit this encoder writes: `1`, every colour block FULL (§5.7).
 const MODE_BIT: bool = tables::MODE_ALL_FULL == 1;
 
@@ -158,7 +175,6 @@ pub fn encode(picture: &Picture, quality: u8) -> Result<Vec<u8>, ConduitError> {
         "FourCC is not one of the five intra layouts (§2.2)",
     ))?;
 
-    let mut encoder = RowEncoder::new(picture, quality)?;
     let rows = picture.height.div_ceil(MACROBLOCK);
 
     let mut payload = vec![0u8; WRAPPER_LEN];
@@ -172,24 +188,131 @@ pub fn encode(picture: &Picture, quality: u8) -> Result<Vec<u8>, ConduitError> {
     payload[6] = 0;
     payload[7] = 0;
 
-    for row in 0..rows {
-        let data = encoder.encode_row(row)?;
-        let size = CHUNK_SIZE_LEN + data.len();
+    let bands = row_bands(rows, parallel_band_count(picture.width, picture.height));
 
-        if size > CHUNK_SIZE_MAX {
-            return Err(ConduitError::Invalid(
-                "row chunk is larger than the 24-bit size field (§3.5)",
-            ));
+    for body in encode_bands(picture, quality, &bands)? {
+        for data in body {
+            let size = CHUNK_SIZE_LEN + data.len();
+            let bytes = (size as u32).to_le_bytes();
+
+            payload.extend_from_slice(&bytes[..CHUNK_SIZE_LEN]);
+            payload.extend_from_slice(&data);
         }
-
-        let bytes = (size as u32).to_le_bytes();
-        payload.extend_from_slice(&bytes[..CHUNK_SIZE_LEN]);
-        payload.extend_from_slice(&data);
     }
 
     payload.extend_from_slice(&TRAILER);
 
     Ok(payload)
+}
+
+/// Encodes every macroblock row, in bands the caller may run in parallel.
+///
+/// The body of each row is returned with the rows in order, whichever way the bands were
+/// run, because §3.5 puts one row chunk per macroblock row and the payload is their
+/// concatenation. The band boundaries fall on macroblock rows only, and every row of §4.8
+/// starts from the same predictor state ([`PREDICTOR_INITIAL`]), so a band is an
+/// independent unit of work: the bytes cannot depend on where the bands are cut.
+///
+/// # Errors
+///
+/// Returns the first error in row order. A band that fails stops that band only; the
+/// bands before it are still joined first, so the error reported is the one the
+/// sequential encoder would have stopped at.
+fn encode_bands(
+    picture: &Picture,
+    quality: u8,
+    bands: &[Range<u32>],
+) -> Result<Vec<Vec<Vec<u8>>>, ConduitError> {
+    let Some(first) = bands.first() else {
+        return Ok(Vec::new());
+    };
+
+    if bands.len() == 1 {
+        return Ok(vec![encode_band(picture, quality, first)?]);
+    }
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bands.len());
+
+        for band in bands {
+            handles.push(scope.spawn(move || encode_band(picture, quality, band)));
+        }
+
+        let mut bodies = Vec::with_capacity(bands.len());
+        let mut failure = None;
+
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(rows)) => bodies.push(rows),
+                Ok(Err(error)) => failure = failure.or(Some(error)),
+                Err(_) => {
+                    return Err(ConduitError::Invalid("a row encoder thread panicked"));
+                }
+            }
+        }
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(bodies),
+        }
+    })
+}
+
+/// Encodes the macroblock rows of one band, in row order.
+fn encode_band(
+    picture: &Picture,
+    quality: u8,
+    band: &Range<u32>,
+) -> Result<Vec<Vec<u8>>, ConduitError> {
+    let mut encoder = RowEncoder::new(picture, quality)?;
+    let mut rows = Vec::with_capacity((band.end - band.start) as usize);
+
+    for row in band.clone() {
+        rows.push(encoder.encode_row(row)?);
+    }
+
+    Ok(rows)
+}
+
+/// The number of bands one picture is encoded in.
+///
+/// A small picture stays on the calling thread, because the hand-off would cost more than
+/// the rows it shares. A large one is split as wide as the process may run in parallel,
+/// no wider than [`MAXIMUM_BANDS`] and no wider than the rows it has. The thresholds are
+/// the decoder's ([`super::decode`] splits a payload up the same way), so a picture is
+/// never divided more finely than the picture on the other side of the wire.
+fn parallel_band_count(width: u32, height: u32) -> u32 {
+    let rows = height.div_ceil(MACROBLOCK);
+
+    if rows < PARALLEL_MINIMUM_ROWS
+        || u64::from(width) * u64::from(height) < PARALLEL_MINIMUM_PIXELS
+    {
+        return 1;
+    }
+
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+    u32::try_from(available)
+        .map_or(MAXIMUM_BANDS, |count| count.min(MAXIMUM_BANDS))
+        .min(rows)
+}
+
+/// Splits `rows` macroblock rows into `count` contiguous bands, as evenly as possible.
+fn row_bands(rows: u32, count: u32) -> Vec<Range<u32>> {
+    let count = count.min(rows).max(1);
+    let base = rows / count;
+    let extra = rows % count;
+    let mut bands = Vec::with_capacity(count as usize);
+    let mut first = 0;
+
+    for index in 0..count {
+        let size = base + u32::from(index < extra);
+
+        bands.push(first..first + size);
+        first += size;
+    }
+
+    bands
 }
 
 /// Converts 8-bit RGBA pixels into the planes one layout needs.
@@ -263,13 +386,14 @@ pub fn picture_from_rgba(
         }
     });
 
-    fill_luma(&mut planes[0], width, height, rgba);
-    fill_chroma(&mut planes[1], sampling, width, height, rgba, true);
-    fill_chroma(&mut planes[2], sampling, width, height, rgba, false);
-
-    if dims[3].0 != 0 {
-        fill_alpha(&mut planes[3], width, height, rgba);
-    }
+    fill_planes(
+        &mut planes,
+        width,
+        height,
+        rgba,
+        sampling,
+        parallel_band_count(width, height),
+    );
 
     Ok(Picture {
         width,
@@ -418,6 +542,27 @@ impl<'a> PlaneSource<'a> {
 
         let mut samples = [0u8; 64];
 
+        // A block wholly inside the visible area needs no replication, and the
+        // constructor has already checked that the visible area of the plane is in the
+        // buffer: eight whole rows can be copied instead of clamping every sample. The
+        // copy is still fallible, because index arithmetic that can wrap must not.
+        if x + BLOCK <= width && y + BLOCK <= height {
+            for (line, target) in samples.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let start = (y as usize + line).wrapping_mul(source.stride) + x as usize;
+                let row =
+                    source
+                        .data
+                        .get(start..start + BLOCK as usize)
+                        .ok_or(ConduitError::Invalid(
+                            "plane is shorter than the geometry its layout declares (§2.5)",
+                        ))?;
+
+                target.copy_from_slice(row);
+            }
+
+            return Ok(samples);
+        }
+
         for line in 0..BLOCK {
             let row = (y + line).min(height - 1) as usize;
 
@@ -444,8 +589,8 @@ struct RowEncoder<'a> {
     /// The layout, which fixes the block order and chroma macroblock size (§4.1).
     layout: Layout,
 
-    /// The quality `Q` in 1..=99, which fixes the AC quantiser (§4.3).
-    quality: u8,
+    /// The quantisation constants `Q` implies, shared by every block of the picture.
+    plan: QuantPlan,
 
     /// Macroblocks per row, `ceil(width / 16)` (§4.1).
     columns: u32,
@@ -471,7 +616,7 @@ impl<'a> RowEncoder<'a> {
         Ok(Self {
             planes: PlaneSource::new(picture)?,
             layout: picture.layout,
-            quality,
+            plan: QuantPlan::new(quality),
             columns: picture.width.div_ceil(MACROBLOCK),
             chroma_mb,
             predictors: [PREDICTOR_INITIAL; 4],
@@ -482,7 +627,9 @@ impl<'a> RowEncoder<'a> {
     ///
     /// # Errors
     ///
-    /// Returns the errors block encoding and plane reading report.
+    /// Returns the errors block encoding and plane reading report, and
+    /// [`ConduitError::Invalid`] when the row's bits do not fit the chunk's 24-bit size
+    /// field (§3.5).
     fn encode_row(&mut self, row: u32) -> Result<Vec<u8>, ConduitError> {
         let mut writer = BitWriter::new();
 
@@ -513,7 +660,15 @@ impl<'a> RowEncoder<'a> {
             }
         }
 
-        Ok(writer.finish())
+        let data = writer.finish();
+
+        if CHUNK_SIZE_LEN + data.len() > CHUNK_SIZE_MAX {
+            return Err(ConduitError::Invalid(
+                "row chunk is larger than the 24-bit size field (§3.5)",
+            ));
+        }
+
+        Ok(data)
     }
 
     /// Encodes one FULL block: its DC difference and its AC symbols up to end-of-block
@@ -528,7 +683,7 @@ impl<'a> RowEncoder<'a> {
         let (x, y) = self.origin(spec, row, column);
         let plane = usize::from(spec.plane);
         let samples = self.planes.block(plane, x, y)?;
-        let quantised = quantise(&samples, self.quality);
+        let quantised = quantise(&samples, &self.plan);
 
         // §4.5: `pred = (pred − diff) as i16`, so the difference the decoder must read is
         // the old predictor minus the level this block wants.
@@ -638,45 +793,202 @@ struct Quantised {
     levels: [i32; 64],
 }
 
+/// The per-payload quantisation constants of §4.3.
+///
+/// The quality fixes the AC multiplier `M[k] = INTRA_QUANT[k]·(100 − Q)` of every raster
+/// position, and with it the divisor of §4.3 and the widest level the 16-bit dequantiser
+/// can take. Both are integer divisions of a constant, so they are evaluated once per
+/// payload instead of once per coefficient: a block would otherwise divide 63 times.
+struct QuantPlan {
+    /// `M[k]` as the divisor of §4.3, indexed by raster position.
+    divisors: [f64; 64],
+
+    /// The largest `|level|` position `k` may take (§4.3).
+    limits: [i32; 64],
+}
+
+impl QuantPlan {
+    /// The constants one quality implies. `Q` is in 1..=99, so `100 − Q` is at least 1.
+    fn new(quality: u8) -> Self {
+        let scale = i32::from(100 - quality);
+        let multipliers: [i32; 64] = std::array::from_fn(|k| i32::from(INTRA_QUANT[k]) * scale);
+
+        Self {
+            divisors: multipliers.map(f64::from),
+            limits: multipliers.map(|multiplier| (32767 / multiplier).min(MAX_LEVEL)),
+        }
+    }
+}
+
 /// Transforms, quantises and clamps one block (§4.2, §4.3).
-fn quantise(samples: &[u8; 64], quality: u8) -> Quantised {
+fn quantise(samples: &[u8; 64], plan: &QuantPlan) -> Quantised {
+    #[cfg(target_arch = "x86_64")]
+    if SimdCaps::detect().avx2 {
+        // SAFETY: the block is a full 8 × 8 sample array and `plan` holds the 64 divisors
+        // and limits the kernel reads, which the CPU reports AVX2 for.
+        return unsafe { quantise_avx2(samples, plan) };
+    }
+
+    quantise_scalar(samples, plan)
+}
+
+/// Transforms, quantises and clamps one block, one coefficient at a time.
+///
+/// This is the definition the AVX2 path is tested against.
+fn quantise_scalar(samples: &[u8; 64], plan: &QuantPlan) -> Quantised {
     let coefficients = forward_dct(samples);
 
-    // §4.3: the AC multiplier is `M[k] = INTRA_QUANT[k]·(100 − Q)`; `s = 100 − Q` is at
-    // least 1 because Q is at most 99.
-    let scale = i32::from(100 - quality);
     let mut levels = [0i32; 64];
     let mut has_ac = false;
 
-    for ((level, &coefficient), &quant) in levels[1..]
+    for ((level, &coefficient), position) in levels[1..]
         .iter_mut()
         .zip(coefficients[1..].iter())
-        .zip(INTRA_QUANT[1..].iter())
+        .zip(1..64)
     {
-        *level = quantise_level(coefficient, i32::from(quant) * scale);
+        *level = quantise_level(coefficient, plan.divisors[position], plan.limits[position]);
         has_ac |= *level != 0;
     }
 
-    let dc = if has_ac {
+    let dc = quantise_dc(coefficients[0], has_ac);
+
+    Quantised { dc, levels }
+}
+
+/// The DC level of one block, from its transform's `F[0]` and whether it has AC (§4.3).
+fn quantise_dc(coefficient: f64, has_ac: bool) -> i32 {
+    if has_ac {
         // §4.3: the DC level is `round(F[0])`, clamped to 0..2047.
-        round_half_away(coefficients[0]).clamp(0, MAX_LEVEL)
+        round_half_away(coefficient).clamp(0, MAX_LEVEL)
     } else {
         // §4.3: a block without AC is filled with `D >> 3`, so `D` must be a multiple of
         // eight for the fill of §6.3 to reproduce the block's mean exactly.
-        (round_half_away(coefficients[0] / 8.0) * 8).clamp(0, MAX_LEVEL)
-    };
+        (round_half_away(coefficient / 8.0) * 8).clamp(0, MAX_LEVEL)
+    }
+}
+
+/// Transforms, quantises and clamps one block four coefficients at a time with AVX2.
+///
+/// Both passes of the transform keep the accumulation order of [`forward_dct`]: the row
+/// pass sums over `x` in order into one lane per frequency `u`, and the column pass sums
+/// over `y` in order into one lane per frequency `u`. The quantisation of §4.3 keeps the
+/// scalar expression — `F·16 / M`, rounded half away from zero, clamped to the widest
+/// level `M` allows — evaluated four positions at a time. Every operation is the double
+/// precision and integer operation the scalar path performs, so the levels match bit for
+/// bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn quantise_avx2(samples: &[u8; 64], plan: &QuantPlan) -> Quantised {
+    use core::arch::x86_64::*;
+
+    let basis = super::basis::table();
+
+    // The two halves of each column of `B`: `lower[x]` holds `B[0][x]..B[3][x]` and
+    // `upper[x]` holds `B[4][x]..B[7][x]`, so a lane is one frequency `u`.
+    let lower: [__m256d; 8] =
+        std::array::from_fn(|x| _mm256_set_pd(basis[3][x], basis[2][x], basis[1][x], basis[0][x]));
+    let upper: [__m256d; 8] =
+        std::array::from_fn(|x| _mm256_set_pd(basis[7][x], basis[6][x], basis[5][x], basis[4][x]));
+
+    // Rows first: `intermediate[y][u]`, summed over `x` in order.
+    let mut intermediate = [[0.0f64; 8]; 8];
+
+    for y in 0..8 {
+        let line: [f64; 8] = std::array::from_fn(|x| f64::from(samples[y * 8 + x]));
+        let mut low = _mm256_setzero_pd();
+        let mut high = _mm256_setzero_pd();
+
+        for x in 0..8 {
+            let sample = _mm256_set1_pd(line[x]);
+
+            low = _mm256_add_pd(low, _mm256_mul_pd(lower[x], sample));
+            high = _mm256_add_pd(high, _mm256_mul_pd(upper[x], sample));
+        }
+
+        _mm256_storeu_pd(intermediate[y].as_mut_ptr(), low);
+        _mm256_storeu_pd(intermediate[y].as_mut_ptr().add(4), high);
+    }
+
+    // Then down the columns: `F[v][u]`, summed over `y` in order.
+    let mut coefficients = [0.0f64; 64];
+
+    for (v, weights) in basis.iter().enumerate() {
+        let mut low = _mm256_setzero_pd();
+        let mut high = _mm256_setzero_pd();
+
+        for y in 0..8 {
+            let weight = _mm256_set1_pd(weights[y]);
+
+            low = _mm256_add_pd(
+                low,
+                _mm256_mul_pd(weight, _mm256_loadu_pd(intermediate[y].as_ptr())),
+            );
+            high = _mm256_add_pd(
+                high,
+                _mm256_mul_pd(weight, _mm256_loadu_pd(intermediate[y].as_ptr().add(4))),
+            );
+        }
+
+        _mm256_storeu_pd(coefficients.as_mut_ptr().add(v * 8), low);
+        _mm256_storeu_pd(coefficients.as_mut_ptr().add(v * 8 + 4), high);
+    }
+
+    // §4.3: the levels of four raster positions at a time. Position 0 is the DC
+    // coefficient, which the vector path must leave alone, so its lane is zeroed.
+    let mut levels = [0i32; 64];
+    let mut any = _mm_setzero_si128();
+
+    for chunk in 0..16 {
+        let index = chunk * 4;
+        let scaled = _mm256_div_pd(
+            _mm256_mul_pd(
+                _mm256_loadu_pd(coefficients.as_ptr().add(index)),
+                _mm256_set1_pd(16.0),
+            ),
+            _mm256_loadu_pd(plan.divisors.as_ptr().add(index)),
+        );
+
+        // `round_half_away`: `trunc(x + 0.5)` for a positive `x` and `trunc(x − 0.5)` for a
+        // negative one, which is `trunc(x + copysign(0.5, x))`.
+        let signed_half = _mm256_or_pd(
+            _mm256_and_pd(scaled, _mm256_set1_pd(-0.0)),
+            _mm256_set1_pd(0.5),
+        );
+        let mut integers = _mm256_cvttpd_epi32(_mm256_add_pd(scaled, signed_half));
+
+        if chunk == 0 {
+            integers = _mm_and_si128(integers, _mm_set_epi32(-1, -1, -1, 0));
+        }
+
+        let limits = _mm_loadu_si128(plan.limits.as_ptr().add(index).cast());
+        let clamped = _mm_min_epi32(
+            _mm_max_epi32(integers, _mm_sub_epi32(_mm_setzero_si128(), limits)),
+            limits,
+        );
+
+        any = _mm_or_si128(any, clamped);
+        _mm_storeu_si128(levels.as_mut_ptr().add(index).cast(), clamped);
+    }
+
+    // §4.3: a block has AC when any level outside position 0 is non-zero.
+    let has_ac = _mm_testz_si128(any, any) == 0;
+    let dc = quantise_dc(coefficients[0], has_ac);
 
     Quantised { dc, levels }
 }
 
 /// Quantises one AC coefficient (§4.3).
 ///
-/// `multiplier` is `M[k]`. The level is `round_half_away_from_zero(F·16 / M)`, clamped so
-/// that `|level·M| <= 32767` and `|level| <= 2047`, which is what keeps the decoder's
-/// 16-bit dequantisation free of the truncation §6.1 describes.
-fn quantise_level(coefficient: f64, multiplier: i32) -> i32 {
-    let scaled = coefficient * 16.0 / f64::from(multiplier);
-    let limit = (32767 / multiplier).min(MAX_LEVEL);
+/// `divisor` is `M[k]` and `limit` the widest level that position may take. The level is
+/// `round_half_away_from_zero(F·16 / M)`, clamped so that `|level·M| <= 32767` and
+/// `|level| <= 2047`, which is what keeps the decoder's 16-bit dequantisation free of the
+/// truncation §6.1 describes.
+fn quantise_level(coefficient: f64, divisor: f64, limit: i32) -> i32 {
+    let scaled = coefficient * 16.0 / divisor;
 
     round_half_away(scaled).clamp(-limit, limit)
 }
@@ -695,17 +1007,28 @@ fn round_half_away(value: f64) -> i32 {
 /// `F[v][u] = Σ_y Σ_x B[y][v]·B[x][u]·s[y][x]` with the basis of §6.2, evaluated in
 /// double precision. A flat block of value `v` has one non-zero coefficient,
 /// `F[0] = 8·v` (§4.2).
+///
+/// The basis is the one the decoder reads — [`super::basis::table`], the very `cos()`
+/// results of §6.2 — so no caller evaluates the formula again per coefficient. The sums
+/// are accumulated term by term in the order §6.2 writes them, which is what keeps the
+/// coefficients bit-identical to a direct evaluation.
 fn forward_dct(samples: &[u8; 64]) -> [f64; 64] {
+    let basis = super::basis::table();
     let mut intermediate = [[0.0f64; 8]; 8];
 
     // Rows first: `intermediate[y][u]`.
     for (y, row) in samples.as_chunks::<8>().0.iter().enumerate() {
+        let samples: [f64; 8] = std::array::from_fn(|x| f64::from(row[x]));
+
         for (u, cell) in intermediate[y].iter_mut().enumerate() {
-            *cell = row
-                .iter()
-                .enumerate()
-                .map(|(x, &sample)| basis(x, u) * f64::from(sample))
-                .sum::<f64>();
+            let weights = &basis[u];
+            let mut sum = 0.0;
+
+            for x in 0..8 {
+                sum += weights[x] * samples[x];
+            }
+
+            *cell = sum;
         }
     }
 
@@ -713,29 +1036,20 @@ fn forward_dct(samples: &[u8; 64]) -> [f64; 64] {
     let mut coefficients = [0.0f64; 64];
 
     for (v, target) in coefficients.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let weights = &basis[v];
+
         for (u, cell) in target.iter_mut().enumerate() {
-            *cell = intermediate
-                .iter()
-                .enumerate()
-                .map(|(y, row)| basis(y, v) * row[u])
-                .sum::<f64>();
+            let mut sum = 0.0;
+
+            for y in 0..8 {
+                sum += weights[y] * intermediate[y][u];
+            }
+
+            *cell = sum;
         }
     }
 
     coefficients
-}
-
-/// `B[x][u] = C(u)/2 · cos((2x + 1)·u·π/16)` with `C(0) = 1/√2` and `C(u) = 1` (§6.2).
-///
-/// Evaluated in double precision, as §6.2 requires of any implementation.
-fn basis(x: usize, u: usize) -> f64 {
-    let scale = if u == 0 {
-        core::f64::consts::FRAC_1_SQRT_2
-    } else {
-        1.0
-    };
-
-    scale / 2.0 * ((2.0 * x as f64 + 1.0) * u as f64 * core::f64::consts::PI / 16.0).cos()
 }
 
 /// Writes the skip-run code for `run` skipped macroblocks (§5.1).
@@ -743,7 +1057,7 @@ fn write_skip_run(writer: &mut BitWriter, mut run: u32) {
     // §5.1: each `00000` group is worth 31 macroblocks; a shorter code terminates the run
     // and a bare `00000` never does.
     while run >= SKIP_RUN_GROUP_RUN {
-        writer.write_code(SKIP_RUN_GROUP);
+        writer.write_word(SKIP_RUN);
         run -= SKIP_RUN_GROUP_RUN;
     }
 
@@ -771,17 +1085,17 @@ fn write_dc_difference(
     }
 
     // §4.5: alpha uses the luma table; the chroma tables apply only to planes 1 and 2.
-    let table: &[&str; 12] = if plane == 1 || plane == 2 {
-        &DC_CHROMA_CODES
+    let table: &[CodeWord; 12] = if plane == 1 || plane == 2 {
+        &DC_CHROMA_WORDS
     } else {
-        &DC_LUMA_CODES
+        &DC_LUMA_WORDS
     };
 
     let code = table.get(size as usize).ok_or(ConduitError::Invalid(
         "the DC size table has no code for this size (§5.2)",
     ))?;
 
-    writer.write_code(code);
+    writer.write_word(*code);
 
     // §4.6: a positive difference keeps its top bit set and a negative one is shifted down
     // by `2^sz − 1`, so its top bit is zero.
@@ -815,7 +1129,7 @@ fn write_ac(writer: &mut BitWriter, levels: &[i32; 64]) {
         previous = scan;
     }
 
-    writer.write_code(EOB_CODE);
+    writer.write_word(EOB);
 }
 
 /// Writes one AC run/level pair, directly from §5.4 when the table has it and as an escape
@@ -824,24 +1138,27 @@ fn write_ac_symbol(writer: &mut BitWriter, run: usize, level: i32) {
     let magnitude = level.unsigned_abs();
 
     if let Some(code) = ac_code(run, magnitude) {
-        writer.write_code(code);
+        writer.write_word(code);
         // §5.4: a sign bit follows every table entry, 1 = negative.
         writer.write_bit(level < 0);
     } else {
         // §5.3: the escape code, then a 6-bit run and a 12-bit `level + 2048`, both least
         // significant bit first. The sign travels inside the 12-bit field.
-        writer.write_code(ESC_CODE);
+        writer.write_word(ESCAPE);
         writer.write_bits(run as u32, 6);
         writer.write_bits((level + 2048) as u32, 12);
     }
 }
 
 /// The direct code for a `(run, |level|)` pair, when §5.4 tabulates one.
-fn ac_code(run: usize, magnitude: u32) -> Option<&'static str> {
-    AC_CODES
-        .iter()
-        .find(|entry| usize::from(entry.0) == run && u32::from(entry.1) == magnitude)
-        .map(|entry| entry.2)
+///
+/// One indexed lookup replaces the scan of [`AC_CODES`] that the table's order would
+/// otherwise force on every coefficient. A run or level the table does not hold is
+/// `None`, which §4.7 writes with the escape code.
+fn ac_code(run: usize, magnitude: u32) -> Option<CodeWord> {
+    let magnitude = usize::try_from(magnitude).ok()?;
+
+    AC_DIRECT.get(run)?.get(magnitude).copied().flatten()
 }
 
 /// The bit length of a magnitude: 0 for zero, otherwise `floor(log2|v|) + 1` up to 11
@@ -854,16 +1171,112 @@ fn bit_length(value: u32) -> u32 {
     }
 }
 
+/// One code word of §5 packed for the writer: its bits in transmission order, and how
+/// many there are.
+///
+/// §3.8 sends the leftmost bit of a code word first, so the first bit of the text is bit 0
+/// here, which is the order [`BitWriter::write_bits`] appends in.
+#[derive(Clone, Copy)]
+struct CodeWord {
+    /// The bits of the code word, the first one in bit 0.
+    bits: u16,
+
+    /// How many bits of `bits` are used, at most 16 (§5.4).
+    length: u8,
+}
+
+impl CodeWord {
+    /// Packs a code word written out as §5 writes it: `'0'` and `'1'` left to right.
+    const fn new(code: &str) -> Self {
+        let bytes = code.as_bytes();
+        let mut bits = 0u16;
+        let mut index = 0;
+
+        while index < bytes.len() {
+            if bytes[index] == b'1' {
+                bits |= 1 << index;
+            }
+
+            index += 1;
+        }
+
+        Self {
+            bits,
+            length: bytes.len() as u8,
+        }
+    }
+}
+
+/// The most runs §5.4 tabulates, 0..=31.
+const AC_DIRECT_RUNS: usize = 32;
+
+/// The most levels §5.4 tabulates for one run, 1..=40.
+const AC_DIRECT_LEVELS: usize = 41;
+
+/// §5.4's codes indexed by `(run, |level|)`.
+///
+/// An entry the table leaves `None` — a run of 32 or more, or a level above the tabulated
+/// maximum — is written with the escape code of §5.3, exactly as the scan of [`AC_CODES`]
+/// it replaces decided.
+static AC_DIRECT: [[Option<CodeWord>; AC_DIRECT_LEVELS]; AC_DIRECT_RUNS] = build_ac_direct();
+
+/// Packs [`AC_CODES`] into [`AC_DIRECT`], once, at compile time.
+const fn build_ac_direct() -> [[Option<CodeWord>; AC_DIRECT_LEVELS]; AC_DIRECT_RUNS] {
+    let mut table = [[None; AC_DIRECT_LEVELS]; AC_DIRECT_RUNS];
+    let mut index = 0;
+
+    while index < AC_CODES.len() {
+        let (run, level, code) = AC_CODES[index];
+
+        table[run as usize][level as usize] = Some(CodeWord::new(code));
+        index += 1;
+    }
+
+    table
+}
+
+/// Packs one of the DC size tables of §5.2.
+const fn pack_dc_codes(codes: &[&str; 12]) -> [CodeWord; 12] {
+    let mut packed = [CodeWord { bits: 0, length: 0 }; 12];
+    let mut index = 0;
+
+    while index < packed.len() {
+        packed[index] = CodeWord::new(codes[index]);
+        index += 1;
+    }
+
+    packed
+}
+
+/// The luma DC size codes of §5.2, packed.
+const DC_LUMA_WORDS: [CodeWord; 12] = pack_dc_codes(&DC_LUMA_CODES);
+
+/// The chroma DC size codes of §5.2, packed.
+const DC_CHROMA_WORDS: [CodeWord; 12] = pack_dc_codes(&DC_CHROMA_CODES);
+
+/// The end-of-block code of §5.3, packed.
+const EOB: CodeWord = CodeWord::new(EOB_CODE);
+
+/// The escape code of §5.3, packed.
+const ESCAPE: CodeWord = CodeWord::new(ESC_CODE);
+
+/// The `00000` group of §5.1 that stands for 31 skipped macroblocks, packed.
+const SKIP_RUN: CodeWord = CodeWord::new(SKIP_RUN_GROUP);
+
 /// Writes bit fields packed least-significant-bit first (§3.8).
+///
+/// The completed bytes are accumulated in a little-endian reservoir and drained one byte at
+/// a time, so appending a field costs the same whatever its width; the byte sequence is the
+/// one a bit-at-a-time writer produces.
 #[derive(Debug)]
 struct BitWriter {
     /// The bytes already completed.
     bytes: Vec<u8>,
 
-    /// The byte being filled.
-    current: u8,
+    /// The bits not yet drained, bit 0 being the next bit on the wire (§3.8).
+    reservoir: u64,
 
-    /// How many bits of `current` are used, 0..8.
+    /// How many bits of `reservoir` are used, 0..=64.
     used: u32,
 }
 
@@ -872,105 +1285,414 @@ impl BitWriter {
     const fn new() -> Self {
         Self {
             bytes: Vec::new(),
-            current: 0,
+            reservoir: 0,
             used: 0,
         }
     }
 
     /// Appends one bit; the first bit written lands in bit 0 of the first byte (§3.8).
     fn write_bit(&mut self, set: bool) {
-        if set {
-            self.current |= 1 << self.used;
-        }
-
+        self.reservoir |= u64::from(set) << self.used;
         self.used += 1;
-
-        if self.used == 8 {
-            self.bytes.push(self.current);
-            self.current = 0;
-            self.used = 0;
-        }
+        self.drain();
     }
 
     /// Appends `count` bits of `value`, least significant bit first (§3.8).
     fn write_bits(&mut self, value: u32, count: u32) {
-        for index in 0..count {
-            self.write_bit((value >> index) & 1 == 1);
+        if count == 0 {
+            return;
         }
+
+        // Only the low `count` bits of `value` are written.
+        let mask = if count >= u32::BITS {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        };
+
+        self.reservoir |= u64::from(value & mask) << self.used;
+        self.used += count;
+        self.drain();
     }
 
-    /// Appends a code word in transmission order: its leftmost bit goes first (§3.8).
-    fn write_code(&mut self, code: &str) {
-        for byte in code.bytes() {
-            self.write_bit(byte == b'1');
+    /// Appends a packed code word in transmission order, its first bit first (§3.8).
+    fn write_word(&mut self, word: CodeWord) {
+        self.write_bits(u32::from(word.bits), u32::from(word.length));
+    }
+
+    /// Moves every whole byte of the reservoir into the byte stream.
+    ///
+    /// `used` is at most 64, so at most eight bytes leave the reservoir here and the shift
+    /// afterwards is at most 56 bits.
+    fn drain(&mut self) {
+        while self.used >= 8 {
+            self.bytes.push(self.reservoir as u8);
+            self.reservoir >>= 8;
+            self.used -= 8;
         }
     }
 
     /// Closes the stream, padding the last byte with zero bits (§7.1).
     fn finish(mut self) -> Vec<u8> {
         if self.used != 0 {
-            self.bytes.push(self.current);
+            self.bytes.push(self.reservoir as u8);
         }
 
         self.bytes
     }
 }
 
-/// Writes the visible luma plane, replicating the edge into the padding (§2.2, §6.4).
-fn fill_luma(plane: &mut Plane, width: u32, height: u32, rgba: &[u8]) {
-    for y in 0..plane.data.len() / plane.stride.max(1) {
-        let source_row = y.min(height as usize - 1);
-
-        for x in 0..plane.stride {
-            let source_column = x.min(width as usize - 1);
-            let at = (source_row * width as usize + source_column) * 4;
-            let (red, green, blue) = rgb(rgba, at);
-
-            plane.data[y * plane.stride + x] = luma_code(red, green, blue);
-        }
-    }
-}
-
-/// Writes one chroma plane, pair-averaged as §2.2 describes, with edge replication.
-fn fill_chroma(
-    plane: &mut Plane,
-    sampling: Sampling,
+/// Writes the visible area of every plane from `rgba`, replicating the edges into the
+/// padding (§2.2, §6.4).
+///
+/// Each plane's rows are independent and write only their own samples, so `bands` rows
+/// bands per plane may run at once; the padding of §6.4 needs the finished visible area,
+/// so it is filled after every band has been joined. A small picture is filled on the
+/// calling thread, in one band per plane.
+fn fill_planes(
+    planes: &mut [Plane; 4],
     width: u32,
     height: u32,
     rgba: &[u8],
+    sampling: Sampling,
+    bands: u32,
+) {
+    let mut jobs = Vec::new();
+    let work: [usize; 4] = std::array::from_fn(|index| planes[index].data.len());
+    let total: usize = work.iter().sum();
+    let source = FillSource {
+        rgba,
+        width: width as usize,
+        height: height as usize,
+        sampling,
+    };
+    let [luma, chroma_b, chroma_r, alpha] = planes;
+
+    for (index, plane) in [luma, chroma_b, chroma_r, alpha].into_iter().enumerate() {
+        let stride = plane.stride.max(1);
+        let rows = plane.data.len() / stride;
+        let visible_rows = rows.min(plane.height as usize);
+
+        if visible_rows == 0 {
+            continue;
+        }
+
+        // The bands of one plane are sized in proportion to the samples it costs, so the
+        // luma plane gets twice the bands of a 4:2:2 chroma plane instead of the same.
+        let share = (u64::from(bands) * work[index] as u64 / total as u64) as u32;
+        let mut rest = plane.data.as_mut_slice();
+
+        for band in row_bands(visible_rows as u32, share.max(1)) {
+            let first = band.start as usize;
+            let count = (band.end - band.start) as usize;
+            let length = count * stride;
+            // The bands are contiguous and in row order, so splitting the remainder keeps
+            // the slices disjoint.
+            let (slice, tail) = std::mem::take(&mut rest).split_at_mut(length);
+            rest = tail;
+
+            jobs.push(RowBand {
+                plane: index as u8,
+                first,
+                count,
+                stride,
+                data: slice,
+            });
+        }
+    }
+
+    if bands <= 1 {
+        for band in jobs {
+            fill_band(band, &source);
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for band in jobs {
+                scope.spawn(move || fill_band(band, &source));
+            }
+        });
+    }
+
+    // §6.4: the rows past the visible height repeat the last visible row.
+    for plane in planes.iter_mut() {
+        let stride = plane.stride.max(1);
+        let rows = plane.data.len() / stride;
+        let visible_rows = rows.min(plane.height as usize);
+
+        replicate_rows(&mut plane.data, stride, visible_rows, rows);
+    }
+}
+
+/// What every band worker needs to know about the picture it fills (§2.2).
+#[derive(Clone, Copy)]
+struct FillSource<'a> {
+    /// The RGBA frame the samples come from.
+    rgba: &'a [u8],
+
+    /// The visible width of the picture in pixels.
+    width: usize,
+
+    /// The visible height of the picture in pixels.
+    height: usize,
+
+    /// The chroma sampling of the layout (§2.2).
+    sampling: Sampling,
+}
+
+/// One band of visible rows of one plane, ready for a worker.
+struct RowBand<'a> {
+    /// Which plane the rows belong to: 0 = Y, 1 = Cb, 2 = Cr, 3 = A.
+    plane: u8,
+
+    /// The plane row the band starts at, in the visible area.
+    first: usize,
+
+    /// How many rows the band holds.
+    count: usize,
+
+    /// The plane's row length in samples.
+    stride: usize,
+
+    /// The band's own rows, `count × stride` samples.
+    data: &'a mut [u8],
+}
+
+/// Fills one band of one plane.
+fn fill_band(band: RowBand<'_>, source: &FillSource<'_>) {
+    let data = band.data;
+    let stride = band.stride;
+    let first = band.first;
+    let count = band.count;
+
+    match band.plane {
+        0 => fill_luma_rows(data, stride, first, count, source),
+        3 => fill_alpha_rows(data, stride, first, count, source),
+        plane => fill_chroma_rows(data, stride, first, count, plane == 1, source),
+    }
+}
+
+/// Fills `count` luma rows of `data`, starting at the plane row `first` (§2.2, §6.4).
+///
+/// `data` holds whole rows of `stride` samples and begins at row `first`; the columns from
+/// the visible width on repeat the last visible sample.
+///
+/// The arithmetic of §2.2 is done four pixels at a time where the CPU has AVX2 (see
+/// [`luma_samples_avx2`]) and one pixel at a time everywhere else; the two produce the
+/// same bytes, because both evaluate the same double-precision expression in the same
+/// order.
+fn fill_luma_rows(
+    data: &mut [u8],
+    stride: usize,
+    first: usize,
+    count: usize,
+    source: &FillSource<'_>,
+) {
+    let rgba = source.rgba;
+    let visible_width = source.width;
+
+    for offset in 0..count {
+        let start = (first + offset) * visible_width * 4;
+        let target = &mut data[offset * stride..offset * stride + stride];
+        let mut done = 0;
+
+        #[cfg(target_arch = "x86_64")]
+        if SimdCaps::detect().avx2 {
+            // SAFETY: the row holds `stride >= visible_width` samples and the source row
+            // holds `visible_width` pixels, both of which the caller checked, and the CPU
+            // reports AVX2.
+            done = unsafe { luma_samples_avx2(target, &rgba[start..], visible_width) };
+        }
+
+        for (offset, sample) in target[done..visible_width].iter_mut().enumerate() {
+            let (red, green, blue) = rgb(rgba, start + (done + offset) * 4);
+
+            *sample = luma_code(red, green, blue);
+        }
+
+        replicate_tail(target, visible_width);
+    }
+}
+
+/// Fills `count` alpha rows of `data`, starting at the plane row `first` (§2.2, §6.4).
+///
+/// Alpha is copied, not converted, so the visible columns are the fourth byte of each
+/// source pixel and the rest repeat the last visible sample.
+fn fill_alpha_rows(
+    data: &mut [u8],
+    stride: usize,
+    first: usize,
+    count: usize,
+    source: &FillSource<'_>,
+) {
+    let rgba = source.rgba;
+    let visible_width = source.width;
+
+    for offset in 0..count {
+        let start = (first + offset) * visible_width * 4;
+        let target = &mut data[offset * stride..offset * stride + stride];
+        let mut done = 0;
+
+        #[cfg(target_arch = "x86_64")]
+        if SimdCaps::detect().avx2 {
+            // SAFETY: the row holds `stride >= visible_width` samples and the source row
+            // holds `visible_width` pixels, both of which the caller checked, and the CPU
+            // reports AVX2.
+            done = unsafe { alpha_samples_avx2(target, &rgba[start..], visible_width) };
+        }
+
+        for (offset, sample) in target[done..visible_width].iter_mut().enumerate() {
+            *sample = rgba[start + (done + offset) * 4 + 3];
+        }
+
+        replicate_tail(target, visible_width);
+    }
+}
+
+/// Fills the first `width` samples of one luma row with AVX2, four pixels at a time.
+///
+/// Returns how many samples it filled: a multiple of four, and zero when the row is
+/// shorter than one group. The caller fills the rest with the scalar path, which is the
+/// definition this is tested against.
+///
+/// The arithmetic is the scalar one, in the same order and in double precision: the
+/// division by 255 of each channel, the three products summed left to right, `16 + 219·Y′`,
+/// the clamp to 16..=235 and the half-up rounding of §2.2. Each of those is a correctly
+/// rounded double operation, so the codes match bit for bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn luma_samples_avx2(target: &mut [u8], rgba: &[u8], width: usize) -> usize {
+    use core::arch::x86_64::*;
+
+    let groups = width / 4;
+
+    if groups == 0 {
+        return 0;
+    }
+
+    let denominator = _mm256_set1_pd(255.0);
+    let kr = _mm256_set1_pd(KR);
+    let kg = _mm256_set1_pd(KG);
+    let kb = _mm256_set1_pd(KB);
+    let offset = _mm256_set1_pd(16.0);
+    let gain = _mm256_set1_pd(219.0);
+    let low = _mm256_set1_pd(16.0);
+    let high = _mm256_set1_pd(235.0);
+    let red_mask = load_channel_mask(0);
+    let green_mask = load_channel_mask(1);
+    let blue_mask = load_channel_mask(2);
+
+    for group in 0..groups {
+        let pixels = _mm_loadu_si128(rgba.as_ptr().add(group * 16).cast());
+        let red = _mm256_div_pd(
+            _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_shuffle_epi8(pixels, red_mask))),
+            denominator,
+        );
+        let green = _mm256_div_pd(
+            _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_shuffle_epi8(pixels, green_mask))),
+            denominator,
+        );
+        let blue = _mm256_div_pd(
+            _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_shuffle_epi8(pixels, blue_mask))),
+            denominator,
+        );
+
+        // §2.2: `16 + 219·(Kr·R′ + Kg·G′ + Kb·B′)`, summed in that order.
+        let luma = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(kr, red), _mm256_mul_pd(kg, green)),
+            _mm256_mul_pd(kb, blue),
+        );
+        let value = _mm256_add_pd(offset, _mm256_mul_pd(gain, luma));
+        let clamped = _mm256_min_pd(_mm256_max_pd(value, low), high);
+
+        // The clamp leaves 16..=235, so truncation is the floor of the scalar path.
+        let rounded = _mm256_cvttpd_epi32(_mm256_add_pd(clamped, _mm256_set1_pd(0.5)));
+        let packed = _mm_packus_epi16(
+            _mm_packus_epi32(rounded, rounded),
+            _mm_packus_epi32(rounded, rounded),
+        );
+        let word = _mm_cvtsi128_si32(packed) as u32;
+
+        target[group * 4..group * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    groups * 4
+}
+
+/// Fills `count` chroma rows of `data`, starting at the plane row `first`, pair-averaging
+/// as §2.2 describes and replicating the edge into the padding.
+///
+/// As with [`fill_luma_rows`], the averaging and the colour maths are done four samples at
+/// a time where the CPU has AVX2 (see [`chroma_samples_avx2`]) and one at a time
+/// everywhere else, with the same expression in the same order in both.
+fn fill_chroma_rows(
+    data: &mut [u8],
+    stride: usize,
+    first: usize,
+    count: usize,
     blue: bool,
+    source: &FillSource<'_>,
 ) {
     // §2.2: chroma is halved horizontally for every subsampled layout and vertically only
     // for 4:2:0.
-    let (step_x, step_y) = match sampling {
+    let (step_x, step_y) = match source.sampling {
         Sampling::Yuv420 => (2usize, 2usize),
         Sampling::Yuv422 => (2, 1),
         Sampling::Yuv444 => (1, 1),
     };
 
-    let visible_width = plane.width.max(1) as usize;
-    let visible_height = plane.height.max(1) as usize;
-    let rows = plane.data.len() / plane.stride.max(1);
+    let rgba = source.rgba;
+    let source_width = source.width;
+    let source_height = source.height;
+    let visible_width = source_width.div_ceil(step_x);
 
-    for y in 0..rows {
-        let chroma_row = y.min(visible_height - 1);
+    // A group of four chroma samples covers eight source columns, so only the groups
+    // whose whole footprint is inside the visible picture are vectorised; the scalar loop
+    // repeats the nearest sample at the right edge, as §2.2 says.
+    let groups = (source_width / 8).min(visible_width / 4);
 
-        for x in 0..plane.stride {
-            let chroma_column = x.min(visible_width - 1);
+    for offset in 0..count {
+        let line = (first + offset) * step_y;
+        let upper = line.min(source_height - 1);
+        let lower = (line + step_y - 1).min(source_height - 1);
+        let target = &mut data[offset * stride..offset * stride + stride];
+        let mut done = 0;
 
+        #[cfg(target_arch = "x86_64")]
+        if step_x == 2 && SimdCaps::detect().avx2 {
+            // SAFETY: only whole groups inside the visible picture are asked for, so the
+            // two source rows hold the eight pixels each group reads; both rows are inside
+            // the buffer the caller checked, and the CPU reports AVX2.
+            done = unsafe {
+                chroma_samples_avx2(
+                    target,
+                    &rgba[upper * source_width * 4..],
+                    &rgba[lower * source_width * 4..],
+                    groups,
+                    step_y == 2,
+                    blue,
+                )
+            };
+        }
+
+        for (offset, sample) in target[done..visible_width].iter_mut().enumerate() {
+            let x = done + offset;
             let (red, green, blue_mean) = average_rgb(
                 rgba,
-                width as usize,
-                height as usize,
-                chroma_column * step_x,
-                chroma_row * step_y,
+                source_width,
+                source_height,
+                x * step_x,
+                line,
                 step_x,
                 step_y,
             );
 
             let luma = KR * red + KG * green + KB * blue_mean;
 
-            plane.data[y * plane.stride + x] = if blue {
+            *sample = if blue {
                 // §2.2: Cb = 128 + 224·(B′ − Y′)/(2(1 − Kb)).
                 chroma_code(blue_mean, luma, 1.0 - KB)
             } else {
@@ -978,22 +1700,215 @@ fn fill_chroma(
                 chroma_code(red, luma, 1.0 - KR)
             };
         }
+
+        replicate_tail(target, visible_width);
     }
 }
 
-/// Copies the alpha plane straight through, replicating the edge into the padding (§2.2).
-fn fill_alpha(plane: &mut Plane, width: u32, height: u32, rgba: &[u8]) {
-    let rows = plane.data.len() / plane.stride.max(1);
+/// Fills `groups` whole groups of four chroma samples with AVX2.
+///
+/// A 4:2:0 or 4:2:2 footprint is two horizontally adjacent pixels, and 4:2:0 adds the two
+/// below them. The mean is `((r00 + r01) + r10) + r11` divided by four — the order the
+/// scalar loop accumulates in, which is what makes the codes identical — and a 4:2:2
+/// footprint simply stops after the first two terms. Dividing by a power of two is exact,
+/// so scaling by a quarter or a half is the same value the scalar division produces.
+///
+/// Returns how many samples it filled, `4·groups`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn chroma_samples_avx2(
+    target: &mut [u8],
+    first: &[u8],
+    second: &[u8],
+    groups: usize,
+    vertical: bool,
+    blue: bool,
+) -> usize {
+    use core::arch::x86_64::*;
 
-    for y in 0..rows {
-        let source_row = y.min(height as usize - 1);
+    let denominator = _mm256_set1_pd(255.0);
+    let kr = _mm256_set1_pd(KR);
+    let kg = _mm256_set1_pd(KG);
+    let kb = _mm256_set1_pd(KB);
+    let gain = _mm256_set1_pd(224.0);
+    let middle = _mm256_set1_pd(128.0);
+    let low = _mm256_set1_pd(16.0);
+    let high = _mm256_set1_pd(240.0);
+    let half = _mm256_set1_pd(0.5);
+    let share = _mm256_set1_pd(if vertical { 0.25 } else { 0.5 });
+    // §2.2: the Cb weight is `1 − Kb` and the Cr weight `1 − Kr`.
+    let weight = if blue { 1.0 - KB } else { 1.0 - KR };
+    let divisor = _mm256_set1_pd(2.0 * weight);
+    let red_mask = load_channel_mask(0);
+    let green_mask = load_channel_mask(1);
+    let blue_mask = load_channel_mask(2);
 
-        for x in 0..plane.stride {
-            let source_column = x.min(width as usize - 1);
-            let at = (source_row * width as usize + source_column) * 4;
+    for group in 0..groups {
+        let pixels = _mm256_loadu_si256(first.as_ptr().add(group * 32).cast());
+        let (red_evens, red_odds) = channel_pairs(pixels, red_mask, denominator);
+        let (green_evens, green_odds) = channel_pairs(pixels, green_mask, denominator);
+        let (blue_evens, blue_odds) = channel_pairs(pixels, blue_mask, denominator);
 
-            plane.data[y * plane.stride + x] = rgba[at + 3];
+        // The first row of the footprint: `r00 + r01`, and so on.
+        let (mut red, mut green, mut blue_values) = (
+            _mm256_add_pd(red_evens, red_odds),
+            _mm256_add_pd(green_evens, green_odds),
+            _mm256_add_pd(blue_evens, blue_odds),
+        );
+
+        if vertical {
+            let pixels = _mm256_loadu_si256(second.as_ptr().add(group * 32).cast());
+            let (red_evens, red_odds) = channel_pairs(pixels, red_mask, denominator);
+            let (green_evens, green_odds) = channel_pairs(pixels, green_mask, denominator);
+            let (blue_evens, blue_odds) = channel_pairs(pixels, blue_mask, denominator);
+
+            // Then `+ r10`, then `+ r11`, so the sum is the scalar one term for term.
+            red = _mm256_add_pd(_mm256_add_pd(red, red_evens), red_odds);
+            green = _mm256_add_pd(_mm256_add_pd(green, green_evens), green_odds);
+            blue_values = _mm256_add_pd(_mm256_add_pd(blue_values, blue_evens), blue_odds);
         }
+
+        let red = _mm256_mul_pd(red, share);
+        let green = _mm256_mul_pd(green, share);
+        let blue_values = _mm256_mul_pd(blue_values, share);
+        let component = if blue { blue_values } else { red };
+        let luma = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(kr, red), _mm256_mul_pd(kg, green)),
+            _mm256_mul_pd(kb, blue_values),
+        );
+        let value = _mm256_add_pd(
+            middle,
+            _mm256_div_pd(_mm256_mul_pd(gain, _mm256_sub_pd(component, luma)), divisor),
+        );
+        let clamped = _mm256_min_pd(_mm256_max_pd(value, low), high);
+        let rounded = _mm256_cvttpd_epi32(_mm256_add_pd(clamped, half));
+        // The lanes hold the samples in the order (0, 2, 1, 3), which one shuffle fixes.
+        let ordered = _mm_shuffle_epi32(rounded, 0b11_01_10_00);
+        let packed = _mm_packus_epi16(
+            _mm_packus_epi32(ordered, ordered),
+            _mm_packus_epi32(ordered, ordered),
+        );
+        let word = _mm_cvtsi128_si32(packed) as u32;
+
+        target[group * 4..group * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    groups * 4
+}
+
+/// The eight pixels of one group, split into the even and odd pixel of each chroma
+/// footprint and normalised by 255.
+///
+/// Eight pixels give four footprints. The returned vectors hold the even samples in the
+/// order `(0, 2, 1, 3)` of their footprints and the odd ones in the same order, so lane `i`
+/// of the first pairs with lane `i` of the second.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn channel_pairs(
+    pixels: core::arch::x86_64::__m256i,
+    mask: core::arch::x86_64::__m128i,
+    denominator: core::arch::x86_64::__m256d,
+) -> (core::arch::x86_64::__m256d, core::arch::x86_64::__m256d) {
+    use core::arch::x86_64::*;
+
+    let gathered = _mm256_shuffle_epi8(pixels, _mm256_broadcastsi128_si256(mask));
+    let lower = _mm256_div_pd(
+        _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm256_castsi256_si128(gathered))),
+        denominator,
+    );
+    let upper = _mm256_div_pd(
+        _mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm256_extracti128_si256(gathered, 1))),
+        denominator,
+    );
+
+    (
+        _mm256_shuffle_pd(lower, upper, 0b0000),
+        _mm256_shuffle_pd(lower, upper, 0b1111),
+    )
+}
+
+/// The `pshufb` control that gathers one channel of four pixels into a register's low
+/// bytes (§2.2's RGBA byte order).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn load_channel_mask(channel: i8) -> core::arch::x86_64::__m128i {
+    let mut mask = [-128i8; 16];
+    let mut pixel = 0;
+
+    while pixel < 4 {
+        mask[pixel] = channel + 4 * pixel as i8;
+        pixel += 1;
+    }
+
+    core::arch::x86_64::_mm_loadu_si128(mask.as_ptr().cast())
+}
+
+/// Copies the fourth byte of four pixels at a time with AVX2, returning how many samples
+/// it filled.
+///
+/// Alpha is copied, not converted, so this is the byte extract of §2.2 and nothing else.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn alpha_samples_avx2(target: &mut [u8], rgba: &[u8], width: usize) -> usize {
+    use core::arch::x86_64::*;
+
+    let groups = width / 4;
+
+    if groups == 0 {
+        return 0;
+    }
+
+    let mask = load_channel_mask(3);
+
+    for group in 0..groups {
+        let pixels = _mm_loadu_si128(rgba.as_ptr().add(group * 16).cast());
+        let gathered = _mm_shuffle_epi8(pixels, mask);
+        let word = _mm_cvtsi128_si32(gathered) as u32;
+
+        target[group * 4..group * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    groups * 4
+}
+
+/// Repeats the last visible sample over the padding columns of one row (§6.4).
+fn replicate_tail(target: &mut [u8], visible_width: usize) {
+    let last = target[visible_width - 1];
+
+    for sample in &mut target[visible_width..] {
+        *sample = last;
+    }
+}
+
+/// Repeats the last visible row over the padding rows of a plane (§6.4).
+fn replicate_rows(data: &mut [u8], stride: usize, visible_rows: usize, rows: usize) {
+    if visible_rows == 0 || visible_rows >= rows {
+        return;
+    }
+
+    let (head, tail) = data.split_at_mut(visible_rows * stride);
+    let Some(last) = head.get((visible_rows - 1) * stride..) else {
+        return;
+    };
+
+    for row in tail.chunks_exact_mut(stride) {
+        row.copy_from_slice(last);
     }
 }
 
@@ -1595,5 +2510,245 @@ mod tests {
             picture_from_rgba(16, 16, Layout::Shq2, &[0u8; 16 * 16 * 4 - 1]),
             Err(ConduitError::Invalid(_))
         ));
+    }
+
+    /// The planes the scalar wording of §2.2 produces, written out independently of the
+    /// row loop and the vector kernels [`picture_from_rgba`] uses.
+    ///
+    /// Every sample is clamped to the nearest visible one and every code comes from the
+    /// scalar helpers, so this is the definition the vector paths are tested against.
+    fn reference_planes(width: u32, height: u32, layout: Layout, rgba: &[u8]) -> [Plane; 4] {
+        let dims = layout.plane_dims(width, height).expect("layout geometry");
+        let sampling = layout.sampling().expect("layout sampling");
+        let (chroma_mb_width, chroma_mb_height) =
+            layout.chroma_mb().expect("layout chroma macroblock");
+        let columns = width.div_ceil(MACROBLOCK);
+        let rows = height.div_ceil(MACROBLOCK);
+        let padded = [
+            (MACROBLOCK * columns, MACROBLOCK * rows),
+            (chroma_mb_width * columns, chroma_mb_height * rows),
+            (chroma_mb_width * columns, chroma_mb_height * rows),
+            (MACROBLOCK * columns, MACROBLOCK * rows),
+        ];
+        let mut planes: [Plane; 4] = std::array::from_fn(|index| {
+            let (plane_width, plane_height) = if dims[index].0 == 0 {
+                (0, 0)
+            } else {
+                padded[index]
+            };
+
+            Plane {
+                width: dims[index].0,
+                height: dims[index].1,
+                stride: plane_width as usize,
+                data: vec![0u8; plane_width as usize * plane_height as usize],
+            }
+        });
+
+        let (step_x, step_y) = match sampling {
+            Sampling::Yuv420 => (2usize, 2usize),
+            Sampling::Yuv422 => (2, 1),
+            Sampling::Yuv444 => (1, 1),
+        };
+        let source_width = width as usize;
+        let source_height = height as usize;
+
+        for (index, plane) in planes.iter_mut().enumerate() {
+            for y in 0..plane.data.len() / plane.stride.max(1) {
+                for x in 0..plane.stride {
+                    let column = x.min(plane.width.max(1) as usize - 1);
+                    let line = y.min(plane.height.max(1) as usize - 1);
+
+                    plane.data[y * plane.stride + x] = match index {
+                        0 => {
+                            let (red, green, blue) = rgb(rgba, (line * source_width + column) * 4);
+
+                            luma_code(red, green, blue)
+                        }
+                        3 => rgba[(line * source_width + column) * 4 + 3],
+                        plane_index => {
+                            let (red, green, blue) = average_rgb(
+                                rgba,
+                                source_width,
+                                source_height,
+                                column * step_x,
+                                line * step_y,
+                                step_x,
+                                step_y,
+                            );
+                            let luma = KR * red + KG * green + KB * blue;
+
+                            if plane_index == 1 {
+                                chroma_code(blue, luma, 1.0 - KB)
+                            } else {
+                                chroma_code(red, luma, 1.0 - KR)
+                            }
+                        }
+                    };
+                }
+            }
+        }
+
+        planes
+    }
+
+    #[test]
+    fn the_colour_conversion_matches_its_scalar_definition() {
+        // Sizes that cover the vector groups and the scalar tails of every plane, the
+        // padding of the last macroblock row and column, and the odd geometry where a
+        // chroma footprint runs past the picture: two pixels wide is below one vector
+        // group, 1280 × 720 is the benchmark's own second size.
+        for (width, height) in [
+            (1u32, 1u32),
+            (2, 2),
+            (3, 5),
+            (7, 9),
+            (8, 8),
+            (16, 16),
+            (17, 15),
+            (33, 9),
+            (1280, 720),
+            (1920, 1080),
+        ] {
+            let rgba = rgba_picture(width, height, |x, y| {
+                let noise = (x * 7 + y * 13) as u8;
+
+                [x as u8, y as u8 ^ noise, (x + y) as u8, 255 - (x as u8)]
+            });
+
+            for layout in [Layout::Shq0, Layout::Shq2, Layout::Shq4, Layout::Shq7] {
+                let produced = picture_from_rgba(width, height, layout, &rgba).expect("planes");
+                let reference = reference_planes(width, height, layout, &rgba);
+
+                for (index, (made, expected)) in
+                    produced.planes.iter().zip(reference.iter()).enumerate()
+                {
+                    assert_eq!(
+                        made.data, expected.data,
+                        "{layout:?} {width} × {height}: plane {index} differs"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_transform_and_quantisation_match_their_scalar_definition() {
+        let mut noise = 0x9e37_79b9u32;
+
+        for quality in [1u8, 52, 70, 98, 99] {
+            let plan = QuantPlan::new(quality);
+
+            for block in 0..256u32 {
+                let mut samples = [0u8; 64];
+
+                for sample in &mut samples {
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // A spread that reaches both extremes and the flat blocks the DC path
+                    // of §4.3 treats specially.
+                    *sample = match block % 8 {
+                        0 => 0,
+                        1 => 255,
+                        2 => 128,
+                        _ => (noise >> 24) as u8,
+                    };
+                }
+
+                let produced = quantise(&samples, &plan);
+                let reference = quantise_scalar(&samples, &plan);
+
+                assert_eq!(
+                    produced.levels, reference.levels,
+                    "Q{quality} block {block}: levels differ"
+                );
+                assert_eq!(
+                    produced.dc, reference.dc,
+                    "Q{quality} block {block}: the DC level differs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_packed_code_words_spell_the_documented_codes() {
+        // Every entry of §5.4 must be reachable through the index §4.7 writes with, and
+        // must spell the code word the table holds.
+        for &(run, level, code) in &AC_CODES {
+            let word = ac_code(usize::from(run), u32::from(level)).expect("a tabulated code");
+
+            assert_eq!(u32::from(word.length) as usize, code.len());
+            assert_eq!(spell(word), code, "run {run}, level {level}");
+        }
+
+        assert_eq!(spell(EOB), EOB_CODE);
+        assert_eq!(spell(ESCAPE), ESC_CODE);
+        assert_eq!(spell(SKIP_RUN), SKIP_RUN_GROUP);
+
+        for index in 0..12 {
+            assert_eq!(spell(DC_LUMA_WORDS[index]), DC_LUMA_CODES[index]);
+            assert_eq!(spell(DC_CHROMA_WORDS[index]), DC_CHROMA_CODES[index]);
+        }
+
+        // A run or level the table does not hold is written with the escape code (§5.3).
+        assert!(ac_code(32, 1).is_none());
+        assert!(ac_code(0, 41).is_none());
+        assert!(ac_code(0, 0).is_none());
+    }
+
+    /// A packed code word as the text §5 writes it, left to right.
+    fn spell(word: CodeWord) -> String {
+        (0..u32::from(word.length))
+            .map(|bit| {
+                if (word.bits >> bit) & 1 == 1 {
+                    '1'
+                } else {
+                    '0'
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_writer_packs_the_same_bits_a_bit_at_a_time_writer_does() {
+        // The reservoir of [`BitWriter`] must produce the byte sequence a writer that only
+        // ever appends one bit produces, whatever order the fields arrive in.
+        let mut noise = 0x2545_f491u32;
+        let mut fields = Vec::new();
+
+        for _ in 0..512 {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+
+            let count = noise % 33;
+            fields.push((noise.rotate_left(7), count));
+        }
+
+        let mut writer = BitWriter::new();
+        let mut expected = Vec::new();
+        let mut byte = 0u8;
+        let mut used = 0u32;
+
+        for &(value, count) in &fields {
+            writer.write_bits(value, count);
+
+            for index in 0..count {
+                if (value >> index) & 1 == 1 {
+                    byte |= 1 << used;
+                }
+
+                used += 1;
+
+                if used == 8 {
+                    expected.push(byte);
+                    byte = 0;
+                    used = 0;
+                }
+            }
+        }
+
+        if used != 0 {
+            expected.push(byte);
+        }
+
+        assert_eq!(writer.finish(), expected);
     }
 }

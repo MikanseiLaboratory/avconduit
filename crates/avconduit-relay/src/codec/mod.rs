@@ -38,10 +38,13 @@
 //! - **Reserved wrapper bits.** Byte 6 bits 2–7 and byte 7 are ignored, and the
 //!   high-precision bit does not change the bitstream (§8.7, §6.5).
 
+use std::ops::Range;
+
 use avconduit_core::ConduitError;
 
 use crate::wire::{Field, Layout};
 
+pub(crate) mod basis;
 pub mod bits;
 pub mod block;
 pub mod encode;
@@ -67,6 +70,18 @@ const MAX_DIMENSION: u32 = 8192;
 
 /// The largest total pixel count the reference decoder accepts, 8192 × 4320 (§2.5).
 const MAX_PIXELS: u64 = 8192 * 4320;
+
+/// The fewest macroblock rows worth sharing between threads.
+const PARALLEL_MINIMUM_ROWS: u32 = 8;
+
+/// The fewest samples worth sharing between threads.
+const PARALLEL_MINIMUM_PIXELS: u64 = 256 * 256;
+
+/// The most bands, and so the most threads, one picture may be decoded in.
+///
+/// A band is a whole group of macroblock rows; more bands than this would hand each
+/// thread too few rows to pay for its start-up.
+const MAXIMUM_BANDS: u32 = 16;
 
 /// One plane of a decoded picture, cropped to its visible size.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,12 +151,36 @@ pub struct Picture {
 ///
 /// Returns [`ConduitError::Unsupported`] for the legacy variant (§3.6) and for
 /// changed-region payloads (§3.7).
+///
+/// Rows are independent — each resets its own predictors and writes its own band of
+/// every plane (§4.5, §6.4) — so a picture large enough to pay for them is decoded on
+/// several scoped threads. The returned picture is the same either way, and a small
+/// picture stays on the calling thread.
 pub fn decode(
     payload: &[u8],
     layout: Layout,
     width: u32,
     height: u32,
     field: Field,
+) -> Result<Picture, ConduitError> {
+    let bands = parallel_band_count(width, height);
+
+    decode_with_band_count(payload, layout, width, height, field, bands)
+}
+
+/// [`decode`], with the number of row bands fixed by the caller.
+///
+/// `bands` decides only how the work is scheduled — one band after another on the
+/// calling thread, or one band per scoped thread — never what is decoded: the rows of
+/// a picture are independent (§4.5, §6.4). The tests pass one band and many to check
+/// the sequential and threaded paths against each other.
+fn decode_with_band_count(
+    payload: &[u8],
+    layout: Layout,
+    width: u32,
+    height: u32,
+    field: Field,
+    bands: u32,
 ) -> Result<Picture, ConduitError> {
     // Changed-region payloads are their own container: dispatch before reading
     // anything that would only make sense for a picture (§3.7).
@@ -237,42 +276,15 @@ pub fn decode(
         columns: columns as usize,
     };
 
-    let mut offset = WRAPPER_LEN;
-
-    for row in 0..rows {
-        if payload.len() < offset + CHUNK_SIZE_LEN {
-            return Err(ConduitError::Invalid("row chunk size is truncated (§3.5)"));
-        }
-
-        let size = read_u24(&payload[offset..offset + CHUNK_SIZE_LEN]);
-
-        if size < CHUNK_MIN_SIZE {
-            return Err(ConduitError::Invalid("row chunk size is below four (§3.5)"));
-        }
-
-        let Some(end) = offset.checked_add(size) else {
-            return Err(ConduitError::Invalid(
-                "row chunk size overflows the payload length (§3.5)",
-            ));
-        };
-
-        if end > payload.len() {
-            return Err(ConduitError::Invalid(
-                "row chunk runs past the end of the payload (§3.5)",
-            ));
-        }
-
-        decode_row(
-            &payload[offset + CHUNK_SIZE_LEN..end],
-            &geometry,
-            row,
-            quality,
-            short_dc,
-            &mut planes,
-        )?;
-
-        offset = end;
-    }
+    decode_rows(
+        payload,
+        &geometry,
+        rows,
+        quality,
+        short_dc,
+        bands,
+        &mut planes,
+    )?;
 
     // Any bytes after the last chunk, including the four trailer bytes of §3.5, are
     // not validated (§7.1, §8.5).
@@ -332,6 +344,316 @@ struct RowGeometry {
     columns: usize,
 }
 
+/// A plane's share of one band of macroblock rows, and the geometry `put_block` clips
+/// against (§6.4).
+struct PlaneBand<'a> {
+    /// The band's rows, row by row, `stride` bytes apart.
+    data: &'a mut [u8],
+
+    /// The plane's visible width in samples.
+    width: u32,
+
+    /// The plane's visible height in samples.
+    height: u32,
+
+    /// The distance between the starts of two rows, in bytes.
+    stride: usize,
+
+    /// The plane row `data[0]` is.
+    first_row: u32,
+}
+
+/// The shape of one plane, without borrowing its samples.
+#[derive(Clone, Copy)]
+struct PlaneMeta {
+    /// The plane's visible width in samples.
+    width: u32,
+
+    /// The plane's visible height in samples.
+    height: u32,
+
+    /// The distance between the starts of two rows, in bytes.
+    stride: usize,
+}
+
+/// One validated row chunk: where its bits are in the payload, and its row (§3.5).
+#[derive(Clone)]
+struct RowChunk {
+    /// The chunk's bit payload, after its three-byte size field (§3.5).
+    data: Range<usize>,
+
+    /// The macroblock row this chunk decodes (§3.5).
+    row: u32,
+}
+
+/// Decodes every row chunk of `payload` into `planes` (§3.5, §4.8).
+///
+/// The chunk size fields are validated first, because they are container structure:
+/// a bad one must not be reported before an earlier row's own decode error (§3.9). The
+/// sound rows are then decoded in `bands` contiguous bands, one after another when
+/// there is one and one per scoped thread when there are more.
+fn decode_rows(
+    payload: &[u8],
+    geometry: &RowGeometry,
+    rows: u32,
+    quality: u8,
+    short_dc: bool,
+    bands: u32,
+    planes: &mut [Plane; 4],
+) -> Result<(), ConduitError> {
+    let mut chunks = Vec::with_capacity(rows as usize);
+    let trailing = read_row_chunks(payload, rows, &mut chunks);
+
+    if chunks.is_empty() {
+        return match trailing {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        };
+    }
+
+    // `chunks` holds at most one chunk per macroblock row, so its length fits.
+    let decodable = rows.min(chunks.len() as u32);
+    let result = decode_bands(
+        payload,
+        geometry,
+        quality,
+        short_dc,
+        &chunks,
+        bands.clamp(1, decodable),
+        planes,
+    );
+
+    match (result, trailing) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Some((_, error))) => Err(error),
+        (Ok(()), None) => Ok(()),
+    }
+}
+
+/// Reads and validates the size field of every row chunk (§3.5).
+///
+/// `chunks` receives the chunks in row order. A bad size field stops the scan and is
+/// returned with its row; `chunks` then holds every earlier row, which [`decode_rows`]
+/// decodes before it may report the error.
+fn read_row_chunks(
+    payload: &[u8],
+    rows: u32,
+    chunks: &mut Vec<RowChunk>,
+) -> Option<(u32, ConduitError)> {
+    let mut offset = WRAPPER_LEN;
+
+    for row in 0..rows {
+        if payload.len() < offset + CHUNK_SIZE_LEN {
+            return Some((
+                row,
+                ConduitError::Invalid("row chunk size is truncated (§3.5)"),
+            ));
+        }
+
+        let size = read_u24(&payload[offset..offset + CHUNK_SIZE_LEN]);
+
+        if size < CHUNK_MIN_SIZE {
+            return Some((
+                row,
+                ConduitError::Invalid("row chunk size is below four (§3.5)"),
+            ));
+        }
+
+        let Some(end) = offset.checked_add(size) else {
+            return Some((
+                row,
+                ConduitError::Invalid("row chunk size overflows the payload length (§3.5)"),
+            ));
+        };
+
+        if end > payload.len() {
+            return Some((
+                row,
+                ConduitError::Invalid("row chunk runs past the end of the payload (§3.5)"),
+            ));
+        }
+
+        chunks.push(RowChunk {
+            data: offset + CHUNK_SIZE_LEN..end,
+            row,
+        });
+
+        offset = end;
+    }
+
+    None
+}
+
+/// Decodes `chunks` in `band_count` contiguous bands of macroblock rows.
+fn decode_bands(
+    payload: &[u8],
+    geometry: &RowGeometry,
+    quality: u8,
+    short_dc: bool,
+    chunks: &[RowChunk],
+    band_count: u32,
+    planes: &mut [Plane; 4],
+) -> Result<(), ConduitError> {
+    // One chunk per macroblock row, so the count fits a u32.
+    let rows = chunks.len() as u32;
+    let meta: [PlaneMeta; 4] = std::array::from_fn(|index| PlaneMeta {
+        width: planes[index].width,
+        height: planes[index].height,
+        stride: planes[index].stride,
+    });
+    let [luma, cb, cr, alpha] = planes;
+    let mut remainders: [&mut [u8]; 4] = [
+        luma.data.as_mut_slice(),
+        cb.data.as_mut_slice(),
+        cr.data.as_mut_slice(),
+        alpha.data.as_mut_slice(),
+    ];
+    let bands = band_ranges(rows, band_count);
+
+    if bands.len() == 1 {
+        let mut views = take_band(&mut remainders, &meta, geometry, &bands[0]);
+
+        for chunk in chunks {
+            decode_row(
+                &payload[chunk.data.clone()],
+                geometry,
+                chunk.row,
+                quality,
+                short_dc,
+                &mut views,
+            )?;
+        }
+
+        return Ok(());
+    }
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bands.len());
+
+        for band in &bands {
+            let views = take_band(&mut remainders, &meta, geometry, band);
+            let band_chunks = &chunks[band.start as usize..band.end as usize];
+
+            handles.push(scope.spawn(move || -> Result<(), ConduitError> {
+                let mut views = views;
+
+                for chunk in band_chunks {
+                    decode_row(
+                        &payload[chunk.data.clone()],
+                        geometry,
+                        chunk.row,
+                        quality,
+                        short_dc,
+                        &mut views,
+                    )?;
+                }
+
+                Ok(())
+            }));
+        }
+
+        let mut failure = None;
+
+        // Joining in band order means the error reported is the earliest failing row,
+        // exactly the row the sequential decoder would have stopped at.
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failure = failure.or(Some(error)),
+                Err(_) => {
+                    return Err(ConduitError::Invalid("a row decoder thread panicked"));
+                }
+            }
+        }
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Borrows the next band of rows from each plane's remaining samples.
+fn take_band<'a>(
+    remainders: &mut [&'a mut [u8]; 4],
+    meta: &[PlaneMeta; 4],
+    geometry: &RowGeometry,
+    band: &Range<u32>,
+) -> [PlaneBand<'a>; 4] {
+    std::array::from_fn(|index| {
+        let (first_row, length) = band_span(meta[index], geometry.layout, index, band);
+        let rest = std::mem::take(&mut remainders[index]);
+        let (data, tail) = rest.split_at_mut(length);
+        remainders[index] = tail;
+
+        PlaneBand {
+            data,
+            width: meta[index].width,
+            height: meta[index].height,
+            stride: meta[index].stride,
+            first_row,
+        }
+    })
+}
+
+/// The first plane row, and the number of bytes, that one band of macroblock rows
+/// contributes to plane `index` (§6.4).
+///
+/// Luma and alpha are 16 samples tall per macroblock (§4.1) and chroma uses the
+/// layout's chroma macroblock height (§2.2), so every band boundary falls on a block
+/// boundary and no block straddles two bands.
+fn band_span(meta: PlaneMeta, layout: Layout, index: usize, band: &Range<u32>) -> (u32, usize) {
+    let step = if index == 0 || index == 3 {
+        16
+    } else {
+        layout.chroma_mb().map_or(16, |(_, height)| height)
+    };
+
+    let first_row = band.start * step;
+    let last_row = (band.end * step).min(meta.height);
+    let rows = last_row.saturating_sub(first_row);
+
+    (first_row, rows as usize * meta.stride)
+}
+
+/// Splits `rows` macroblock rows into `count` contiguous bands, as evenly as possible.
+fn band_ranges(rows: u32, count: u32) -> Vec<Range<u32>> {
+    let base = rows / count;
+    let extra = rows % count;
+    let mut bands = Vec::with_capacity(count as usize);
+    let mut first = 0;
+
+    for index in 0..count {
+        let size = base + u32::from(index < extra);
+
+        bands.push(first..first + size);
+        first += size;
+    }
+
+    bands
+}
+
+/// The number of bands a picture of `width` × `height` is decoded in.
+///
+/// A small picture stays on the calling thread: the thread hand-off would cost more
+/// than the rows it shares. A large one is split up to [`MAXIMUM_BANDS`] ways, as wide
+/// as the process may run in parallel and no wider than the rows it has.
+fn parallel_band_count(width: u32, height: u32) -> u32 {
+    let rows = height.div_ceil(16);
+
+    if rows < PARALLEL_MINIMUM_ROWS
+        || u64::from(width) * u64::from(height) < PARALLEL_MINIMUM_PIXELS
+    {
+        return 1;
+    }
+
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+
+    u32::try_from(available)
+        .map_or(MAXIMUM_BANDS, |count| count.min(MAXIMUM_BANDS))
+        .min(rows)
+}
+
 /// Decodes one macroblock row from its own chunk (§3.5, §4.8).
 ///
 /// The predictors reset at the start of the row; the skip run, mode bit, block kinds
@@ -342,7 +664,7 @@ fn decode_row(
     row: u32,
     quality: u8,
     short_dc: bool,
-    planes: &mut [Plane; 4],
+    planes: &mut [PlaneBand<'_>; 4],
 ) -> Result<(), ConduitError> {
     let mut reader = BitReader::new(data);
     let mut context = Context::new(quality, short_dc);
@@ -422,7 +744,7 @@ fn decode_row(
 
 /// Writes an 8×8 block into its plane, clipping at the visible edges (§6.4).
 fn put_block(
-    planes: &mut [Plane; 4],
+    planes: &mut [PlaneBand<'_>; 4],
     layout: Layout,
     row: u32,
     column: usize,
@@ -432,19 +754,24 @@ fn put_block(
     let (x, y) = block_origin(layout, spec, row, column);
     let plane = &mut planes[usize::from(spec.plane)];
 
-    if x >= plane.width || y >= plane.height {
+    if x >= plane.width || y >= plane.height || y < plane.first_row {
         return;
     }
 
     let width = ((plane.width - x) as usize).min(8);
     let height = ((plane.height - y) as usize).min(8);
+    let start = (y - plane.first_row) as usize * plane.stride + x as usize;
 
     for line in 0..height {
-        let destination = (y as usize + line) * plane.stride + x as usize;
+        let destination = start + line * plane.stride;
         let source = line * 8;
 
-        plane.data[destination..destination + width]
-            .copy_from_slice(&samples[source..source + width]);
+        // Every band boundary is a block boundary, so `destination` is always inside
+        // the band; skipping rather than indexing keeps a malformed layout from
+        // panicking.
+        if let Some(cell) = plane.data.get_mut(destination..destination + width) {
+            cell.copy_from_slice(&samples[source..source + width]);
+        }
     }
 }
 
@@ -681,6 +1008,64 @@ mod tests {
         let picture = decode(&payload, Layout::Shq2, 64, 16, Field::Progressive).expect("decode");
 
         assert_flat(&picture.planes[0], 64, 16, 128);
+    }
+
+    #[test]
+    fn a_large_picture_decodes_the_same_in_one_band_or_many() {
+        // Sixteen macroblock rows of sixteen skipped macroblocks each: every plane is
+        // flat 128. Decoded once on the calling thread and once shared out.
+        let chunk: &[u8] = &[0x30, 0x00];
+        let chunks = [chunk; 16];
+        let payload = make_payload(198, 256, 256, 0x00, 0, &chunks);
+
+        let sequential =
+            decode_with_band_count(&payload, Layout::Shq0, 256, 256, Field::Progressive, 1)
+                .expect("one band");
+        let threaded =
+            decode_with_band_count(&payload, Layout::Shq0, 256, 256, Field::Progressive, 8)
+                .expect("eight bands");
+
+        assert_eq!(sequential, threaded);
+        assert_flat(&threaded.planes[0], 256, 256, 128);
+        assert_flat(&threaded.planes[1], 128, 128, 128);
+        assert_flat(&threaded.planes[2], 128, 128, 128);
+        assert_eq!(threaded.planes[3], Plane::new((0, 0)));
+    }
+
+    #[test]
+    fn bands_partition_the_rows() {
+        for (rows, count) in [(68u32, 8u32), (16, 8), (45, 3), (1, 1)] {
+            let bands = band_ranges(rows, count);
+            let mut next = 0;
+
+            assert_eq!(bands.len(), count as usize);
+
+            for band in bands {
+                assert_eq!(band.start, next);
+                assert!(band.end > band.start, "a band carries at least one row");
+                next = band.end;
+            }
+
+            assert_eq!(next, rows);
+        }
+    }
+
+    #[test]
+    fn only_pictures_with_work_to_share_are_split() {
+        // Too few rows, or too few samples, stays on the calling thread.
+        assert_eq!(parallel_band_count(1280, 64), 1);
+        assert_eq!(parallel_band_count(32, 1080), 1);
+        assert_eq!(parallel_band_count(256, 128), 1);
+
+        // A picture that is large in both is split, but never wider than the cap or
+        // the rows it has.
+        for (width, height) in [(1920u32, 1080u32), (256, 256)] {
+            let bands = parallel_band_count(width, height);
+
+            assert!(bands >= 1);
+            assert!(bands <= MAXIMUM_BANDS);
+            assert!(bands <= height.div_ceil(16));
+        }
     }
 
     #[test]

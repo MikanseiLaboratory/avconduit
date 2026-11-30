@@ -153,30 +153,78 @@ impl SchemeA {
 
     /// Processes one buffer in eight-byte words, the last one zero-padded.
     fn transform(&mut self, buffer: &mut [u8], descramble: bool) {
-        for chunk in buffer.chunks_mut(8) {
-            let mut padded = [0u8; 8];
-            padded[..chunk.len()].copy_from_slice(chunk);
+        let (words, tail) = buffer.as_chunks_mut::<8>();
 
-            let word = u64::from_le_bytes(padded);
-            let x = self.s0 ^ (self.s0 << 23);
-            let t = x ^ self.s1 ^ (x >> 17) ^ (self.s1 >> 26);
-            let key = t.wrapping_add(self.s1);
-
-            let output = if descramble {
-                let plain = word ^ key;
-                self.s0 = self.s1;
-                self.s1 = t ^ plain;
-                plain
-            } else {
-                let cipher = word ^ key;
-                self.s0 = self.s1;
-                self.s1 = t ^ word;
-                cipher
-            };
-
-            chunk.copy_from_slice(&output.to_le_bytes()[..chunk.len()]);
+        // The direction picks which word feeds the second state update, so it is a
+        // compile-time choice: one word loop per direction, no branch in the chain.
+        // Neither the direction nor the padding lets two words be independent — the
+        // next state is a function of the current one in both directions — so the
+        // chain is serial and the only work to remove is the copying.
+        if descramble {
+            self.transform_words::<true>(words, tail);
+        } else {
+            self.transform_words::<false>(words, tail);
         }
     }
+
+    /// The word loop, with the tail that is shorter than a word handled once.
+    ///
+    /// Whole words are read and written as `u64`s straight out of the buffer, so the
+    /// eight bytes of a word never pass through a stack array on the hot path.
+    fn transform_words<const DESCRAMBLE: bool>(&mut self, words: &mut [[u8; 8]], tail: &mut [u8]) {
+        let mut s0 = self.s0;
+        let mut s1 = self.s1;
+
+        for word in words.iter_mut() {
+            let input = u64::from_le_bytes(*word);
+            let (output, next0, next1) = scheme_a_step::<DESCRAMBLE>(s0, s1, input);
+
+            *word = output.to_le_bytes();
+            s0 = next0;
+            s1 = next1;
+        }
+
+        if !tail.is_empty() {
+            // §3.4 pads the last word with zeroes and only the real bytes are stored
+            // back, so the padding cannot leak into the next buffer of the frame.
+            let mut padded = [0u8; 8];
+
+            padded[..tail.len()].copy_from_slice(tail);
+
+            let (output, next0, next1) =
+                scheme_a_step::<DESCRAMBLE>(s0, s1, u64::from_le_bytes(padded));
+
+            tail.copy_from_slice(&output.to_le_bytes()[..tail.len()]);
+            s0 = next0;
+            s1 = next1;
+        }
+
+        self.s0 = s0;
+        self.s1 = s1;
+    }
+}
+
+/// One step of scheme A's generator: the output word and both next state words.
+///
+/// The recurrence is `out[i] = in[i] ^ f(s0, s1)` with `(s0, s1)` advancing on every
+/// word; scrambling feeds `in[i]` back into the second state word and descrambling
+/// feeds the plaintext it recovered, which is the only difference between the two
+/// directions.
+///
+/// XOR is associative, so the last line is the same word whether it is written as
+/// `t ^ (in ^ key)` or as `t ^ in ^ key`; the second form is used because it lets the
+/// state update begin as soon as `t` and `key` are known instead of waiting for the
+/// output word, and descrambling's state chain is what limits the loop.
+#[inline(always)]
+fn scheme_a_step<const DESCRAMBLE: bool>(s0: u64, s1: u64, input: u64) -> (u64, u64, u64) {
+    let x = s0 ^ (s0 << 23);
+    let t = x ^ s1 ^ (x >> 17) ^ (s1 >> 26);
+    let key = t.wrapping_add(s1);
+
+    let output = input ^ key;
+    let recovered = if DESCRAMBLE { key } else { 0 };
+
+    (output, s1, t ^ input ^ recovered)
 }
 
 /// Scheme B's table XOR followed by the multiply-add-xor chain (§3.4).

@@ -177,6 +177,47 @@ skip themselves when the runtime is missing, so a machine without it reports a s
 rather than a pass that proves nothing.
 
 
+## Performance
+
+The codec and the connection's per-frame paths have benchmarks:
+
+```text
+cargo bench -p avconduit-relay --bench codec
+cargo bench -p avconduit-relay --bench paths
+```
+
+Measured on one desktop machine (1920×1080, the layout the session encodes unless a caller
+asks for another):
+
+| path | before | after |
+|---|---|---|
+| encode, middle quality | 242 ms | **1.9 ms** |
+| encode, high quality | 302 ms | **5.6 ms** |
+| decode, middle quality | 18.0 ms | **1.4 ms** |
+| decode, high quality | 362 ms | **4.6 ms** |
+| RGBA to planes (`picture_from_rgba`) | 25.2 ms | **2.7 ms** |
+| colour planes to RGBA, opaque | 1.75 ms | **1.17 ms** |
+| colour planes to RGBA, with alpha | 7.99 ms | **1.32 ms** |
+| scramble, scheme A | 2.98 ms | **1.05 ms** |
+| descramble, scheme A | 3.79 ms | **1.62 ms** |
+| audio block encode | 3.65 µs | **2.61 µs** |
+| audio block decode | 1.62 µs | **0.79 µs** |
+
+What changed: the variable-length code lookup and the transform basis were precomputed
+instead of being searched or computed per coefficient; the plane conversion and the
+quantisation run as AVX2 kernels when the machine has them, with the scalar definitions kept
+as the reference those kernels are tested against; a picture is split into row bands across up
+to sixteen scoped threads, which is skipped for small pictures; and the audio and scrambling
+loops no longer copy each word through the stack.
+
+The encoded bitstream and the decoded pictures are unchanged, byte for byte: the tests that
+compare each vector kernel against its scalar definition run over odd geometries, borders and
+padding, and the checksums of the benchmark payloads were compared against the previous tree.
+
+Threads per picture are a deliberate trade: the bands make a 1080p picture several times
+faster while it is large enough to pay for the hand-off, and small pictures stay on one
+thread. An application that would rather keep its own thread pool can call the single-band
+functions directly.
 ## Specifications
 
 How each claim in the status table is checked, and which ones are not, is in [docs/verification.md](docs/verification.md).

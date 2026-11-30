@@ -17,6 +17,7 @@
 
 use avconduit_core::ConduitError;
 
+use super::basis;
 use super::bits::BitReader;
 use super::tables::{self, AcSymbol, INTRA_QUANT, ZIGZAG};
 
@@ -264,10 +265,13 @@ fn dequantise(level: i32, multiplier: i32) -> i16 {
 
 /// The separable 8×8 inverse DCT of §6.2, in double precision.
 ///
-/// Rows are accumulated in increasing `u` and the second pass in increasing `v`;
-/// all-zero rows and zero coefficients contribute no term, which is exact in double
-/// precision. `round_clamped` clamps before it rounds.
+/// Rows are accumulated in increasing `u` and the second pass in increasing `v`; an
+/// all-zero row is skipped, and a zero coefficient inside a used row adds exactly
+/// nothing in double precision. `round_clamped` clamps before it rounds. The basis of
+/// §6.2 comes from [`basis::table`], so no `cos()` is evaluated per coefficient and
+/// the sums keep the order they had when it was.
 fn inverse_dct(coefficients: &[i16; 64]) -> [u8; 64] {
+    let table = basis::table();
     let mut intermediate = [[0.0f64; 8]; 8];
     let mut used_rows = [false; 8];
 
@@ -280,14 +284,11 @@ fn inverse_dct(coefficients: &[i16; 64]) -> [u8; 64] {
         used_rows[v] = true;
 
         for (u, &coefficient) in row.iter().enumerate() {
-            if coefficient == 0 {
-                continue;
-            }
-
             let value = f64::from(coefficient);
+            let weights = &table[u];
 
             for (x, cell) in intermediate[v].iter_mut().enumerate() {
-                *cell += basis(x, u) * value;
+                *cell += weights[x] * value;
             }
         }
     }
@@ -303,8 +304,11 @@ fn inverse_dct(coefficients: &[i16; 64]) -> [u8; 64] {
                 continue;
             }
 
-            for (x, cell) in sum.iter_mut().enumerate() {
-                *cell += basis(y, v) * intermediate[v][x];
+            // `B[y][v]`, one weight for the whole row.
+            let weight = table[v][y];
+
+            for (cell, &value) in sum.iter_mut().zip(intermediate[v].iter()) {
+                *cell += weight * value;
             }
         }
 
@@ -314,21 +318,6 @@ fn inverse_dct(coefficients: &[i16; 64]) -> [u8; 64] {
     }
 
     samples
-}
-
-/// `B[x][u] = C(u)/2 · cos((2x + 1)·u·π/16)` with `C(0) = 1/√2` and `C(u) = 1`
-/// otherwise (§6.2).
-///
-/// Evaluated in double precision rather than read from the table of nine decimals,
-/// as §6.2 requires.
-fn basis(x: usize, u: usize) -> f64 {
-    let scale = if u == 0 {
-        core::f64::consts::FRAC_1_SQRT_2
-    } else {
-        1.0
-    };
-
-    scale / 2.0 * ((2.0 * x as f64 + 1.0) * u as f64 * core::f64::consts::PI / 16.0).cos()
 }
 
 /// Clamps to `0..=255` and then rounds half up (§6.2).
