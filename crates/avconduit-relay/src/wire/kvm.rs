@@ -5,14 +5,21 @@
 //! binary forms:
 //!
 //! - **pointer, ten bytes** — `[0]` is `0x03`, `[1]` carries the two observed button
-//!   bits (6 and 7), `[2..4]` and `[4..6]` are x and y as little-endian `u16`
-//!   normalised to `0..=65535`, `[6..8]` moves with the pointer but has not been
+//!   bits (6 and 7), `[2..4]` is x and `[6..8]` is y as little-endian `u16`
+//!   normalised to `0..=65535`, `[4..6]` moves with the pointer but has not been
 //!   separated from it, and `[8..10]` is a small counter.
 //! - **key, nine bytes** — `[0]` is `0x0c`, `[1]` is the key's ASCII code, `[2..5]`
 //!   are zero, `[5]` is `1` while the key is held and `0` on release, and `[6..9]`
 //!   are zero.
 //!
-//! The two fields whose meaning is still unknown — the pointer's `[6..8]` and its
+//! **The y offset was corrected by experiment.** A client of this library sent the
+//! pointer position `(65535, 65535)` — the far corner — to a real source six times in a
+//! row, and the real pointer landed at the top-right corner of a 1920×1080 screen,
+//! `(1919, 0)`: x was applied exactly and y came out as zero. That is only consistent
+//! with the source reading y from `[6..8]`, so `[4..6]` carries something this model
+//! does not name rather than y. `kvm.md` §5 and §6 record the correction.
+//!
+//! The two fields whose meaning is still unknown — the pointer's `[4..6]` and its
 //! counter — are not part of [`KvmEvent`], so encoding an event writes zero there.
 //! A captured event therefore decodes to the documented position and buttons, but
 //! is not byte-for-byte re-encodable; the chapter records that as open.
@@ -40,8 +47,21 @@ const POINTER_BUTTONS: usize = 1;
 /// The index of the x field in a pointer event (`kvm.md` §6).
 const POINTER_X: usize = 2;
 
+/// The index of the field in a pointer event that moves with the pointer but has not
+/// been separated from it (`kvm.md` §5, §6).
+///
+/// It was once read as y; the far-corner experiment recorded in the module
+/// documentation moved y to [`POINTER_Y`]. Encoding writes zero here.
+const POINTER_UNMODELLED: usize = 4;
+
 /// The index of the y field in a pointer event (`kvm.md` §6).
-const POINTER_Y: usize = 4;
+///
+/// Corrected by experiment: the module documentation records the far-corner run that
+/// showed the source reads y from here, not from `[4..6]`.
+const POINTER_Y: usize = 6;
+
+/// The index of the counter in a pointer event (`kvm.md` §6).
+const POINTER_COUNTER: usize = 8;
 
 /// The index of the key's ASCII code (`kvm.md` §6).
 const KEY_CODE: usize = 1;
@@ -54,7 +74,7 @@ const BUTTON_MASK: u8 = 0xc0;
 
 /// Encodes one event as its ten- or nine-byte binary form (`kvm.md` §6).
 ///
-/// The pointer bytes whose meaning is still unknown, `[6..8]` and the counter
+/// The pointer bytes whose meaning is still unknown, `[4..6]` and the counter
 /// `[8..10]`, are written as zero: [`KvmEvent`] has no field for them.
 pub fn encode(event: &KvmEvent) -> Vec<u8> {
     match event {
@@ -65,6 +85,11 @@ pub fn encode(event: &KvmEvent) -> Vec<u8> {
             bytes[POINTER_BUTTONS] = buttons.bits();
             bytes[POINTER_X..POINTER_X + 2].copy_from_slice(&x.to_le_bytes());
             bytes[POINTER_Y..POINTER_Y + 2].copy_from_slice(&y.to_le_bytes());
+            // `[4..6]` carries something unmodelled and `[8..10]` the counter; the
+            // buffer is already zero, and filling the spans states the layout beside
+            // the two fields this model does write.
+            bytes[POINTER_UNMODELLED..POINTER_Y].fill(0);
+            bytes[POINTER_COUNTER..POINTER_LEN].fill(0);
 
             bytes
         }
@@ -83,10 +108,10 @@ pub fn encode(event: &KvmEvent) -> Vec<u8> {
 /// Decodes one event body, refusing a wrong length or an unknown kind
 /// (`kvm.md` §5, §6).
 ///
-/// A pointer event's unknown bytes are accepted as they arrive; its button byte must
-/// carry only the two observed button bits, and a key event's padding bytes must all
-/// be zero, so a body that cannot be the documented shape is an error rather than a
-/// guess.
+/// A pointer event's unmodelled `[4..6]` and its counter are accepted as they arrive;
+/// its button byte must carry only the two observed button bits, and a key event's
+/// padding bytes must all be zero, so a body that cannot be the documented shape is an
+/// error rather than a guess.
 ///
 /// # Errors
 ///
@@ -285,18 +310,19 @@ mod tests {
 
     #[test]
     fn the_captured_pointer_events_decode_to_the_documented_fields() {
-        // §6, the three pointer samples.
+        // §6, the three pointer samples. y is read from `[6..8]`, the offset the
+        // far-corner experiment established, so these are the re-derived values.
         let samples = [
             (
                 "03 00 da 03 3f ab 32 c7 3e 01",
                 0x03da,
-                0xab3f,
+                0xc732,
                 KvmButtons::NONE,
             ),
             (
                 "03 80 d5 02 3f 8e 7b c4 3e 01",
                 0x02d5,
-                0x8e3f,
+                0xc47b,
                 KvmButtons {
                     first: false,
                     second: true,
@@ -305,7 +331,7 @@ mod tests {
             (
                 "03 40 6c 01 3f 00 f8 c0 3e 01",
                 0x016c,
-                0x003f,
+                0xc0f8,
                 KvmButtons {
                     first: true,
                     second: false,
@@ -320,6 +346,34 @@ mod tests {
                 "{hex}"
             );
         }
+    }
+
+    /// The pointer bytes are pinned exactly: x at `[2..4]`, nothing modelled at
+    /// `[4..6]`, y at `[6..8]` and the counter at `[8..10]`.
+    ///
+    /// x and y differ, and neither is the other with its bytes swapped or shifted, so
+    /// an encoder that swapped them, or that still wrote y at `[4..6]`, cannot pass.
+    #[test]
+    fn the_pointer_bytes_put_x_at_two_and_y_at_six() {
+        let event = KvmEvent::pointer(0x1234, 0xabcd, KvmButtons::NONE);
+
+        assert_eq!(encode(&event), from_hex("03 00 34 12 00 00 cd ab 00 00"));
+    }
+
+    /// A decoded-then-encoded pointer event keeps x and y where the wire puts them.
+    ///
+    /// The captured sample's unmodelled `[4..6]` and counter `[8..10]` have no field,
+    /// so they come back as zero; x and y must still land at `[2..4]` and `[6..8]`.
+    #[test]
+    fn a_decoded_pointer_event_is_encoded_with_x_and_y_where_the_wire_puts_them() {
+        let captured = from_hex("03 00 83 6d 3f ab 0a ad 3d 01");
+        let event = decode(&captured).expect("the captured pointer event");
+        let encoded = encode(&event);
+
+        assert_eq!(encoded, from_hex("03 00 83 6d 00 00 0a ad 00 00"));
+        assert_eq!(u16::from_le_bytes([encoded[2], encoded[3]]), 28_035);
+        assert_eq!(u16::from_le_bytes([encoded[6], encoded[7]]), 44_298);
+        assert_eq!(decode(&encoded).expect("its own bytes"), event);
     }
 
     #[test]
@@ -344,7 +398,7 @@ mod tests {
 
     #[test]
     fn both_kinds_round_trip() {
-        let positions = [(0, 0), (1, 65_535), (28_035, 43_839), (0x1234, 0xabcd)];
+        let positions = [(0, 0), (1, 65_535), (28_035, 44_298), (0x1234, 0xabcd)];
         let buttons = [
             KvmButtons::NONE,
             KvmButtons {
@@ -392,7 +446,7 @@ mod tests {
     #[test]
     fn the_documented_value_and_element_are_pinned() {
         // A key event is fully described by the model, so its bytes and its base64
-        // are exact. §6's pointer samples carry two unknown bytes (6–7) and a
+        // are exact. §6's pointer samples carry two unmodelled bytes (4–5) and a
         // counter (8–9), which no event encodes, so no pointer sample is pinned as a
         // re-encoding.
         let pressed_a = KvmEvent::key(b'a', true);
@@ -408,14 +462,15 @@ mod tests {
 
     #[test]
     fn the_captured_element_value_decodes() {
-        // §5: one captured event's value and the pointer position it carries.
+        // §5: one captured event's value and the pointer position it carries, with y
+        // read from `[6..8]`: 0a ad is 44_298.
         let event = decode_value("AwCDbT+rCq09AQ==").expect("the captured event value");
 
         assert_eq!(
             event,
             KvmEvent::Pointer {
                 x: 28_035,
-                y: 43_839,
+                y: 44_298,
                 buttons: KvmButtons::NONE,
             }
         );

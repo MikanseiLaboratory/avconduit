@@ -12,7 +12,7 @@
 //!   pretends to know it. Which physical button each observed bit is cannot be told
 //!   from the capture either.
 //! - **No wheel.** The reference API has a vertical and a horizontal wheel; the
-//!   capture has not separated the pointer event's sixth and seventh bytes from the
+//!   capture has not separated the pointer event's fourth and fifth bytes from the
 //!   position, so this model has no wheel field and sends no scroll semantics.
 //! - **ASCII key codes only.** A captured key event carries the ASCII code of the
 //!   character in one byte. Modifiers and arrows were not captured and are not

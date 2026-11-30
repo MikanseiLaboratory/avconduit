@@ -1,16 +1,18 @@
 # Remote input (keyboard, pointer)
 
-Status: **implemented from a two-machine capture, and verified in one direction
+Status: **implemented from a two-machine capture, and verified in both directions
 against a real peer.** The capability and the two event kinds are implemented. A source
 advertises only the capability and sends **no** source-to-receiver endpoint element; a
 real source with input enabled was observed doing exactly that, and a real client
 engaged input against this implementation while the element was suppressed. An event is
 one kind-3 text document on the control connection the session already has, carrying a
 base64 value that decodes to a ten-byte pointer event or a nine-byte key event (§5, §6).
-The separate input connection §5 observed on `control + 2` is recorded but not dialled:
-what is implemented here keeps every event on the control connection. What is still
-open — the pointer event's sixth and seventh bytes, keys outside ASCII, a wheel, touch
-and clipboard — is listed in §2.
+Sending in the other direction moved a real pointer, and the far-corner run that
+established that also corrected the pointer's y offset to `[6..8]` (§6). The separate
+input connection §5 observed on `control + 2` is recorded but not dialled: what is
+implemented here keeps every event on the control connection. What is still open — the
+pointer event's fourth and fifth bytes, keys outside ASCII, a wheel, touch and clipboard
+— is listed in §2.
 
 ## 1. What is implemented
 
@@ -155,9 +157,10 @@ what the chapter still cannot say:
 
 **Still open, and deliberately absent from the model.**
 
-1. **Pointer bytes `[6..8]` and the counter `[8..10]`.** They are accepted as they
+1. **Pointer bytes `[4..6]` and the counter `[8..10]`.** They are accepted as they
    arrive and ignored on decode; an event encodes them as zero, so a captured pointer
-   event is not byte-for-byte re-encodable.
+   event is not byte-for-byte re-encodable. `[4..6]` was once read as y; the far-corner
+   experiment of §6 showed the source reads y from `[6..8]`.
 2. **Key codes outside ASCII.** Only the one-byte ASCII form was captured; an arrow or
    a modifier may use a longer shape that this library would refuse.
 3. **The third pointer button, the wheel, touch and clipboard.** None was captured, so
@@ -246,25 +249,28 @@ same scrambled text form the control connection uses, and it decodes to:
 **That element is the event, not an address.** One message is one input event. The base64
 decodes to ten bytes, and across 504 captured events the fields line up:
 
-| Byte | Meaning (inferred from the capture) |
+| Byte | Meaning (inferred from the capture, with 4–5 and 6–7 corrected in §6) |
 |---|---|
 | 0 | `03`, constant across every event |
 | 1 | button state: `00`, `40`, `80`, `c0` seen — bit 6 and bit 7 are two buttons |
 | 2–3 | pointer x, little-endian, normalised to 0–65535 |
-| 4–5 | pointer y, same scaling |
-| 6–7 | varies per event; wheel or a second axis (not yet separated) |
+| 4–5 | varies per event; something that moves with the pointer but is not y and is not yet separated (a wheel or a second axis, not named) |
+| 6–7 | pointer y, same scaling |
 | 8–9 | a small counter that decreases as the session runs (317, 314, 316, 314 …) |
 
 Two sample events, with the pointer moving right and a button bit set on the second:
 
 ```
-03 00 83 6d 3f ab 0a ad 3d 01   x=28035 y=43839  no button
-03 c0 91 6d 3f ab 0a ad 3d 01   x=28049 y=43839  both button bits
+03 00 83 6d 3f ab 0a ad 3d 01   x=28035 y=44298  no button
+03 c0 91 6d 3f ab 0a ad 3d 01   x=28049 y=44298  both button bits
 ```
+
+The y values are the re-derived ones: the table first read `[4..6]` as y, and §6's
+far-corner experiment moved y to `[6..8]`.
 
 What this settles: where the channel is, that it is the container format rather than a new
 one, that the extension header is a session constant, and that the event is the `u` value
-with a pointer position and button bits. What it does not: the meaning of bytes 6–7, the
+with a pointer position and button bits. What it does not: the meaning of bytes 4–5, the
 exact key encoding (no key events were captured), and what the three `u` values sent at
 session start (before any input) mean — they have the same shape and were most likely the
 session's opening messages rather than events.
@@ -276,14 +282,23 @@ A second capture, this time with typing, settles the rest.
 **Pointer, ten bytes, first byte `03`:**
 
 ```
-03 00 da 03 3f ab 32 c7 3e 01
-03 80 d5 02 3f 8e 7b c4 3e 01
-03 40 6c 01 3f 00 f8 c0 3e 01
+03 00 da 03 3f ab 32 c7 3e 01   x=986   y=50994
+03 80 d5 02 3f 8e 7b c4 3e 01   x=725   y=50299
+03 40 6c 01 3f 00 f8 c0 3e 01   x=364   y=49400
 ```
 
-`[1]` is the button state seen as `00`, `80`, `40` and `c0`; `[2..4]` and `[4..6]` are the
-pointer x and y, little-endian and normalised to sixteen bits; `[6..8]` moves with the
+`[1]` is the button state seen as `00`, `80`, `40` and `c0`; `[2..4]` is the pointer x and
+`[6..8]` is y, both little-endian and normalised to sixteen bits; `[4..6]` moves with the
 pointer as well and is not yet separated from position; `[8..10]` is a small counter.
+
+**The y offset was corrected by experiment.** A client of this library sent the pointer
+position `(65535, 65535)` — the far corner — to a real source six times in a row. The
+real pointer landed at the **top-right** corner of a 1920×1080 screen, `(1919, 0)`: x was
+applied exactly where the far corner puts it, and y came out as zero. A y read from
+`[4..6]` would have driven the pointer to the bottom, so the source must read y from
+`[6..8]`; the encoder, the decoder, the table above and the tests were corrected to
+match. The x and y beside each sample are the re-derived values at the corrected offset —
+before the correction their y came from `[4..6]` and was wrong.
 
 **Keyboard, nine bytes, first byte `0c`:**
 
@@ -301,12 +316,14 @@ release the reference binding's public API warns about. A captured session of or
 typing produced 38 of these, each press followed by its release.
 
 Both kinds travel as the value of the element described in §5, on the channel §5 locates.
-What remains open is only the sixth and seventh bytes of the pointer event and whether a key
-outside ASCII (an arrow, a modifier) uses the same nine-byte shape or a longer one.
+What remains open is only the fourth and fifth bytes of the pointer event and whether a
+key outside ASCII (an arrow, a modifier) uses the same nine-byte shape or a longer one.
 
 **Against this implementation.** A real client sent pointer events to this library's
 source and they arrived on the ordinary control connection, as the `u` values above,
 while the source advertised only `ntk_kvm="true"` and never opened the `control + 2`
 socket §5 observed. The separate connection is therefore a fact about that reference
-pair, not a requirement on a source that advertises the capability this way. Only pointer
-events were produced; a key event from a real peer is not yet observed.
+pair, not a requirement on a source that advertises the capability this way. In the other
+direction, this library's receiver sent pointer positions to a real source and the source
+moved its pointer; the far-corner run above is that direction, and it is what corrected
+y. A key event in either direction from a real peer is not yet observed.

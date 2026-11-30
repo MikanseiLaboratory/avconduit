@@ -70,7 +70,7 @@
 //!   connection. A malformed event is counted and dropped, never fatal. A `u` value
 //!   that is not base64 is still a receiver's endpoint answer of §1.2, recorded but not
 //!   dialled. The capture's separate connection to `control + 2` is recorded but not
-//!   dialled, and the pointer's sixth and seventh bytes, the wheel, non-ASCII keys,
+//!   dialled, and the pointer's fourth and fifth bytes, the wheel, non-ASCII keys,
 //!   touch and clipboard remain open (see `kvm.md` §2).
 //! - **Audio frames carry the clock.** The header's timecode and timestamp are what a
 //!   receiver pairs audio to video by; all-zeroes reads as epoch-old media and is
