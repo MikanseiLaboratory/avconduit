@@ -1,0 +1,56 @@
+import Avconduit
+
+#print axioms Avconduit.Scramble.xor_reassoc
+#print axioms Avconduit.Scramble.xor_cancel
+#print axioms Avconduit.Scramble.xor_state
+#print axioms Avconduit.Scramble.descramble_scramble
+#print axioms Avconduit.Scramble.state_roundtrip
+#print axioms Avconduit.Scramble.two_word_outputs
+#print axioms Avconduit.Scramble.chain_roundtrip
+#print axioms Avconduit.Scramble.two_word_roundtrip
+#print axioms Avconduit.Scramble.scheme_b_inverse_multiplier
+#print axioms Avconduit.Table.fill_cons_some
+#print axioms Avconduit.Table.fill_cons_none
+#print axioms Avconduit.Table.fill_mem
+#print axioms Avconduit.Table.fill_matches
+#print axioms Avconduit.Table.fill_none
+#print axioms Avconduit.Table.fill_eq_none_iff
+#print axioms Avconduit.Table.prefix_of_matches
+#print axioms Avconduit.Table.eq_of_matches
+#print axioms Avconduit.Table.fill_eq_some_of_unique
+#print axioms Avconduit.Table.lookup_eq_some
+#print axioms Avconduit.Table.lookup_length
+#print axioms Avconduit.Table.lookup_is_exactly_one
+#print axioms Avconduit.Table.matches_mod_16
+#print axioms Avconduit.Table.fill_mod_16
+#print axioms Avconduit.Table.isPrefixB_eq_true
+#print axioms Avconduit.Table.prefixFreeCheck_sound
+#print axioms Avconduit.Table.dcLuma_transcription
+#print axioms Avconduit.Table.acToy8_transcription
+#print axioms Avconduit.Table.dcLuma_wellFormed
+#print axioms Avconduit.Table.acToy8_wellFormed
+#print axioms Avconduit.Table.dcLuma_prefixFree
+#print axioms Avconduit.Table.acToy8_prefixFree
+#print axioms Avconduit.Table.dcLuma_lookup_100
+#print axioms Avconduit.Table.dcLuma_lookup_long
+#print axioms Avconduit.Table.acToy8_lookup_00100011
+#print axioms Avconduit.Table.acToy8_rejects_window_0
+#print axioms Avconduit.Table.dcLuma_len_le_16
+#print axioms Avconduit.Table.dcLuma_lookup_ignores_high_bits
+#print axioms Avconduit.Separable.sum_nil
+#print axioms Avconduit.Separable.sum_cons
+#print axioms Avconduit.Separable.sum_congr
+#print axioms Avconduit.Separable.sum_add
+#print axioms Avconduit.Separable.sum_zero
+#print axioms Avconduit.Separable.sum_mul_left
+#print axioms Avconduit.Separable.sum_comm
+#print axioms Avconduit.Separable.columnPass_eq_direct
+#print axioms Avconduit.Separable.direct_swap
+#print axioms Avconduit.Separable.direct_is_separable
+#print axioms Avconduit.Separable.zero_coefficient_term
+#print axioms Avconduit.Separable.add_zero_term
+#print axioms Avconduit.Separable.rowPass_zero_row
+#print axioms Avconduit.Separable.rowPass_omits_zero_coefficient
+#print axioms Avconduit.Separable.columnPass_skips_zero_row
+
+

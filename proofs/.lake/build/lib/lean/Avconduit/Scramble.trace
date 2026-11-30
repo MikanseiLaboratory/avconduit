@@ -1,0 +1,31 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["628a8fa1927b8ccf.olean"],
+  "m": false,
+  "i": "1e7cf66d84a41bdb.ilean",
+  "c": "19852f830e13105c.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=C:\\Users\\Flowing\\Documents\\deepseek-harness\\default-workspace\\avconduit\\proofs\\.lake\\build\\lib\\lean c:\\Users\\Flowing\\.elan\\toolchains\\leanprover--lean4---v4.36.0\\bin\\lean.exe C:\\Users\\Flowing\\Documents\\deepseek-harness\\default-workspace\\avconduit\\proofs\\Avconduit\\Scramble.lean -o C:\\Users\\Flowing\\Documents\\deepseek-harness\\default-workspace\\avconduit\\proofs\\.lake\\build\\lib\\lean\\Avconduit\\Scramble.olean -i C:\\Users\\Flowing\\Documents\\deepseek-harness\\default-workspace\\avconduit\\proofs\\.lake\\build\\lib\\lean\\Avconduit\\Scramble.ilean -c C:\\Users\\Flowing\\Documents\\deepseek-harness\\default-workspace\\avconduit\\proofs\\.lake\\build\\ir\\Avconduit\\Scramble.c --setup C:\\Users\\Flowing\\Documents\\deepseek-harness\\default-workspace\\avconduit\\proofs\\.lake\\build\\ir\\Avconduit\\Scramble.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["«avconduit-proofs»/Avconduit:extraDep",
+     [["@«avconduit-proofs»:extraDep", "00000000000006bb"]]],
+    ["imports", "00000000000006bb"]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.36.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+   "bd5dd4b1191d6a49"],
+  ["C:\\Users\\Flowing\\Documents\\deepseek-harness\\default-workspace\\avconduit\\proofs\\Avconduit\\Scramble.lean",
+   "1b9969801d3342d0"],
+  ["options", "00000000000006bb"],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: Avconduit.Scramble", "a5e4e506049359e1"],
+  ["Package.id?: (some avconduit-proofs)", "80d199b1878f47fb"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "f22b4ae453305c63"}
