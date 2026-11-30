@@ -7,6 +7,7 @@
 //! `cargo xtask fixture <name>` writes one synthetic picture fixture under
 //! `fixtures/captures/`; see that directory's `README.md`.
 
+mod dump;
 mod fixture;
 
 use std::fs;
@@ -36,6 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match command.as_str() {
         "lint-names" => lint_names(),
+        "dump-frames" => {
+            dump::main();
+
+            Ok(())
+        }
         "fixture" => run_fixture(),
         other => {
             eprintln!(
