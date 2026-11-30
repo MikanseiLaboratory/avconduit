@@ -1,6 +1,0 @@
-name = "avconduit-proofs"
-version = "0.1.0"
-defaultTargets = ["Avconduit"]
-
-[[lean_lib]]
-name = "Avconduit"
