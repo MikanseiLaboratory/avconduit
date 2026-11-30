@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "async")]
 use avconduit_core::Notifier;
 use avconduit_core::{
-    AudioFrame, ConduitError, Event, MediaSource, PeerInfo, PictureInfo, PixelFormat,
+    AudioFrame, ConduitError, Event, KvmEvent, MediaSource, PeerInfo, PictureInfo, PixelFormat,
     ReceiverConfig, SourceId, Statistics, StreamQuality, Transport, VideoFrame,
 };
 
@@ -132,6 +132,28 @@ impl Receiver {
     /// on.
     pub fn request_keyframe(&self) -> Result<(), ConduitError> {
         self.source.request_keyframe()
+    }
+
+    /// Sends one keyboard or pointer event to the source.
+    ///
+    /// The event travels as an ordinary kind-3 control document on the connection
+    /// this receiver already has; nothing new is dialled and the media path keeps
+    /// running. A source that did not advertise remote input ignores the event, so a
+    /// caller that wants a refusal should read
+    /// [`Receiver::peer_info`] and check the capability first.
+    ///
+    /// What this does not support: there is no wheel event, key codes are the ASCII
+    /// codes the capture showed, and only the two pointer buttons the capture showed
+    /// are represented. A caller that presses a key or button must send its release:
+    /// the library does not invent one when the session ends. The gaps are recorded
+    /// in `docs/protocol/kvm.md` §2.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Disconnected`] when the session is gone, and the
+    /// transport's own error when the write fails.
+    pub fn send_kvm(&self, event: KvmEvent) -> Result<(), ConduitError> {
+        self.source.send_kvm(&event)
     }
 
     /// Ends the session now rather than when the value is dropped.

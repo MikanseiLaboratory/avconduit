@@ -9,8 +9,10 @@
 //! `docs/protocol/audio.md` that fixes it.
 
 pub mod audio;
+pub(crate) mod base64;
 pub mod color;
 pub mod frame;
+pub mod kvm;
 pub mod layout;
 pub mod names;
 pub mod obfuscate;

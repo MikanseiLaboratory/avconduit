@@ -21,9 +21,10 @@ pub mod session;
 pub mod wire;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use avconduit_core::{
-    AudioFrame, BackendFactory, ConduitError, EncodedAudio, EncodedFrame, Kinds, MediaSink,
+    AudioFrame, BackendFactory, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds, MediaSink,
     MediaSource, Metadata, ReceiverConfig, SenderConfig, SourceBrowser, SourceId, Statistics,
     StreamQuality, Transport, VideoFrame,
 };
@@ -166,6 +167,14 @@ impl MediaSink for Announced {
 
     fn stream_quality(&self) -> StreamQuality {
         self.sender.stream_quality()
+    }
+
+    fn recv_event(&self, timeout: Duration) -> Option<Event> {
+        self.sender.recv_event(timeout)
+    }
+
+    fn dropped_input_events(&self) -> u64 {
+        self.sender.dropped_input_events()
     }
 
     fn shutdown(&self) {

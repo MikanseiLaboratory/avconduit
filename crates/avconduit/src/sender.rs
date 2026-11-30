@@ -1,12 +1,13 @@
 //! Publishing a named source.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 #[cfg(feature = "async")]
 use avconduit_core::Notifier;
 use avconduit_core::{
-    AudioFrame, ConduitError, EncodedAudio, EncodedFrame, Kinds, MediaSink, Metadata, SenderConfig,
-    Statistics, StreamQuality, Transport, VideoFrame,
+    AudioFrame, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds, MediaSink, Metadata,
+    SenderConfig, Statistics, StreamQuality, Transport, VideoFrame,
 };
 
 /// Publishes one named source.
@@ -221,6 +222,34 @@ impl Sender {
     /// discovery.
     pub fn port(&self) -> Option<u16> {
         self.sink.port()
+    }
+
+    /// Waits up to `timeout` for the next remote-input event from a receiver.
+    ///
+    /// A receiver driving this source's keyboard or pointer sends one event per
+    /// control message; the event arrives here as [`Event::Kvm`], in arrival order.
+    /// The session's reading thread queues it, so a wait here never holds up the
+    /// media path.
+    ///
+    /// Only a source configured with
+    /// [`SenderConfig::with_remote_input`](avconduit_core::SenderConfig::with_remote_input)
+    /// advertises remote input and accepts events; a source without it drops them and
+    /// keeps serving. A malformed event is counted and dropped rather than reported.
+    ///
+    /// What this does not do: there is no wheel event, key codes are the ASCII codes
+    /// the capture showed, only two pointer buttons are represented, and the library
+    /// never invents the release of a key or button still held — the caller sends
+    /// that. The gaps are recorded in `docs/protocol/kvm.md` §2.
+    pub fn recv_event(&self, timeout: Duration) -> Option<Event> {
+        self.sink.recv_event(timeout)
+    }
+
+    /// How many remote-input events this source dropped.
+    ///
+    /// Counts malformed events, events sent to a source that does not accept input,
+    /// and events lost when the caller fell behind the queue.
+    pub fn dropped_input_events(&self) -> u64 {
+        self.sink.dropped_input_events()
     }
 
     /// Ends the session now rather than when the value is dropped.

@@ -20,15 +20,13 @@
 use avconduit_core::ConduitError;
 
 use crate::session::scramble::KEY_TABLE;
+use crate::wire::base64::{self, DecodeError};
 
 /// The length of the obfuscation key (`discovery.md` §3.12).
 ///
 /// The table is 128 bytes; the key index wraps here, so its last three bytes are
 /// never reached by this obfuscation.
 pub const KEY_LEN: usize = 125;
-
-/// The standard base64 alphabet of `discovery.md` §3.12.
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Whether a first message is plain XML rather than the obfuscated form.
 ///
@@ -45,7 +43,7 @@ pub fn encode(document: &str) -> String {
     let mut bytes = document.as_bytes().to_vec();
 
     xor_key(&mut bytes);
-    base64_encode(&bytes)
+    base64::encode(&bytes)
 }
 
 /// Decodes one obfuscated message of `discovery.md` §3.12 back to its XML document.
@@ -57,7 +55,7 @@ pub fn encode(document: &str) -> String {
 /// Returns [`ConduitError::Invalid`] when the bytes are not padded standard base64 or
 /// when the decoded bytes are not UTF-8.
 pub fn decode(message: &[u8]) -> Result<String, ConduitError> {
-    let mut bytes = base64_decode(message)?;
+    let mut bytes = base64::decode(message).map_err(base64_error)?;
 
     xor_key(&mut bytes);
 
@@ -72,101 +70,15 @@ fn xor_key(bytes: &mut [u8]) {
     }
 }
 
-/// Encodes bytes with the standard alphabet and `=` padding (§3.12).
-fn base64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-
-    for chunk in bytes.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied();
-        let third = chunk.get(2).copied();
-
-        out.push(char::from(ALPHABET[usize::from(first >> 2)]));
-        out.push(char::from(
-            ALPHABET[usize::from(((first & 0x03) << 4) | (second.unwrap_or_default() >> 4))],
-        ));
-        out.push(match second {
-            Some(second) => char::from(
-                ALPHABET[usize::from(((second & 0x0f) << 2) | (third.unwrap_or_default() >> 6))],
-            ),
-            None => '=',
-        });
-        out.push(match third {
-            Some(third) => char::from(ALPHABET[usize::from(third & 0x3f)]),
-            None => '=',
-        });
-    }
-
-    out
-}
-
-/// Decodes padded standard base64, refusing anything else (§3.12).
-fn base64_decode(text: &[u8]) -> Result<Vec<u8>, ConduitError> {
-    if !text.len().is_multiple_of(4) {
-        return Err(invalid(
-            "an obfuscated discovery message is not padded base64 (discovery.md §3.12)",
-        ));
-    }
-
-    let blocks = text.len() / 4;
-    let mut out = Vec::with_capacity(blocks * 3);
-
-    for (index, chunk) in text.as_chunks::<4>().0.iter().enumerate() {
-        let last = index + 1 == blocks;
-        let third = chunk[2];
-        let fourth = chunk[3];
-
-        // `=` may only close the final block, and never before the third sextet.
-        if third == b'=' {
-            if !last || fourth != b'=' {
-                return Err(invalid(
-                    "an obfuscated discovery message has misplaced base64 padding (discovery.md \
-                     §3.12)",
-                ));
-            }
-        } else if fourth == b'=' && !last {
-            return Err(invalid(
-                "an obfuscated discovery message has misplaced base64 padding (discovery.md \
-                 §3.12)",
-            ));
+/// Maps one base64 refusal to the message `discovery.md` §3.12 describes.
+fn base64_error(error: DecodeError) -> ConduitError {
+    match error {
+        DecodeError::Length | DecodeError::Padding => {
+            invalid("an obfuscated discovery message is not padded base64 (discovery.md §3.12)")
         }
-
-        let first = sextet(chunk[0])?;
-        let second = sextet(chunk[1])?;
-
-        out.push((first << 2) | (second >> 4));
-
-        if third == b'=' {
-            continue;
+        DecodeError::Alphabet => {
+            invalid("an obfuscated discovery message is not base64 (discovery.md §3.12)")
         }
-
-        let third = sextet(third)?;
-
-        out.push(((second & 0x0f) << 4) | (third >> 2));
-
-        if fourth == b'=' {
-            continue;
-        }
-
-        let fourth = sextet(fourth)?;
-
-        out.push(((third & 0x03) << 6) | fourth);
-    }
-
-    Ok(out)
-}
-
-/// The six bits one base64 character carries, or an error outside the alphabet.
-fn sextet(byte: u8) -> Result<u8, ConduitError> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(invalid(
-            "an obfuscated discovery message is not base64 (discovery.md §3.12)",
-        )),
     }
 }
 

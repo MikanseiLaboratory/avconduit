@@ -12,8 +12,9 @@
 use proptest::collection::vec;
 use proptest::prelude::*;
 
+use avconduit_core::{KvmButtons, KvmEvent};
 use avconduit_relay::codec;
-use avconduit_relay::wire::{Field, FrameHeader, Kind, Layout, PictureHeader};
+use avconduit_relay::wire::{Field, FrameHeader, Kind, Layout, PictureHeader, kvm};
 
 fn any_kind() -> impl Strategy<Value = Kind> {
     prop_oneof![
@@ -199,5 +200,49 @@ proptest! {
             "PSNR {psnr:.1} dB at quality {quality} is below the floor"
         );
         prop_assert!(worst <= 32, "peak luma error {worst} at quality {quality}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// Both remote-input events round trip through their bytes and their element.
+    #[test]
+    fn a_remote_input_event_round_trips(
+        x in any::<u16>(),
+        y in any::<u16>(),
+        button_bits in 0u8..4,
+        code in any::<u8>(),
+        pressed in any::<bool>(),
+    ) {
+        let buttons = KvmButtons {
+            first: button_bits & 0b01 != 0,
+            second: button_bits & 0b10 != 0,
+        };
+        let pointer = KvmEvent::pointer(x, y, buttons);
+        let key = KvmEvent::key(code, pressed);
+
+        prop_assert_eq!(kvm::decode(&kvm::encode(&pointer)).expect("its own bytes"), pointer);
+        prop_assert_eq!(
+            kvm::parse_document(&kvm::encode_document(&pointer)).expect("its own element"),
+            pointer
+        );
+        prop_assert_eq!(kvm::decode(&kvm::encode(&key)).expect("its own bytes"), key);
+        prop_assert_eq!(
+            kvm::parse_document(&kvm::encode_document(&key)).expect("its own element"),
+            key
+        );
+    }
+
+    /// Arbitrary bytes are an error at worst.
+    #[test]
+    fn remote_input_bytes_never_panic(bytes in vec(any::<u8>(), 0..32)) {
+        let _ = kvm::decode(&bytes);
+    }
+
+    /// Arbitrary text is an error at worst.
+    #[test]
+    fn remote_input_documents_never_panic(text in "[ -~]{0,96}") {
+        let _ = kvm::parse_document(&text);
     }
 }

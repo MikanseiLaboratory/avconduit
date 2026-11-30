@@ -118,14 +118,14 @@ pub struct SenderConfig {
     /// The address of this source's own remote-input endpoint, when it has one.
     ///
     /// Setting it makes the source advertise that it accepts remote input in its
-    /// capability element and name this address in the source-to-receiver handshake
-    /// element of `docs/protocol/kvm.md` §1.2. The library does **not** yet carry any
-    /// input event — the framing is unknown — so this only advertises an endpoint the
-    /// caller is expected to serve itself. `None`, the default, sends exactly what the
-    /// source sent before this setting existed: no remote-input attribute and no
-    /// handshake element. A routing source carries no media and sends no capability
-    /// element, so setting this together with [`SenderConfig::routing`] is refused
-    /// rather than silently ignored.
+    /// capability element, name this address in the source-to-receiver handshake
+    /// element of `docs/protocol/kvm.md` §1.2, and accept the input events of §5 and
+    /// §6, which the caller reads with `Sender::recv_event`. The address itself is not
+    /// dialled: the caller serves that endpoint if it wants one. `None`, the default,
+    /// sends exactly what the source sent before this setting existed: no remote-input
+    /// attribute, no handshake element, and no accepted event. A routing source carries
+    /// no media and sends no capability element, so setting this together with
+    /// [`SenderConfig::routing`] is refused rather than silently ignored.
     pub remote_input: Option<String>,
 }
 
@@ -201,8 +201,8 @@ pub struct ReceiverConfig {
     /// source-to-receiver handshake element of `docs/protocol/kvm.md` §1.2; this
     /// receiver then answers with the receiver-to-source element naming this address.
     /// `None`, the default, sends no answer at all: the library never invents an
-    /// address. It does **not** yet carry any input event — the framing is unknown —
-    /// so the caller is expected to serve the endpoint itself.
+    /// address. Events are independent of this setting: `Receiver::send_kvm` writes
+    /// them on the control connection whether or not an endpoint was configured.
     pub remote_input: Option<String>,
 }
 
@@ -242,8 +242,9 @@ impl SenderConfig {
 
     /// Names this source's own remote-input endpoint.
     ///
-    /// See [`SenderConfig::remote_input`]: the library does not carry input events
-    /// yet, so this advertises an endpoint the caller is expected to serve itself.
+    /// See [`SenderConfig::remote_input`]: this advertises the endpoint, enables the
+    /// acceptance of input events, and the caller serves the endpoint itself if it
+    /// wants one.
     #[must_use]
     pub fn with_remote_input(mut self, address: impl Into<String>) -> Self {
         self.remote_input = Some(address.into());
@@ -262,7 +263,7 @@ impl ReceiverConfig {
     /// Names this receiver's own remote-input endpoint.
     ///
     /// See [`ReceiverConfig::remote_input`]: the address is sent back to a source that
-    /// names its own endpoint, and the library does not carry input events yet.
+    /// names its own endpoint. Event delivery does not depend on it.
     #[must_use]
     pub fn with_remote_input(mut self, address: impl Into<String>) -> Self {
         self.remote_input = Some(address.into());

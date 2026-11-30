@@ -55,8 +55,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use avconduit_core::{
-    AudioFrame, EncodedAudio, EncodedFrame, Event, Metadata, State, Statistics, StreamStats,
-    VideoFrame,
+    AudioFrame, EncodedAudio, EncodedFrame, Event, KvmEvent, Metadata, State, Statistics,
+    StreamStats, VideoFrame,
 };
 
 use crate::receiver::Receiver;
@@ -110,6 +110,13 @@ pub enum SyncedFrame {
 
     /// A metadata document, passed through without pairing.
     Metadata(Metadata),
+
+    /// A remote-input event, passed through without pairing.
+    ///
+    /// A receiver does not normally see input events — they travel from a receiver
+    /// to a source — but the event type is shared, so a transport that reports one
+    /// here is passed through rather than dropped.
+    Kvm(KvmEvent),
 
     /// A change of connection state, passed through.
     State(State),
@@ -441,6 +448,7 @@ impl Buffer {
             Event::Encoded(frame) => self.output.push_back(SyncedFrame::Encoded(frame)),
             Event::EncodedAudio(unit) => self.output.push_back(SyncedFrame::EncodedAudio(unit)),
             Event::Metadata(metadata) => self.output.push_back(SyncedFrame::Metadata(metadata)),
+            Event::Kvm(event) => self.output.push_back(SyncedFrame::Kvm(event)),
             Event::State(state) => self.output.push_back(SyncedFrame::State(state)),
         }
     }

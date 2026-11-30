@@ -16,6 +16,7 @@ use crate::error::ConduitError;
 use crate::event::Event;
 use crate::frame::{AudioFrame, EncodedAudio, EncodedFrame, PictureInfo, VideoFrame};
 use crate::kinds::Kinds;
+use crate::kvm::KvmEvent;
 use crate::metadata::Metadata;
 use crate::quality::StreamQuality;
 use crate::source::{Capabilities, PeerInfo, SourceId};
@@ -250,6 +251,32 @@ pub trait MediaSink: Send + Sync {
         drop(notifier);
     }
 
+    /// Waits up to `timeout` for the next remote-input event from a receiver.
+    ///
+    /// A source that accepts remote input decodes each event its receivers send and
+    /// queues it here, in arrival order, without blocking the media path. The event
+    /// arrives as [`Event::Kvm`](crate::Event::Kvm).
+    ///
+    /// The default is `None`: a transport that carries no remote input has nothing
+    /// to report, and a caller waits out the timeout as it would on an idle source.
+    ///
+    /// A malformed event is not reported and does not end the session; the transport
+    /// counts it and drops it.
+    fn recv_event(&self, timeout: Duration) -> Option<Event> {
+        let _ = timeout;
+
+        None
+    }
+
+    /// How many remote-input events this sink dropped.
+    ///
+    /// A transport that carries input counts malformed events, events it refuses
+    /// because it did not advertise the capability, and events lost when a caller
+    /// fell behind. The default is zero, for a transport that carries no input.
+    fn dropped_input_events(&self) -> u64 {
+        0
+    }
+
     /// Ends the session.
     fn shutdown(&self) {}
 }
@@ -363,6 +390,23 @@ pub trait MediaSource: Send + Sync {
     /// becomes ready.
     fn supports_notifier(&self) -> bool {
         false
+    }
+
+    /// Sends one remote-input event to the source over the session's control
+    /// connection.
+    ///
+    /// The event is one kind-3 text document, written the way every other control
+    /// message is. It returns [`ConduitError::Disconnected`] once the session is
+    /// gone, and the transport's own error when the write fails; it takes the same
+    /// per-session write lock as the other control writes, so it never starts a
+    /// second writer and cannot reorder media around it.
+    ///
+    /// A transport that cannot carry remote input reports
+    /// [`ConduitError::Unsupported`].
+    fn send_kvm(&self, event: &KvmEvent) -> Result<(), ConduitError> {
+        let _ = event;
+
+        Err(ConduitError::Unsupported("remote input"))
     }
 
     /// Registers the callback used to wake a waiting consumer.

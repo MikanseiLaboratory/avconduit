@@ -33,9 +33,10 @@
 //! A source that accepts remote input names its endpoint in the remote-input element of
 //! `kvm.md` §1.2; the receiver keeps that address on [`PeerInfo::remote_input`],
 //! exposed through [`MediaSource::peer_info`]. A receiver configured with its own
-//! address ([`ReceiverConfig::remote_input`]) answers with it once per session. No
-//! input event is written or read and neither address is dialled: the event framing is
-//! not known, so the caller serves its own endpoint itself.
+//! address ([`ReceiverConfig::remote_input`]) answers with it once per session. A
+//! caller drives the source with [`Receiver::send_kvm`], which writes one captured
+//! event (`kvm.md` §5, §6) as a kind-3 document on this same connection; neither
+//! address is dialled, and the events the caller sends do not need an endpoint.
 //!
 //! End of stream exactly at a frame boundary is the clean end of §4.4 and becomes
 //! [`Event::State`] with [`State::Disconnected`]; end of stream inside a frame and
@@ -55,9 +56,9 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     AudioCodec, BitDepth, Codec, ColorDescription, ConduitError, EncodedAudio, EncodedFrame, Event,
-    Kinds, MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture, PlaneView,
-    ReceiverConfig, ReconnectPolicy, State, Statistics, StreamQuality, StreamStats, VideoFrame,
-    planes_to_rgba8,
+    Kinds, KvmEvent, MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture,
+    PlaneView, ReceiverConfig, ReconnectPolicy, State, Statistics, StreamQuality, StreamStats,
+    VideoFrame, planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
@@ -66,7 +67,7 @@ use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
 use crate::codec::{self, Picture, Plane};
 use crate::wire::names;
-use crate::wire::{Kind, Layout, PictureHeader};
+use crate::wire::{Kind, Layout, PictureHeader, kvm};
 
 /// Budget to establish the TCP connection (`control.md` §4.2).
 pub const CONNECT_BUDGET: Duration = Duration::from_secs(5);
@@ -403,6 +404,36 @@ impl Receiver {
         lock(&self.shared.routing).hops
     }
 
+    /// Sends one remote-input event to the source (`kvm.md` §5, §6).
+    ///
+    /// The event is one remote-input element carrying a base64 `u` value in an
+    /// ordinary kind-3 text frame on the control connection this session already has;
+    /// no endpoint is dialled and no second connection is opened. The write takes the
+    /// same
+    /// per-session lock as the tally, quality and keyframe requests, so it is never
+    /// interleaved with another control write; the socket's five-second write
+    /// timeout is the bound on a stalled peer.
+    ///
+    /// The caller is responsible for sending a release for every key and button it
+    /// pressed, as the reference binding's API warns: an event stream that stops with
+    /// a button down leaves the remote machine holding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Disconnected`] when the session has been closed, and
+    /// the transport's own error when the write fails.
+    pub fn send_kvm(&self, event: &KvmEvent) -> Result<(), ConduitError> {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(ConduitError::Disconnected);
+        }
+
+        let document = kvm::encode_document(event);
+        let mut writer = lock(&self.shared.writer);
+        let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
+
+        connection.write_text(Kind::Metadata, &document)
+    }
+
     /// Asks the running source for a keyframe (`control.md` §3.7).
     ///
     /// This encoder is intra-only (`video.md` §2.1), so every picture already is a
@@ -542,6 +573,10 @@ impl MediaSource for Receiver {
 
     fn request_keyframe(&self) -> Result<(), ConduitError> {
         Receiver::request_keyframe(self)
+    }
+
+    fn send_kvm(&self, event: &KvmEvent) -> Result<(), ConduitError> {
+        Receiver::send_kvm(self, event)
     }
 
     fn peer_info(&self) -> Option<PeerInfo> {

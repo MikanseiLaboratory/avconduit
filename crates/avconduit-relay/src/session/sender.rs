@@ -41,8 +41,12 @@
 //! [`avconduit_core::SenderConfig::remote_input`] through the facade) makes the source
 //! add the remote-input capability to its capability element and name that endpoint
 //! after the identify reply (`kvm.md` §1.1, §1.2). The answers receivers send back are
-//! exposed by [`Sender::remote_input_answers`]. No input event is written or read: the
-//! framing is not known, so the caller serves the endpoint itself.
+//! exposed by [`Sender::remote_input_answers`]. A receiver that sends an event as the
+//! `u` attribute of a kind-3 remote-input element — the shape `kvm.md` §5 and §6
+//! captured — is decoded and queued for the caller, in arrival order, through
+//! [`Sender::recv_event`]. Only a source that advertised the capability accepts
+//! events: one configured with no endpoint discards them and counts the drop, so what
+//! the source advertises and what it accepts are the same setting.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -52,16 +56,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use avconduit_core::{
-    AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, MediaSink, Metadata,
-    RoutingTarget, Statistics, StreamQuality, StreamStats, VideoFrame,
+    AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, Event, KvmEvent,
+    MediaSink, Metadata, RoutingTarget, Statistics, StreamQuality, StreamStats, VideoFrame,
 };
+use avconduit_net::Queue;
 
 use super::audio;
 use super::encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
 use crate::wire::names;
-use crate::wire::{Field, Kind, Layout, PictureHeader, color};
+use crate::wire::{Field, Kind, Layout, PictureHeader, color, kvm};
 
 /// The source's budget to read the receiver's first frame (`control.md` §2.2, §4.3, §5.3).
 pub const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(10);
@@ -74,6 +79,13 @@ pub(crate) const MAX_SESSIONS_PER_ADDRESS: usize = 16;
 
 /// How often the non-blocking accept loop checks for a shutdown.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
+
+/// How many remote-input events a source holds for a caller that is briefly late.
+///
+/// Input is small and interactive, so this is deeper than the eight pictures the
+/// receiver keeps; an event that still overruns it is dropped and counted, because a
+/// source must never stall its reading thread on a slow caller.
+const KVM_QUEUE: usize = 64;
 
 /// The name reported in the identify element when the caller gives none (`control.md`
 /// §3.7).
@@ -173,6 +185,17 @@ struct Shared {
     /// Keyframe requests accepted. The session's encoder is intra-only, so every
     /// picture already is a keyframe and each request is satisfied by the next one.
     keyframe_requests: AtomicU64,
+
+    /// Remote-input events decoded and waiting for the caller (`kvm.md` §5, §6).
+    ///
+    /// Kept here rather than per session because [`Sender::recv_event`] reports one
+    /// stream: input from every receiver arrives in the order the reading threads
+    /// decode it.
+    kvm_events: Queue<KvmEvent>,
+
+    /// Remote-input events dropped: malformed, sent to a source that does not accept
+    /// input, or dropped because the caller was behind.
+    kvm_dropped: AtomicU64,
 }
 
 /// One accepted connection and the state that belongs to it alone.
@@ -373,6 +396,8 @@ impl Sender {
             audio_bytes: AtomicU64::new(0),
             audio_dropped: AtomicU64::new(0),
             keyframe_requests: AtomicU64::new(0),
+            kvm_events: Queue::new(KVM_QUEUE),
+            kvm_dropped: AtomicU64::new(0),
         });
 
         let session_shared = Arc::clone(&shared);
@@ -482,6 +507,34 @@ impl Sender {
         self.shared.keyframe_requests.load(Ordering::Relaxed)
     }
 
+    /// Waits up to `timeout` for the next remote-input event from a receiver.
+    ///
+    /// The event is delivered as [`Event::Kvm`], in the order the receivers' frames
+    /// arrived. It is queued by the session's reading thread, so waiting here never
+    /// holds up the media path; a caller that is slower than its receivers loses the
+    /// oldest event once the queue is full, and the drop is counted by
+    /// [`Sender::dropped_input_events`].
+    ///
+    /// Only a source configured with a remote-input endpoint accepts events: a source
+    /// that advertises no `ntk_kvm` capability drops them instead of reporting them.
+    ///
+    /// The library does not synthesise the releases the reference binding's API
+    /// warns about: a caller that presses a key or a button is responsible for
+    /// sending the release.
+    pub fn recv_event(&self, timeout: Duration) -> Option<Event> {
+        self.shared.kvm_events.pop_timeout(timeout).map(Event::Kvm)
+    }
+
+    /// How many remote-input events were dropped.
+    ///
+    /// An event is dropped when it is malformed, when it reaches a source that did
+    /// not advertise remote input, or when the caller let the queue overflow. A
+    /// malformed event never ends the session; it is counted here and the source
+    /// carries on with the next one.
+    pub fn dropped_input_events(&self) -> u64 {
+        self.shared.kvm_dropped.load(Ordering::Relaxed)
+    }
+
     /// The number of sessions that have built the inline media path.
     ///
     /// `is_active` is true as soon as one session is ready, so a test that wants to
@@ -504,6 +557,7 @@ impl Sender {
         // next looks at the flag it may still accept a connection, and joining it
         // first would leave that connection's session running.
         self.shared.shutdown_sessions();
+        self.shared.kvm_events.close();
 
         if let Some(session) = lock(&self.session).take() {
             let _ = session.join();
@@ -580,6 +634,21 @@ impl Shared {
             .map(|session| session.quality())
             .min()
             .unwrap_or(StreamQuality::Full)
+    }
+
+    /// Queues one decoded remote-input event for the caller, without blocking.
+    ///
+    /// A full queue drops its oldest event; either drop is counted, so a caller can
+    /// tell that it is behind.
+    fn deliver_kvm(&self, event: KvmEvent) {
+        if self.kvm_events.push(event) {
+            self.kvm_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts one remote-input event the source refused to accept.
+    fn drop_kvm(&self) {
+        self.kvm_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The OR of every session's tally (`control.md` §3.7).
@@ -1070,6 +1139,14 @@ impl MediaSink for Sender {
         self.shared.stream_quality()
     }
 
+    fn recv_event(&self, timeout: Duration) -> Option<Event> {
+        Sender::recv_event(self, timeout)
+    }
+
+    fn dropped_input_events(&self) -> u64 {
+        Sender::dropped_input_events(self)
+    }
+
     fn shutdown(&self) {
         self.close();
     }
@@ -1377,16 +1454,7 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                     true
                 }
                 names::KVM => {
-                    // `kvm.md` §1.2: the receiver answers the source's endpoint with its
-                    // own. This side only records it; no client for it is written.
-                    if let Some(address) = element.attribute(names::KVM_RECEIVER)
-                        && !address.is_empty()
-                    {
-                        *lock(&session.remote_input) = Some(address.to_owned());
-                        log::debug!("receiver named its remote-input endpoint at {address}");
-                    } else {
-                        log::debug!("ignoring a remote-input element with no receiver address");
-                    }
+                    handle_remote_input(&element, shared, session);
 
                     true
                 }
@@ -1478,6 +1546,65 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
             true
         }
     }
+}
+
+/// Handles one remote-input element from a receiver (`kvm.md` §1.2, §5, §6).
+///
+/// The `u` attribute carries either an encoded input event — one base64 value, as
+/// §5 and §6 captured — or, from a receiver that answered the source's own endpoint,
+/// the plain `d`-style address of §1.2. A base64-shaped value is treated as an event;
+/// anything else is recorded as the receiver's endpoint answer, exactly as before
+/// events were implemented. That distinction is what keeps the two uses of the
+/// attribute apart without a second element.
+///
+/// Only a source that advertised the capability accepts an event: the setting that
+/// makes it advertise is the same one that enables this branch. A source without it
+/// counts the event as dropped and carries on. A malformed event is dropped and
+/// counted too; it never ends the session.
+fn handle_remote_input(element: &Element, shared: &Shared, session: &Arc<Session>) {
+    let Some(value) = element.attribute(names::KVM_RECEIVER) else {
+        if element.attribute(names::KVM_SOURCE).is_some() {
+            log::debug!("ignoring a source-side remote-input element from a receiver");
+        } else {
+            log::debug!("ignoring a remote-input element with no receiver value");
+        }
+
+        return;
+    };
+
+    if kvm::is_event_value(value) {
+        if shared.remote_input.is_none() {
+            // The source does not advertise remote input, so it accepts nothing. What
+            // it advertises and what it accepts are the same configuration.
+            log::debug!("dropping a remote-input event: this source does not accept input");
+
+            shared.drop_kvm();
+
+            return;
+        }
+
+        match kvm::decode_value(value) {
+            Ok(event) => shared.deliver_kvm(event),
+            Err(error) => {
+                log::warn!("dropping a malformed remote-input event: {error}");
+
+                shared.drop_kvm();
+            }
+        }
+
+        return;
+    }
+
+    if value.is_empty() {
+        log::debug!("ignoring a remote-input element with no receiver address");
+
+        return;
+    }
+
+    // `kvm.md` §1.2: the receiver answers with its own endpoint. This library only
+    // records it; the caller serves that endpoint itself.
+    *lock(&session.remote_input) = Some(value.to_owned());
+    log::debug!("receiver named its remote-input endpoint at {value}");
 }
 
 /// Writes one text document through one session's sending half.

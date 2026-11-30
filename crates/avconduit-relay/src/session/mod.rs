@@ -57,16 +57,19 @@
 //!   [`receiver::Receiver::last_routing`]. [`avconduit_core::ReceiverConfig::follow_routing`] can turn
 //!   following off, which is the documented choice of a receiver that keeps its own
 //!   source; such a receiver records the message and stays where it is.
-//! - **The remote-input handshake is vocabulary, not a capture.** `kvm.md` §1.2 fixes
-//!   the two elements and their attributes but not the message kind, the address form
-//!   or the endpoint's own protocol. A source configured with
-//!   [`avconduit_core::SenderConfig::remote_input`] advertises the capability and names
-//!   its endpoint after the identify reply; a receiver configured with
-//!   [`avconduit_core::ReceiverConfig::remote_input`] answers with its own. Neither side
-//!   connects to either address, and no input event is written or read: the event
-//!   framing has not been captured, so the caller serves the endpoint it advertises
-//!   itself. Both elements are written as kind-3 documents, the choice a capture still
-//!   has to confirm.
+//! - **Remote input is carried on the control connection.** `kvm.md` §5 and §6 capture
+//!   one event per kind-3 text document, as the base64 value of the remote-input
+//!   element's `u` attribute. [`receiver::Receiver::send_kvm`] writes one such document
+//!   on the connection the receiver already has, and a source configured with
+//!   [`avconduit_core::SenderConfig::remote_input`] decodes it and queues
+//!   [`Event::Kvm`](avconduit_core::Event) for [`sender::Sender::recv_event`], in
+//!   arrival order and without blocking the media path. Only that configured source
+//!   advertises the capability, so what it advertises and what it accepts are one
+//!   setting; a malformed event is counted and dropped, never fatal. A `u` value that
+//!   is not base64 is still the receiver's endpoint answer of §1.2, and neither side
+//!   dials either address. The capture's separate connection to `control + 2` is
+//!   recorded but not dialled, and the pointer's sixth and seventh bytes, the wheel,
+//!   non-ASCII keys, touch and clipboard remain open (see `kvm.md` §2).
 //! - **Audio frames carry the clock.** The header's timecode and timestamp are what a
 //!   receiver pairs audio to video by; all-zeroes reads as epoch-old media and is
 //!   discarded rather than played. Both directions work: a kind-5 frame is decoded and

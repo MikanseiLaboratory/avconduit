@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use avconduit_core::{
     AudioCodec, AudioFrame, BitDepth, Codec, ColorDescription, ColorMatrix, ColorMatrixKind,
     ColorPrimaries, ColorRange, ColorTransfer, ConduitError, EncodedAudio, EncodedFrame, Event,
-    Kinds, MediaSink, MediaSource, Metadata, PictureInfo, PixelFormat, PlanarPicture, PlaneView,
-    ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, State, StreamQuality, VideoFrame,
-    planes_to_rgba8,
+    Kinds, KvmButtons, KvmEvent, MediaSink, MediaSource, Metadata, PictureInfo, PixelFormat,
+    PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, State,
+    StreamQuality, VideoFrame, planes_to_rgba8,
 };
 
 use super::encoder::{PictureEncoder, ShqEncoder};
@@ -23,8 +23,8 @@ use super::frame::{Connection, Limits, Wait};
 use super::receiver::{MAX_ROUTING_HOPS, Receiver, RoutingRedirect};
 use super::sender::{MAX_SESSIONS_PER_ADDRESS, Sender};
 use super::xml;
-use crate::wire::Kind;
 use crate::wire::names;
+use crate::wire::{Kind, kvm};
 
 /// How long the test waits for each stage of the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1596,6 +1596,202 @@ fn an_empty_remote_input_address_is_refused_on_both_sides() {
         Receiver::connect_with("127.0.0.1:1", &config),
         Err(ConduitError::Config(_))
     ));
+}
+
+/// Remote input crosses the control connection in order: a pointer move, a button
+/// press at the same position, and a key press followed by its release
+/// (`kvm.md` §5, §6).
+#[test]
+fn loopback_carries_remote_input_events_in_order() {
+    let sender = Sender::bind_named_with_remote_input(
+        "127.0.0.1:0",
+        "Input Source",
+        Some("192.0.2.10:5960"),
+    )
+    .expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    let events = [
+        KvmEvent::pointer(0x1234, 0xabcd, KvmButtons::NONE),
+        KvmEvent::pointer(
+            0x1234,
+            0xabcd,
+            KvmButtons {
+                first: true,
+                second: false,
+            },
+        ),
+        KvmEvent::key(b'a', true),
+        KvmEvent::key(b'a', false),
+    ];
+
+    for event in events {
+        receiver
+            .send_kvm(&event)
+            .expect("send a remote-input event");
+    }
+
+    for expected in events {
+        let deadline = Instant::now() + TIMEOUT;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+
+            assert!(
+                !remaining.is_zero(),
+                "the source never delivered remote-input event {expected:?}"
+            );
+
+            match sender.recv_event(remaining.min(POLL)) {
+                Some(Event::Kvm(event)) => {
+                    assert_eq!(event, expected, "an event arrived out of order");
+
+                    break;
+                }
+                Some(other) => panic!("the source reported {other:?} instead of an input event"),
+                None => {}
+            }
+        }
+    }
+
+    assert_eq!(sender.dropped_input_events(), 0);
+}
+
+/// A source that did not advertise remote input accepts nothing: the event is
+/// dropped and counted, and no event reaches the caller.
+#[test]
+fn a_source_that_does_not_advertise_remote_input_accepts_no_event() {
+    let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+    let deadline = Instant::now() + TIMEOUT;
+
+    while !sender.is_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the source never built the inline media path"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    receiver
+        .send_kvm(&KvmEvent::pointer(1, 2, KvmButtons::NONE))
+        .expect("the receiver can still write the event");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while sender.dropped_input_events() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the source never reported the refused event"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    assert_eq!(sender.dropped_input_events(), 1);
+    assert!(
+        sender.recv_event(Duration::from_millis(50)).is_none(),
+        "a source without the capability delivered an input event"
+    );
+}
+
+/// An event written after the session ended reports the session as gone rather than
+/// succeeding silently (`kvm.md` §5).
+#[test]
+fn sending_an_event_after_close_reports_the_session_gone() {
+    let sender = Sender::bind_named_with_remote_input(
+        "127.0.0.1:0",
+        "Input Source",
+        Some("192.0.2.10:5960"),
+    )
+    .expect("bind the source");
+    let receiver = Receiver::connect_with(&sender.local_addr().to_string(), &no_reconnect())
+        .expect("connect the receiver");
+
+    receiver.close();
+
+    assert!(matches!(
+        receiver.send_kvm(&KvmEvent::key(b'a', true)),
+        Err(ConduitError::Disconnected)
+    ));
+}
+
+/// A malformed event is dropped and counted, and the next well-formed event still
+/// arrives (`kvm.md` §5, §6).
+#[test]
+fn a_malformed_remote_input_event_is_counted_and_the_session_carries_on() {
+    let sender = Sender::bind_named_with_remote_input(
+        "127.0.0.1:0",
+        "Input Source",
+        Some("192.0.2.10:5960"),
+    )
+    .expect("bind the source");
+    let mut peer = raw_peer(&sender);
+
+    // Ten bytes with an unknown first byte: the right length for a pointer event,
+    // but not a shape §5 or §6 documents.
+    let malformed = format!(
+        "<{} {}=\"BwAAAAAAAAAAAA==\"/>",
+        names::KVM,
+        names::KVM_RECEIVER
+    );
+
+    peer.write_text(Kind::Metadata, &malformed)
+        .expect("send a malformed event");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    while sender.dropped_input_events() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the source never counted the malformed event"
+        );
+
+        std::thread::sleep(POLL);
+    }
+
+    assert_eq!(sender.dropped_input_events(), 1);
+
+    let expected = KvmEvent::key(b'p', true);
+
+    peer.write_text(Kind::Metadata, &kvm::encode_document(&expected))
+        .expect("send a well-formed event");
+
+    let deadline = Instant::now() + TIMEOUT;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        assert!(
+            !remaining.is_zero(),
+            "the source stopped delivering after a malformed event"
+        );
+
+        match sender.recv_event(remaining.min(POLL)) {
+            Some(Event::Kvm(event)) => {
+                assert_eq!(event, expected);
+
+                break;
+            }
+            Some(other) => panic!("the source reported {other:?} instead of an input event"),
+            None => {}
+        }
+    }
+
+    assert_eq!(sender.dropped_input_events(), 1);
 }
 
 /// A picture the caller encoded travels unchanged, and comes back as compressed bytes.

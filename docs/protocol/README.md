@@ -25,7 +25,7 @@ wrong specification costs more than a marked gap.
 | [video.md](video.md) | The intra picture codec and the colour path | draft, 12 open questions |
 | [audio.md](audio.md) | Audio inside the video transport: format, blocks, sync | draft, 6 open questions |
 | [clock.md](clock.md) | How devices agree on time | draft, 7 open questions |
-| [kvm.md](kvm.md) | Remote input: the capability, the handshake, the event model | handshake implemented from the confirmed vocabulary, event framing not yet captured; 6 open questions |
+| [kvm.md](kvm.md) | Remote input: the capability, the handshake, the event model | handshake and the two captured event kinds implemented; events on the existing control connection; pointer bytes 6–7, non-ASCII keys, wheel/touch/clipboard still open |
 | [media-network.md](media-network.md) | Announcing an endpoint and exchanging audio on an audio network | draft, 8 open questions |
 
 Every document ends with what is still unresolved and the capture that would

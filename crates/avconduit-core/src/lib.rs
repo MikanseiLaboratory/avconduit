@@ -28,6 +28,7 @@ mod error;
 mod event;
 mod frame;
 mod kinds;
+mod kvm;
 mod metadata;
 mod quality;
 mod simd;
@@ -52,6 +53,7 @@ pub use frame::{
     SampleFormat, VideoFrame,
 };
 pub use kinds::Kinds;
+pub use kvm::{KvmButtons, KvmEvent};
 pub use metadata::Metadata;
 pub use quality::StreamQuality;
 pub use simd::{SimdCaps, simd_capabilities};

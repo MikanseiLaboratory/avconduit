@@ -1,10 +1,13 @@
 # Remote input (keyboard, pointer)
 
-Status: **handshake implemented, event framing not yet captured.** The capability and
-both handshake elements are implemented from the vocabulary read out of the reference
-tools' string tables. Nothing below has been observed on a wire yet, and the framing of
-the input events themselves is not known; this library therefore carries no input event
-and writes no client or server for the endpoint the handshake names.
+Status: **implemented from a two-machine capture.** The capability, both handshake
+elements and the two event kinds are implemented. An event is one kind-3 text
+document on the control connection the session already has, carrying a base64 value
+that decodes to a ten-byte pointer event or a nine-byte key event (§5, §6). The
+separate input connection §5 observed on `control + 2` is recorded but not dialled:
+what is implemented here keeps every event on the control connection. What is still
+open — the pointer event's sixth and seventh bytes, keys outside ASCII, a wheel,
+touch and clipboard — is listed in §2.
 
 ## 1. What is implemented
 
@@ -85,7 +88,7 @@ the vocabulary but has not been observed.
 ### 1.3 The events
 
 **Confirmed from the reference binding's public API** — this is the model the wire has
-to express, not the wire itself:
+to express:
 
 - keys, by code, with press and release;
 - three pointer buttons (left, middle, right), press and release;
@@ -96,21 +99,64 @@ to express, not the wire itself:
 - the notion of *held* input: a session that ends must release every key and button it
   pressed, or the remote machine keeps them down.
 
-**Not known, and not implemented:** how any of that is encoded, whether events are text
-or binary, whether they travel on the endpoint the handshake names or on the control
-connection itself, and what the first message on that endpoint is. No event is written
-or read by this library.
+**Implemented from the capture** is the subset §5 and §6 pin down:
 
-## 2. Open questions
+- a pointer event with x and y normalised to `0..=65535` and the two buttons the
+  capture showed;
+- a key event with an ASCII code, held or released;
+- both as one kind-3 text document per event, on the existing control connection.
 
-1. What an address in `d` or `u` looks like: `ip:port`, a URL, a bare port.
-2. Which message kind carries `<ndi_kvm/>` in each direction.
-3. The first exchange on the named endpoint: greeting, version, refusal.
-4. The encoding of every event in §1.3, including coordinate ranges and the key code
-   space.
-5. Whether the endpoint is obfuscated the way the device protocol of the discovery
-   service is (`discovery.md` §3.12).
-6. Whether the clipboard is a separate stream and how it is bounded.
+The rest of the reference model is **not implemented**: the third pointer button, the
+wheel, touch, clipboard, keys outside ASCII, and the release-on-disconnect rule. The
+library reports what it receives and leaves those gaps to the caller.
+
+## 2. What is now implemented
+
+The event framing and both sides of it are implemented. What the code now does, and
+what the chapter still cannot say:
+
+**Implemented.**
+
+- **The event bytes and the element.** `wire::kvm` encodes and decodes the pointer and
+  key bodies of §6 and the `<ndi_kvm u="…"/>` document of §5. A wrong length, an
+  unknown first byte, an unobserved button bit, non-zero key padding or a held byte
+  that is not `0`/`1` is an error, never a panic and never a guess. The fuzz-style
+  corpus and the property tests mutate both the bytes and the document.
+- **Sending.** `Receiver::send_kvm` writes one event as an ordinary kind-3 document on
+  the control connection the receiver already has. It shares the session's control
+  write lock and returns `Disconnected` once the session is gone; no new connection is
+  opened.
+- **Receiving.** A source that advertised the capability decodes the `u` value, queues
+  the event in arrival order without blocking its media path, and reports it to the
+  caller as `Event::Kvm` through `Sender::recv_event`. A malformed event, or one sent
+  to a source that advertised nothing, is counted by `Sender::dropped_input_events`
+  and dropped; the session carries on.
+- **What the source advertises and accepts are one setting.** A source configured with
+  `SenderConfig::remote_input` adds `ntk_kvm="true"` and accepts events; a source
+  without it advertises nothing and accepts nothing.
+- **The two uses of `u`.** A base64-shaped value is an event; any other value is still
+  the receiver's endpoint answer of §1.2. That is how the handshake and the events
+  share the attribute without a second element.
+- **Coordinates and keys.** x and y are `u16` normalised to `0..=65535`; a key code is
+  the ASCII byte the capture showed; `pressed` is the held/released state.
+
+**Still open, and deliberately absent from the model.**
+
+1. **Pointer bytes `[6..8]` and the counter `[8..10]`.** They are accepted as they
+   arrive and ignored on decode; an event encodes them as zero, so a captured pointer
+   event is not byte-for-byte re-encodable.
+2. **Key codes outside ASCII.** Only the one-byte ASCII form was captured; an arrow or
+   a modifier may use a longer shape that this library would refuse.
+3. **The third pointer button, the wheel, touch and clipboard.** None was captured, so
+   the API has no field or method that would invent one.
+4. **Which connection carries events in the other direction.** §5 captured a second
+   TCP connection to `control + 2`; this implementation puts its events on the
+   existing control connection and never dials that port.
+5. **What the address in `d` or `u` means when it is not an event.** It is still
+   passed through and reported, not connected to.
+6. **Release on disconnect.** The reference binding's API warns that a session must
+   release every key and button it pressed; this library does not synthesise those
+   releases for the caller.
 
 ## 3. How to settle them
 

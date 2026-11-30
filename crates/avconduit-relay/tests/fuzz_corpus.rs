@@ -7,9 +7,10 @@
 
 use proptest::prelude::*;
 
+use avconduit_core::{KvmButtons, KvmEvent};
 use avconduit_relay::codec;
 use avconduit_relay::container;
-use avconduit_relay::wire::{Field, FrameHeader, Kind, Layout, PictureHeader};
+use avconduit_relay::wire::{Field, FrameHeader, Kind, Layout, PictureHeader, kvm};
 
 /// How many mutations each property drives.
 const ROUNDS: usize = 512;
@@ -141,6 +142,36 @@ proptest! {
             }
 
             let _ = container::split_picture(&bytes);
+        }
+    }
+
+    /// Mutated remote-input event bodies and documents are an error at worst.
+    #[test]
+    fn mutated_remote_input_events_never_panic(seed in any::<u64>()) {
+        let mut state = seed | 1;
+        let events = [
+            KvmEvent::pointer(0x1234, 0xabcd, KvmButtons::BOTH),
+            KvmEvent::key(b'a', true),
+        ];
+
+        for _ in 0..ROUNDS {
+            for event in events {
+                let mut bytes = kvm::encode(&event);
+
+                for _ in 0..=(noise(&mut state) % 3) {
+                    mutate(&mut bytes, &mut state);
+                }
+
+                let _ = kvm::decode(&bytes);
+
+                let mut document = kvm::encode_document(&event).into_bytes();
+
+                for _ in 0..=(noise(&mut state) % 3) {
+                    mutate(&mut document, &mut state);
+                }
+
+                let _ = kvm::parse_document(&String::from_utf8_lossy(&document));
+            }
         }
     }
 }

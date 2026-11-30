@@ -415,8 +415,9 @@ pub struct PeerInfo {
     /// (`docs/protocol/kvm.md` §1.2), if it named one.
     ///
     /// `None` means the source sent no remote-input element, or an element with no
-    /// address; it is never an empty string standing in for "unknown". The library
-    /// does not yet carry input events, so the address is reported rather than used.
+    /// address; it is never an empty string standing in for "unknown". The address is
+    /// reported rather than dialled: the library sends its input events on the control
+    /// connection, and the caller serves this endpoint itself if it wants one.
     pub remote_input: Option<String>,
 
     /// Whether the source considers this receiver on program.

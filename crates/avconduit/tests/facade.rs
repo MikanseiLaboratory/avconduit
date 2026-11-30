@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use avconduit::{
     AudioFrame, BitDepth, ColorDescription, ColorMatrixKind, ConduitError, Discovery,
-    DiscoveryConfig, Kinds, PictureInfo, PixelFormat, Receiver, ReceiverConfig, ReconnectPolicy,
-    RoutingTarget, SampleFormat, Sender, SenderConfig, StreamQuality, Transport, VideoFrame,
-    available_transports,
+    DiscoveryConfig, Event, Kinds, KvmButtons, KvmEvent, PictureInfo, PixelFormat, Receiver,
+    ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, Sender, SenderConfig,
+    StreamQuality, Transport, VideoFrame, available_transports,
 };
 
 #[test]
@@ -123,6 +123,63 @@ fn the_facade_exposes_the_source_remote_input_endpoint() {
 
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The facade exposes both halves of remote input: the receiver sends events and the
+/// source's caller reads them, in order, with the fields it sent
+/// (`docs/protocol/kvm.md` §5, §6).
+#[test]
+fn the_facade_carries_remote_input_events() {
+    let sender = Sender::create(
+        "Input Source",
+        Kinds::video(),
+        SenderConfig::default().with_remote_input("192.0.2.10:5960"),
+    )
+    .expect("a source with a remote-input endpoint");
+    let port = sender.port().expect("the local transport listens");
+    let receiver = Receiver::open_at(
+        &format!("127.0.0.1:{port}"),
+        ReceiverConfig {
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("open the source");
+
+    let events = [
+        KvmEvent::pointer(1_000, 2_000, KvmButtons::NONE),
+        KvmEvent::key(b'p', true),
+        KvmEvent::key(b'p', false),
+    ];
+
+    for event in events {
+        receiver.send_kvm(event).expect("send a remote-input event");
+    }
+
+    for expected in events {
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+
+            assert!(
+                !remaining.is_zero(),
+                "the facade never delivered remote-input event {expected:?}"
+            );
+
+            match sender.recv_event(remaining.min(Duration::from_millis(5))) {
+                Some(Event::Kvm(event)) => {
+                    assert_eq!(event, expected);
+
+                    break;
+                }
+                Some(other) => panic!("the source reported {other:?} instead of an input event"),
+                None => {}
+            }
+        }
+    }
+
+    receiver.close();
 }
 
 #[test]

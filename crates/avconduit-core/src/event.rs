@@ -1,6 +1,7 @@
 //! The events a receiver can report.
 
 use crate::frame::{AudioFrame, EncodedAudio, EncodedFrame, VideoFrame};
+use crate::kvm::KvmEvent;
 use crate::metadata::Metadata;
 
 /// A frame in either decoded or compressed form.
@@ -43,6 +44,9 @@ pub enum Event {
     EncodedAudio(EncodedAudio),
     /// Metadata such as tally or titles.
     Metadata(Metadata),
+    /// A keyboard or pointer event from a receiver driving this source
+    /// (`docs/protocol/kvm.md` §6).
+    Kvm(KvmEvent),
     /// A change of connection state.
     State(State),
 }
@@ -68,6 +72,14 @@ impl Event {
     pub fn as_encoded_audio(&self) -> Option<&EncodedAudio> {
         match self {
             Self::EncodedAudio(unit) => Some(unit),
+            _ => None,
+        }
+    }
+
+    /// The remote-input event inside, if this event is one.
+    pub fn as_kvm(&self) -> Option<&KvmEvent> {
+        match self {
+            Self::Kvm(event) => Some(event),
             _ => None,
         }
     }

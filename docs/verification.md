@@ -51,6 +51,14 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The facade configures a source's remote-input endpoint and exposes it through `Receiver::peer_info` | `tests/facade.rs::the_facade_exposes_the_source_remote_input_endpoint` |
 | A routing source refuses a remote-input endpoint instead of silently ignoring it | `tests/facade.rs::a_routing_source_cannot_advertise_a_remote_input_endpoint` |
 | The remote-input elements carry the documented element and attribute names, and the receiver's answer is the same element with the other attribute | `session::xml::tests::the_remote_input_elements_have_the_documented_bytes`, `names::tests::the_vocabulary_is_the_documented_one` |
+| A pointer event is the documented ten bytes and a key event the documented nine, and the captured samples decode to the coordinates, buttons, key and held state `kvm.md` §5–§6 records | `wire::kvm::tests::the_captured_pointer_events_decode_to_the_documented_fields`, `wire::kvm::tests::the_captured_key_events_decode_to_the_documented_fields`, `wire::kvm::tests::the_captured_element_value_decodes` |
+| Both event kinds round trip through their bytes, their base64 value and the complete element, and the documented key value is pinned byte for byte | `wire::kvm::tests::both_kinds_round_trip`, `wire::kvm::tests::the_documented_value_and_element_are_pinned`, `tests/properties.rs::a_remote_input_event_round_trips` |
+| A remote-input event with a wrong length, an unknown first byte, unobserved button bits, non-zero key padding or a bad held byte is refused without panicking, as are arbitrary bytes and documents | `wire::kvm::tests::malformed_events_are_refused_without_panicking`, `tests/properties.rs::remote_input_bytes_never_panic`, `tests/properties.rs::remote_input_documents_never_panic`, `tests/fuzz_corpus.rs::mutated_remote_input_events_never_panic` |
+| A receiver's pointer move, button press, key press and key release reach the source's caller in order with the same fields, over the existing control connection | `session::tests::loopback_carries_remote_input_events_in_order` |
+| Sending an event after the session ended reports the session as gone instead of succeeding silently | `session::tests::sending_an_event_after_close_reports_the_session_gone` |
+| A malformed event is counted and dropped, and the next well-formed event still arrives | `session::tests::a_malformed_remote_input_event_is_counted_and_the_session_carries_on` |
+| A source that does not advertise remote input accepts nothing: the event is counted as dropped and never reaches the caller | `session::tests::a_source_that_does_not_advertise_remote_input_accepts_no_event` |
+| The facade exposes both halves, and an event sent through `Receiver::send_kvm` comes back through `Sender::recv_event` unchanged | `tests/facade.rs::the_facade_carries_remote_input_events` |
 | A caller-encoded picture crosses unchanged | `session::tests::loopback_carries_a_compressed_picture` |
 | A received compressed picture is relayed without decoding | `tests/forward.rs::a_compressed_picture_crosses_a_relay_unchanged` |
 | A caller-encoded audio access unit crosses unchanged, tagged with its codec and carrying the geometry and timestamp the caller gave | `session::tests::loopback_carries_a_compressed_audio_unit` |
@@ -206,13 +214,16 @@ implementations are not redistributable. What is repeatable in this repository i
   and is what this implementation does. A source that closes immediately after the
   message is not exercised.
 - The remote-input handshake is implemented from the vocabulary in the reference
-  tools' string tables, not from a capture. Which message kind carries `<ndi_kvm/>`,
-  what an address in `d` or `u` looks like, and what the named endpoint says first are
-  all still unknown; this implementation writes both elements as kind-3 text documents
-  and passes the address through verbatim. The events of `protocol/kvm.md` §1.3 and the
-  endpoint itself are not implemented at all — no client and no server — so the tests
-  above prove the handshake only between this library's own source and receiver, and
-  none of them observes an input event.
+  tools' string tables, not from a capture. Which message kind carries the handshake
+  element, what an address in `d` or `u` looks like, and what the named endpoint says
+  first are all still unknown; this implementation writes both handshake elements as
+  kind-3 text documents and passes the address through verbatim. The events themselves
+  are implemented from a capture (`protocol/kvm.md` §5, §6) and are kind-3 text
+  documents on the existing control connection; the separate `control + 2` connection
+  §5 observed is not dialled. The pointer's bytes 6–7 and counter are accepted but not
+  represented, only ASCII keys and the two observed pointer buttons are modelled, and
+  there is no wheel, touch or clipboard. The tests above prove input between this
+  library's own source and receiver; none observes a real peer's event.
 - What a discovered source carries: the record's documented keys are the groups, the
   listing port, the routing marker and the extension tokens — there is no key for the
   stream kinds. A browse result therefore describes every source the same way, and a
