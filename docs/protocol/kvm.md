@@ -167,3 +167,47 @@ Consequences for this implementation, which currently writes and expects a plain
 - the attribute values it sends will not be understood by a real peer;
 - so the handshake is **unverified even in the direction it is implemented**;
 - what remains to be learned is the ten-byte encoding, and who dials whom.
+
+## 5. The input channel, observed between two machines
+
+With a receiver on another machine, the channel is no longer hidden. It is a **second TCP
+connection to the source's next port** (`control + 2` in the capture: control 5962, input
+5964), and its messages are the ordinary container format:
+
+```
+kind 3 (metadata) | version 2 | header_len 8 | data_len 32
+```
+
+The eight-byte extension header is **constant for the whole session** — `fb 19 7a 2e 1f de
+a2 3f` in the capture — so it is a session value, not per-event data. The payload is the
+same scrambled text form the control connection uses, and it decodes to:
+
+```
+<ndi_kvm u="AwCDbT+rCq09AQ=="/>
+```
+
+**That element is the event, not an address.** One message is one input event. The base64
+decodes to ten bytes, and across 504 captured events the fields line up:
+
+| Byte | Meaning (inferred from the capture) |
+|---|---|
+| 0 | `03`, constant across every event |
+| 1 | button state: `00`, `40`, `80`, `c0` seen — bit 6 and bit 7 are two buttons |
+| 2–3 | pointer x, little-endian, normalised to 0–65535 |
+| 4–5 | pointer y, same scaling |
+| 6–7 | varies per event; wheel or a second axis (not yet separated) |
+| 8–9 | a small counter that decreases as the session runs (317, 314, 316, 314 …) |
+
+Two sample events, with the pointer moving right and a button bit set on the second:
+
+```
+03 00 83 6d 3f ab 0a ad 3d 01   x=28035 y=43839  no button
+03 c0 91 6d 3f ab 0a ad 3d 01   x=28049 y=43839  both button bits
+```
+
+What this settles: where the channel is, that it is the container format rather than a new
+one, that the extension header is a session constant, and that the event is the `u` value
+with a pointer position and button bits. What it does not: the meaning of bytes 6–7, the
+exact key encoding (no key events were captured), and what the three `u` values sent at
+session start (before any input) mean — they have the same shape and were most likely the
+session's opening messages rather than events.
