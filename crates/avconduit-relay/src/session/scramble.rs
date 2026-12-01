@@ -132,12 +132,19 @@ fn payload_is_scrambled(version: u16) -> bool {
     version == 2
 }
 
-/// Scheme A's two-word generator state (§3.4).
+/// Scheme A's generator state (§3.4).
+///
+/// The recurrence only ever needs `s0` in the first half of the key, `x XOR (x >> 17)`
+/// with `x = s0 XOR (s0 << 23)`, and the two state words are not independent: `s0` is
+/// the previous `s1`. So the state carries that first half instead of `s0`, computed
+/// one word ahead while the previous word's output is written. The dependency chain of
+/// a word is then `s1 -> key -> next s1`, without waiting for the shift/XOR tree that
+/// produces the next word's first half.
 struct SchemeA {
-    /// First state word.
-    s0: u64,
-    /// Second state word.
+    /// The second state word, `s1` of the last word processed.
     s1: u64,
+    /// The first half of the next word's key: `F(s0)`, with `s0` the previous `s1`.
+    pre: u64,
 }
 
 impl SchemeA {
@@ -146,8 +153,8 @@ impl SchemeA {
         let expanded = (seed << 32) | seed;
 
         Self {
-            s0: expanded ^ SCHEME_A_INIT_0,
             s1: expanded ^ SCHEME_A_INIT_1,
+            pre: scheme_a_pre(expanded ^ SCHEME_A_INIT_0),
         }
     }
 
@@ -159,7 +166,8 @@ impl SchemeA {
         // compile-time choice: one word loop per direction, no branch in the chain.
         // Neither the direction nor the padding lets two words be independent — the
         // next state is a function of the current one in both directions — so the
-        // chain is serial and the only work to remove is the copying.
+        // chain is serial; what the state carries is chosen to keep that chain as
+        // short as the recurrence allows (see [`SchemeA`]).
         if descramble {
             self.transform_words::<true>(words, tail);
         } else {
@@ -172,16 +180,16 @@ impl SchemeA {
     /// Whole words are read and written as `u64`s straight out of the buffer, so the
     /// eight bytes of a word never pass through a stack array on the hot path.
     fn transform_words<const DESCRAMBLE: bool>(&mut self, words: &mut [[u8; 8]], tail: &mut [u8]) {
-        let mut s0 = self.s0;
         let mut s1 = self.s1;
+        let mut pre = self.pre;
 
         for word in words.iter_mut() {
             let input = u64::from_le_bytes(*word);
-            let (output, next0, next1) = scheme_a_step::<DESCRAMBLE>(s0, s1, input);
+            let (output, next_s1, next_pre) = scheme_a_step::<DESCRAMBLE>(s1, pre, input);
 
             *word = output.to_le_bytes();
-            s0 = next0;
-            s1 = next1;
+            s1 = next_s1;
+            pre = next_pre;
         }
 
         if !tail.is_empty() {
@@ -191,46 +199,70 @@ impl SchemeA {
 
             padded[..tail.len()].copy_from_slice(tail);
 
-            let (output, next0, next1) =
-                scheme_a_step::<DESCRAMBLE>(s0, s1, u64::from_le_bytes(padded));
+            let (output, next_s1, next_pre) =
+                scheme_a_step::<DESCRAMBLE>(s1, pre, u64::from_le_bytes(padded));
 
             tail.copy_from_slice(&output.to_le_bytes()[..tail.len()]);
-            s0 = next0;
-            s1 = next1;
+            s1 = next_s1;
+            pre = next_pre;
         }
 
-        self.s0 = s0;
         self.s1 = s1;
+        self.pre = pre;
     }
 }
 
-/// One step of scheme A's generator: the output word and both next state words.
+/// The first half of scheme A's key, `F(s0) = x XOR (x >> 17)` with `x = s0 XOR (s0 << 23)`.
 ///
-/// The recurrence is `out[i] = in[i] ^ f(s0, s1)` with `(s0, s1)` advancing on every
-/// word; scrambling feeds `in[i]` back into the second state word and descrambling
-/// feeds the plaintext it recovered, which is the only difference between the two
-/// directions.
-///
-/// XOR is associative, so the last line is the same word whether it is written as
-/// `t ^ (in ^ key)` or as `t ^ in ^ key`; the second form is used because it lets the
-/// state update begin as soon as `t` and `key` are known instead of waiting for the
-/// output word, and descrambling's state chain is what limits the loop.
+/// The second half is `G(s1) = s1 XOR (s1 >> 26)`, and the key word is the sum of the
+/// two. Splitting the tree here is what lets [`SchemeA`] compute it a word ahead.
 #[inline(always)]
-fn scheme_a_step<const DESCRAMBLE: bool>(s0: u64, s1: u64, input: u64) -> (u64, u64, u64) {
+fn scheme_a_pre(s0: u64) -> u64 {
     let x = s0 ^ (s0 << 23);
-    let t = x ^ s1 ^ (x >> 17) ^ (s1 >> 26);
+
+    x ^ (x >> 17)
+}
+
+/// One step of scheme A's generator: the output word, the next `s1`, and the next `pre`.
+///
+/// The recurrence is `out[i] = in[i] ^ (F(s0) + G(s1))` with `(s0, s1)` advancing on
+/// every word; scrambling feeds `in[i]` back into the second state word and
+/// descrambling feeds the plaintext it recovered, which is the only difference between
+/// the two directions.
+///
+/// `next` is written in the order that keeps the loop-carried chain short: XOR is
+/// associative, so `next` is the same word either way, but combining the two parts
+/// that are already available before the last XOR lets the next word start earlier.
+/// For descrambling the plaintext is `t XOR key` with `key = t + s1`, so writing the
+/// update as `(t XOR in) XOR key` does the same for the recovered word.
+#[inline(always)]
+fn scheme_a_step<const DESCRAMBLE: bool>(s1: u64, pre: u64, input: u64) -> (u64, u64, u64) {
+    let g = s1 ^ (s1 >> 26);
+    let t = pre ^ g;
     let key = t.wrapping_add(s1);
 
     let output = input ^ key;
-    let recovered = if DESCRAMBLE { key } else { 0 };
+    let next = if DESCRAMBLE {
+        (t ^ input) ^ key
+    } else {
+        t ^ input
+    };
 
-    (output, s1, t ^ input ^ recovered)
+    (output, next, scheme_a_pre(s1))
 }
 
 /// Scheme B's table XOR followed by the multiply-add-xor chain (§3.4).
 ///
 /// Scrambling applies the table XOR first and the chain second; descrambling must
 /// invert them in the opposite order.
+///
+/// The two directions differ in more than the inverse: §3.4 makes the next state the
+/// cipher word's low 32 bits. Descrambling's cipher word is the one it just read, so
+/// every word's mask is known from the buffer and the loop runs at the buffer's
+/// throughput. Scrambling's cipher word is the one it just produced, so the multiply,
+/// the add and the XOR are a genuine serial chain of five cycles per word; that is the
+/// floor for the recurrence, not a property of the loop, and it explains the asymmetry
+/// between the two timings in the benchmark.
 fn transform_b(buffer: &mut [u8], seed: u64, descramble: bool) {
     if buffer.is_empty() {
         return;
@@ -242,11 +274,14 @@ fn transform_b(buffer: &mut [u8], seed: u64, descramble: bool) {
         xor_key_table(buffer);
     }
 
+    // `mask(s, len) = ((s · G) · len) + C1`, and the second product is the same for
+    // every word, so it is hoisted out of the chain.
+    let scale = SCHEME_B_MULTIPLIER.wrapping_mul(length as u64);
     let mut state = seed;
 
     for chunk in buffer.as_chunks_mut::<8>().0 {
         let word = u64::from_le_bytes(*chunk);
-        let mask = scheme_b_mask(state, length);
+        let mask = state.wrapping_mul(scale).wrapping_add(SCHEME_B_CONSTANT);
 
         // §3.4: the next state is the cipher word's low 32 bits. Scrambling chains
         // on what it just produced; descrambling chains on what it just read.
@@ -274,14 +309,6 @@ fn transform_b(buffer: &mut [u8], seed: u64, descramble: bool) {
     if descramble {
         xor_key_table(buffer);
     }
-}
-
-/// `mask(s, len) = ((s · G) · len) + C1` (§3.4).
-fn scheme_b_mask(state: u64, length: usize) -> u64 {
-    state
-        .wrapping_mul(SCHEME_B_MULTIPLIER)
-        .wrapping_mul(length as u64)
-        .wrapping_add(SCHEME_B_CONSTANT)
 }
 
 /// XORs the first `min(len, 128)` bytes with the key table (§3.4).
@@ -490,5 +517,90 @@ mod tests {
         assert!(payload_is_scrambled(2));
         assert!(!payload_is_scrambled(0));
         assert!(!payload_is_scrambled(1));
+    }
+
+    /// One word of §3.4's scheme-A recurrence, written out exactly as the document
+    /// states it: two state words, no precomputation and no reassociation.
+    fn reference_word(s0: &mut u64, s1: &mut u64, input: u64, descramble: bool) -> u64 {
+        let x = *s0 ^ (*s0 << 23);
+        let t = x ^ *s1 ^ (x >> 17) ^ (*s1 >> 26);
+        let key = t.wrapping_add(*s1);
+        let output = input ^ key;
+        let recovered = if descramble { key } else { 0 };
+
+        *s0 = *s1;
+        *s1 = t ^ input ^ recovered;
+
+        output
+    }
+
+    /// The plain recurrence over one buffer, tail padded as §3.4 says.
+    fn reference_buffer(s0: &mut u64, s1: &mut u64, buffer: &mut [u8], descramble: bool) {
+        let (words, tail) = buffer.as_chunks_mut::<8>();
+
+        for word in words {
+            let output = reference_word(s0, s1, u64::from_le_bytes(*word), descramble);
+
+            *word = output.to_le_bytes();
+        }
+
+        if !tail.is_empty() {
+            let mut padded = [0u8; 8];
+
+            padded[..tail.len()].copy_from_slice(tail);
+
+            let output = reference_word(s0, s1, u64::from_le_bytes(padded), descramble);
+
+            tail.copy_from_slice(&output.to_le_bytes()[..tail.len()]);
+        }
+    }
+
+    /// The state [`SchemeA`] carries must produce exactly the plain recurrence's bytes,
+    /// over every short length and across the two buffers of a frame.
+    ///
+    /// The known-good frames above pin one frame each; this pins the whole length
+    /// space, including the empty header and lengths that are not a multiple of eight
+    /// for both buffers.
+    #[test]
+    fn the_pipelined_state_matches_the_plain_recurrence() {
+        let mut noise = 0x9E37_79B9u32;
+        let mut sample = move || {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+
+            (noise >> 24) as u8
+        };
+
+        for header_len in [0usize, 1, 7, 8, 9, 15, 16, 57] {
+            for payload_len in [0usize, 1, 2, 7, 8, 9, 15, 16, 63, 65, 129, 256] {
+                for descramble in [false, true] {
+                    let mut header: Vec<u8> = (0..header_len).map(|_| sample()).collect();
+                    let mut payload: Vec<u8> = (0..payload_len).map(|_| sample()).collect();
+                    let mut expected_header = header.clone();
+                    let mut expected_payload = payload.clone();
+
+                    let seed = (header_len + payload_len) as u64 & 0xFFFF_FFFF;
+                    let expanded = (seed << 32) | seed;
+                    let mut s0 = expanded ^ SCHEME_A_INIT_0;
+                    let mut s1 = expanded ^ SCHEME_A_INIT_1;
+
+                    reference_buffer(&mut s0, &mut s1, &mut expected_header, descramble);
+                    reference_buffer(&mut s0, &mut s1, &mut expected_payload, descramble);
+
+                    let mut state = SchemeA::from_seed(seed);
+
+                    state.transform(&mut header, descramble);
+                    state.transform(&mut payload, descramble);
+
+                    assert_eq!(
+                        header, expected_header,
+                        "header {header_len}, payload {payload_len}, descramble {descramble}"
+                    );
+                    assert_eq!(
+                        payload, expected_payload,
+                        "payload {header_len}/{payload_len}, descramble {descramble}"
+                    );
+                }
+            }
+        }
     }
 }

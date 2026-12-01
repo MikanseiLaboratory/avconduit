@@ -73,7 +73,65 @@ pub const DC_CHROMA_CODES: [&str; 12] = [
 ];
 
 /// The longest DC size code is 10 bits, so the reader peeks at most that many (§5.2).
-const DC_CODE_MAX_BITS: usize = 10;
+const DC_CODE_MAX_BITS: u32 = 10;
+
+/// The windows one DC size table resolves: one per 10-bit peek.
+const DC_LOOKUP_LEN: usize = 1 << DC_CODE_MAX_BITS;
+
+/// One window of a DC size table: the `sz` the first bits of the window name, and how
+/// many bits name it (§5.2).
+///
+/// The DC size codes are prefix-free like the AC ones, so one lookup in the table built
+/// from the same codes replaces the per-length scan the decoder used to do — ten peeks
+/// and twelve comparisons per block, once for every block of a picture.
+#[derive(Clone, Copy)]
+struct DcLookupEntry {
+    /// `sz` in 0..=11, or 0 when the window is not a code.
+    size: u8,
+
+    /// The code length in bits, or 0 when the window is not a code.
+    length: u8,
+}
+
+/// A window that is not a DC size code.
+const DC_LOOKUP_NONE: DcLookupEntry = DcLookupEntry { size: 0, length: 0 };
+
+/// The luma DC size codes of §5.2, resolved by one peek.
+static DC_LUMA_LOOKUP: [DcLookupEntry; DC_LOOKUP_LEN] = build_dc_lookup(&DC_LUMA_CODES);
+
+/// The chroma DC size codes of §5.2, resolved by one peek.
+static DC_CHROMA_LOOKUP: [DcLookupEntry; DC_LOOKUP_LEN] = build_dc_lookup(&DC_CHROMA_CODES);
+
+/// Builds one DC size table from its documented codes at compile time (§5.2).
+///
+/// A code covers every window that starts with it, so the windows are filled with a
+/// stride of `2^length`; the codes are prefix-free (asserted by
+/// [`tests::dc_size_codes_are_prefix_free`]), so no fill overwrites another code's
+/// windows.
+const fn build_dc_lookup(codes: &[&str; 12]) -> [DcLookupEntry; DC_LOOKUP_LEN] {
+    let mut table = [DC_LOOKUP_NONE; DC_LOOKUP_LEN];
+    let mut size = 0;
+
+    while size < codes.len() {
+        let (value, length) = code_value(codes[size]);
+        let entry = DcLookupEntry {
+            size: size as u8,
+            length,
+        };
+        let stride = 1usize << length;
+        let mut window = value as usize;
+
+        while window < DC_LOOKUP_LEN {
+            table[window] = entry;
+
+            window += stride;
+        }
+
+        size += 1;
+    }
+
+    table
+}
 
 /// End-of-block code (§5.3).
 pub const EOB_CODE: &str = "0110";
@@ -223,9 +281,31 @@ pub const AC_CODES: [AcEntry; 121] = [
 ];
 
 /// The longest AC code is 16 bits (§5.4), which fixes the peek window.
-const AC_CODE_MAX_BITS: usize = 16;
+const AC_CODE_MAX_BITS: u32 = 16;
 
-/// One window of the AC lookup table: the symbol the first bits of the window stand
+/// The number of bits the first level of the AC lookup resolves in one load (§5.4).
+///
+/// One byte is most of the code space: 38 of the 123 code words are at most eight bits
+/// long and cover 252 of the 256 first-level windows, so nearly every symbol is decided
+/// by one lookup in a table small enough to stay in the first-level cache.
+const AC_FIRST_BITS: u32 = 8;
+
+/// The number of tail bits the second level resolves (§5.4).
+///
+/// The longest code is `AC_FIRST_BITS + AC_SECOND_BITS` bits, so one 16-bit peek still
+/// holds every code whole.
+const AC_SECOND_BITS: u32 = 8;
+
+/// The windows one level holds: `2^8`.
+const AC_FIRST_LEN: usize = 1 << AC_FIRST_BITS;
+
+/// The tails one second-level bucket holds: `2^8`.
+const AC_SECOND_STRIDE: usize = 1 << AC_SECOND_BITS;
+
+/// The mask that keeps the first byte of a window.
+const AC_FIRST_MASK: u32 = AC_FIRST_LEN as u32 - 1;
+
+/// One window of the AC lookup tables: the symbol the first bits of the window stand
 /// for, in the code space of §5.3 and §5.4.
 ///
 /// The lookup exists because that code space is prefix-free, so the first matching
@@ -234,14 +314,15 @@ const AC_CODE_MAX_BITS: usize = 16;
 /// rejected.
 #[derive(Clone, Copy)]
 struct AcLookupEntry {
-    /// The symbol form: [`KIND_NONE`], [`KIND_EOB`], [`KIND_ESCAPE`] or
-    /// [`KIND_RUN_LEVEL`].
+    /// The symbol form: [`KIND_NONE`], [`KIND_EOB`], [`KIND_ESCAPE`],
+    /// [`KIND_RUN_LEVEL`] or [`KIND_SECOND_LEVEL`].
     kind: u8,
 
     /// The code length in bits, or 0 when the window is not a code.
     length: u8,
 
-    /// The run of a run/level entry; unused by the other forms.
+    /// The run of a run/level entry; unused by the other forms. A [`KIND_SECOND_LEVEL`]
+    /// entry uses it for the bucket of the second level.
     run: u8,
 
     /// The absolute level of a run/level entry; unused by the other forms.
@@ -259,6 +340,10 @@ const KIND_ESCAPE: u8 = 2;
 
 /// The window that starts with an entry of [`AC_CODES`] (§5.4).
 const KIND_RUN_LEVEL: u8 = 3;
+
+/// The window whose first byte starts a code longer than that byte, so the second level
+/// decides it (§5.4).
+const KIND_SECOND_LEVEL: u8 = 4;
 
 impl AcLookupEntry {
     /// A window that is not a code.
@@ -278,75 +363,245 @@ impl AcLookupEntry {
             level,
         }
     }
+
+    /// A window that is an end-of-block code (§5.3).
+    const EOB: Self = Self {
+        kind: KIND_EOB,
+        length: 0,
+        run: 0,
+        level: 0,
+    };
+
+    /// A window that is an escape code (§5.3).
+    const ESCAPE: Self = Self {
+        kind: KIND_ESCAPE,
+        length: 0,
+        run: 0,
+        level: 0,
+    };
+
+    /// A window that hands the rest of the peek window to a second-level bucket.
+    const fn second_level(bucket: u8) -> Self {
+        Self {
+            kind: KIND_SECOND_LEVEL,
+            length: AC_FIRST_BITS as u8,
+            run: bucket,
+            level: 0,
+        }
+    }
+
+    /// The same symbol with its code length recorded.
+    const fn with_length(self, length: u8) -> Self {
+        Self { length, ..self }
+    }
 }
 
-/// The number of windows the AC code space is resolved over: one per 16-bit peek.
-const AC_LOOKUP_LEN: usize = 1 << AC_CODE_MAX_BITS;
+/// The number of distinct codes in the AC code space: the table plus EOB and ESC.
+const AC_CODE_COUNT: usize = AC_CODES.len() + 2;
 
-/// The AC code space of §5.3 and §5.4, resolved by one peek instead of a scan.
+/// Code `index` of the AC code space, in the order the tables are filled: the
+/// [`AC_CODES`] entries of §5.4, then [`EOB_CODE`] and [`ESC_CODE`] of §5.3.
+const fn ac_code(index: usize) -> &'static str {
+    if index < AC_CODES.len() {
+        AC_CODES[index].2
+    } else if index == AC_CODES.len() {
+        EOB_CODE
+    } else {
+        ESC_CODE
+    }
+}
+
+/// The symbol code `index` of the AC code space stands for.
+const fn ac_entry(index: usize) -> AcLookupEntry {
+    if index < AC_CODES.len() {
+        AcLookupEntry::run_level(AC_CODES[index].0, AC_CODES[index].1)
+    } else if index == AC_CODES.len() {
+        AcLookupEntry::EOB
+    } else {
+        AcLookupEntry::ESCAPE
+    }
+}
+
+/// The number of second-level buckets: one per distinct first byte of a code longer
+/// than [`AC_FIRST_BITS`].
 ///
-/// `AC_LOOKUP[window]` is the symbol whose code is the first bits of the window that
-/// [`BitReader::peek`] returns, so bit 0 of the window is the first bit on the wire.
-/// Every entry a code covers is written with that code, which is why one lookup
-/// replaces the per-length scan the decoder used to do.
-static AC_LOOKUP: [AcLookupEntry; AC_LOOKUP_LEN] = build_ac_lookup();
+/// Codes that share a first byte start with the same eight bits, so their tails are
+/// prefix-free within that bucket: a bucket of `2^AC_SECOND_BITS` tails is enough to
+/// resolve them. The documented table needs four buckets, because every code longer
+/// than a byte begins with eight or more zero bits (§5.4).
+const AC_SECOND_BUCKETS: usize = count_second_level_buckets();
 
-/// Builds [`AC_LOOKUP`] from the documented codes at compile time.
-///
-/// The table is filled in the order of §5.3 and §5.4; the codes are prefix-free
-/// (asserted by [`tests::ac_codes_are_prefix_free`]), so no fill overwrites a different
-/// code's window.
-const fn build_ac_lookup() -> [AcLookupEntry; AC_LOOKUP_LEN] {
-    let mut table = [AcLookupEntry::NONE; AC_LOOKUP_LEN];
+/// The windows the second level holds: one bucket per first byte that needs one.
+const AC_SECOND_LEN: usize = AC_SECOND_BUCKETS * AC_SECOND_STRIDE;
 
+/// Counts the distinct first bytes among the codes longer than [`AC_FIRST_BITS`].
+const fn count_second_level_buckets() -> usize {
+    let mut seen = [false; AC_FIRST_LEN];
+    let mut count = 0usize;
     let mut index = 0;
-    while index < AC_CODES.len() {
-        let (run, level, code) = AC_CODES[index];
 
-        fill_ac_code(&mut table, code, AcLookupEntry::run_level(run, level));
+    while index < AC_CODE_COUNT {
+        let (value, length) = code_value(ac_code(index));
+
+        if length > AC_FIRST_BITS as u8 {
+            let prefix = (value & AC_FIRST_MASK) as usize;
+
+            if !seen[prefix] {
+                seen[prefix] = true;
+                count += 1;
+            }
+        }
 
         index += 1;
     }
 
-    fill_ac_code(
-        &mut table,
-        EOB_CODE,
-        AcLookupEntry {
-            kind: KIND_EOB,
-            ..AcLookupEntry::NONE
-        },
-    );
-    fill_ac_code(
-        &mut table,
-        ESC_CODE,
-        AcLookupEntry {
-            kind: KIND_ESCAPE,
-            ..AcLookupEntry::NONE
-        },
-    );
-
-    table
+    count
 }
 
-/// Writes `entry` into every window whose first `code.len()` bits are `code`, and sets
-/// the entry's length.
+/// The AC code space of §5.3 and §5.4, resolved by one peek instead of a scan.
+///
+/// This replaced a flat table of one entry per 16-bit window: 256 KB, because every
+/// code covered the `2^(16 − length)` windows that start with it. Splitting the window
+/// in two keeps the same answers in a small fraction of that memory — the first level is
+/// `AC_FIRST_LEN` entries and the second `AC_SECOND_BUCKETS × AC_SECOND_STRIDE`, four
+/// bytes each — and the first level holds every code that fits in a byte.
+struct AcTables {
+    /// `first[window & 0xFF]` is the code that window starts with, or the bucket the
+    /// second level must resolve the rest with.
+    first: [AcLookupEntry; AC_FIRST_LEN],
+
+    /// The tails of the codes longer than one byte, `AC_SECOND_STRIDE` per bucket.
+    second: [AcLookupEntry; AC_SECOND_LEN],
+}
+
+/// [`AcTables`] as the decoder reads them.
+static AC_TABLES: AcTables = build_ac_tables();
+
+/// Builds the two levels from the documented codes at compile time.
+///
+/// The tables are filled in the order of §5.3 and §5.4; the codes are prefix-free
+/// (asserted by [`tests::ac_codes_are_prefix_free`]), so no fill overwrites a different
+/// code's window, and the tails inside a bucket are prefix-free for the same reason.
+const fn build_ac_tables() -> AcTables {
+    let mut first = [AcLookupEntry::NONE; AC_FIRST_LEN];
+    let mut second = [AcLookupEntry::NONE; AC_SECOND_LEN];
+    let mut bucket_of = [0u8; AC_FIRST_LEN];
+    let mut used = [false; AC_FIRST_LEN];
+    let mut buckets = 0u8;
+    let mut index = 0;
+
+    // Number the buckets in first-byte order, so a bucket's address is fixed by the
+    // byte alone.
+    while index < AC_CODE_COUNT {
+        let (value, length) = code_value(ac_code(index));
+
+        if length > AC_FIRST_BITS as u8 {
+            let prefix = (value & AC_FIRST_MASK) as usize;
+
+            if !used[prefix] {
+                used[prefix] = true;
+                bucket_of[prefix] = buckets;
+                buckets += 1;
+            }
+        }
+
+        index += 1;
+    }
+
+    // First level: a code that fits in a byte covers every window sharing its bits.
+    let mut walk = 0;
+
+    while walk < AC_CODE_COUNT {
+        let (value, length) = code_value(ac_code(walk));
+
+        if length <= AC_FIRST_BITS as u8 {
+            fill_ac_code(
+                &mut first,
+                value as usize,
+                AC_FIRST_LEN,
+                length,
+                ac_entry(walk).with_length(length),
+            );
+        }
+
+        walk += 1;
+    }
+
+    // First level: a window that starts a longer code names that code's bucket.
+    let mut prefix = 0;
+
+    while prefix < AC_FIRST_LEN {
+        if used[prefix] {
+            first[prefix] = AcLookupEntry::second_level(bucket_of[prefix]);
+        }
+
+        prefix += 1;
+    }
+
+    // Second level: a longer code fills the tails of its bucket.
+    let mut walk = 0;
+
+    while walk < AC_CODE_COUNT {
+        let (value, length) = code_value(ac_code(walk));
+
+        if length > AC_FIRST_BITS as u8 {
+            let prefix = (value & AC_FIRST_MASK) as usize;
+            let start = bucket_of[prefix] as usize * AC_SECOND_STRIDE;
+            let tail = (value >> AC_FIRST_BITS) as usize;
+
+            fill_ac_code(
+                &mut second,
+                start + tail,
+                start + AC_SECOND_STRIDE,
+                length - AC_FIRST_BITS as u8,
+                ac_entry(walk).with_length(length),
+            );
+        }
+
+        walk += 1;
+    }
+
+    AcTables { first, second }
+}
+
+/// Writes `entry` into every window of `table[(start)..(end)]` whose first `fill_bits`
+/// bits are the low bits of `start`.
+///
+/// A code covers the windows that share its bits and differ in the bits after it, so
+/// they are `start`, `start + 2^fill_bits`, and so on. `end` is the end of the level or
+/// bucket being filled, so a run never spills into the next one.
 const fn fill_ac_code(
-    table: &mut [AcLookupEntry; AC_LOOKUP_LEN],
-    code: &str,
+    table: &mut [AcLookupEntry],
+    start: usize,
+    end: usize,
+    fill_bits: u8,
     entry: AcLookupEntry,
 ) {
-    let (value, length) = code_value(code);
-    let filled = AcLookupEntry { length, ..entry };
+    let stride = 1usize << fill_bits;
+    let mut window = start;
 
-    // The code occupies the low `length` bits of the window, so the windows it covers
-    // are `value`, `value + 2^length`, and so on.
-    let stride = 1usize << length;
-    let mut window = value as usize;
-
-    while window < AC_LOOKUP_LEN {
-        table[window] = filled;
+    while window < end {
+        table[window] = entry;
 
         window += stride;
+    }
+}
+
+/// Resolves a 16-bit peek window through both levels (§5.3, §5.4).
+///
+/// The first level decides every code that fits in a byte; the four first bytes that
+/// start a longer code name a bucket, whose entry holds the whole code's length.
+#[inline]
+fn ac_lookup(window: u32) -> AcLookupEntry {
+    let entry = AC_TABLES.first[(window & AC_FIRST_MASK) as usize];
+
+    if entry.kind == KIND_SECOND_LEVEL {
+        let bucket = usize::from(entry.run) * AC_SECOND_STRIDE;
+        let tail = (window >> AC_FIRST_BITS) as usize;
+
+        AC_TABLES.second[bucket + tail]
+    } else {
+        entry
     }
 }
 
@@ -419,13 +674,101 @@ pub enum AcSymbol {
     Eob,
     /// Escape: a 6-bit run and a 12-bit `level + 2048` follow (§5.3).
     Escape,
-    /// A direct table entry; a separate sign bit follows the code (§5.4).
+    /// A direct table entry, with the sign bit that follows its code applied (§5.4).
     RunLevel {
         /// Zero run before the coefficient, in scan positions.
         run: u8,
         /// Absolute level of the coefficient.
         level: u8,
     },
+}
+
+/// The most bits one skip-run group occupies: four zeros, a one, and four extra bits
+/// (§5.1). A fifth zero makes the group an open `00000` instead.
+const SKIP_RUN_MAX_BITS: u32 = 9;
+
+/// The windows one skip-run table resolves: one per 9-bit peek.
+const SKIP_RUN_LOOKUP_LEN: usize = 1 << SKIP_RUN_MAX_BITS;
+
+/// One window of the skip-run table: the macroblocks one group of §5.1 contributes,
+/// how many bits it takes, and whether the run continues.
+#[derive(Clone, Copy)]
+struct SkipRunEntry {
+    /// Macroblocks this group contributes: `31` for an open `00000` group, otherwise
+    /// the `1 << zeros` part of the terminating group.
+    run: u16,
+
+    /// The number of bits the group occupies.
+    length: u8,
+
+    /// Whether this was an open `00000` group, so another group follows.
+    more: bool,
+}
+
+/// A window that is no skip-run group; every 9-bit window is one, so this never occurs.
+const SKIP_RUN_NONE: SkipRunEntry = SkipRunEntry {
+    run: 0,
+    length: 0,
+    more: false,
+};
+
+/// The skip-run groups of §5.1, resolved by one peek instead of a bit loop.
+///
+/// A group is `zeros` zero bits, a one, and `zeros` extra bits, for `zeros` in 0..=4;
+/// five zeros instead stand for the open group worth 31 macroblocks. Every 9-bit window
+/// therefore names a group, and the table replaces up to nine single-bit reads per group
+/// with one peek and one consume — which is most of what a low-quality row costs, since
+/// such a row is mostly skipped macroblocks.
+static SKIP_RUN_LOOKUP: [SkipRunEntry; SKIP_RUN_LOOKUP_LEN] = build_skip_run_lookup();
+
+/// Builds [`SKIP_RUN_LOOKUP`] from the rule of §5.1 at compile time.
+const fn build_skip_run_lookup() -> [SkipRunEntry; SKIP_RUN_LOOKUP_LEN] {
+    let mut table = [SKIP_RUN_NONE; SKIP_RUN_LOOKUP_LEN];
+
+    // The open group: five zeros, worth 31 macroblocks, and the run goes on.
+    let mut window = 0;
+
+    while window < SKIP_RUN_LOOKUP_LEN {
+        table[window] = SkipRunEntry {
+            run: 31,
+            length: 5,
+            more: true,
+        };
+
+        window += 1 << 5;
+    }
+
+    // The terminating groups: `zeros` zeros, a one, then `zeros` extra bits.
+    let mut zeros = 0u32;
+
+    while zeros < 5 {
+        let base = 1usize << zeros;
+        let length = 2 * zeros + 1;
+        let stride = 1usize << length;
+        let mut extra = 0;
+
+        while extra < base {
+            let entry = SkipRunEntry {
+                run: (base - 1 + extra) as u16,
+                length: length as u8,
+                more: false,
+            };
+            let start = (extra << (zeros + 1)) | base;
+            let mut window = start;
+
+            while window < SKIP_RUN_LOOKUP_LEN {
+                table[window] = entry;
+
+                window += stride;
+            }
+
+            extra += 1;
+        }
+
+        zeros += 1;
+    }
+
+    table
 }
 
 /// Reads one skip run, bounded by the macroblocks left in the row (§5.1, §4.8).
@@ -442,22 +785,16 @@ pub fn read_skip_run(reader: &mut BitReader<'_>, remaining: usize) -> Result<usi
     let mut total = 0usize;
 
     loop {
-        // Count up to five zero bits. `1` terminates this group.
-        let mut zeros = 0u32;
-        while zeros < 5 {
-            if reader.read(1)? == 1 {
-                break;
-            }
+        let entry = SKIP_RUN_LOOKUP[reader.peek(SKIP_RUN_MAX_BITS) as usize];
 
-            zeros += 1;
+        if entry.length == 0 {
+            return Err(ConduitError::Invalid(
+                "skip run is not one of the documented groups (§5.1)",
+            ));
         }
 
-        if zeros == 5 {
-            total += 31;
-        } else {
-            let extra = reader.read(zeros)? as usize;
-            total += (1usize << zeros) - 1 + extra;
-        }
+        reader.consume(u32::from(entry.length))?;
+        total += usize::from(entry.run);
 
         if total > remaining {
             return Err(ConduitError::Invalid(
@@ -465,7 +802,7 @@ pub fn read_skip_run(reader: &mut BitReader<'_>, remaining: usize) -> Result<usi
             ));
         }
 
-        if zeros < 5 {
+        if !entry.more {
             return Ok(total);
         }
     }
@@ -474,65 +811,73 @@ pub fn read_skip_run(reader: &mut BitReader<'_>, remaining: usize) -> Result<usi
 /// Reads a DC size code and returns `sz` in 0..=11 (§5.2).
 ///
 /// `chroma` selects the chroma table for plane indices 1 and 2; every other plane,
-/// alpha included, uses the luma table (§4.5).
+/// alpha included, uses the luma table (§4.5). The code space is prefix-free, so the
+/// table built from the same codes decides the size and its length in one peek.
 ///
 /// # Errors
 ///
 /// Returns [`ConduitError::Invalid`] when the next bits are not one of the documented
 /// codes, or when the code crosses the end of its chunk.
 pub fn read_dc_size(reader: &mut BitReader<'_>, chroma: bool) -> Result<u8, ConduitError> {
-    let codes: &[&str; 12] = if chroma {
-        &DC_CHROMA_CODES
+    let table: &[DcLookupEntry; DC_LOOKUP_LEN] = if chroma {
+        &DC_CHROMA_LOOKUP
     } else {
-        &DC_LUMA_CODES
+        &DC_LUMA_LOOKUP
     };
-
-    for length in 1..=DC_CODE_MAX_BITS {
-        let value = reader.peek(length as u32);
-
-        for (size, code) in codes.iter().enumerate() {
-            if code.len() == length && code_matches(code, value) {
-                reader.consume(length as u32)?;
-
-                return Ok(size as u8);
-            }
-        }
-    }
-
-    Err(ConduitError::Invalid(
-        "DC size code is not one of the documented codes (§5.2)",
-    ))
-}
-
-/// Reads one AC symbol: end-of-block, escape, or a run/level table entry (§5.3, §5.4).
-///
-/// The escape payload and the sign bit of a direct entry are left to the caller,
-/// because their layout differs (§5.3, §4.7). The code space is prefix-free, so a
-/// single 16-bit peek and one lookup in the table built from the same codes decide the symbol and its length.
-///
-/// # Errors
-///
-/// Returns [`ConduitError::Invalid`] for the twelve-zero-bit prefix, which is not a
-/// code at all (§3.9), for any other non-code, or when a matched code crosses the end
-/// of its chunk.
-pub fn read_ac_symbol(reader: &mut BitReader<'_>) -> Result<AcSymbol, ConduitError> {
-    let entry = AC_LOOKUP[reader.peek(AC_CODE_MAX_BITS as u32) as usize];
+    let entry = table[reader.peek(DC_CODE_MAX_BITS) as usize];
 
     if entry.length == 0 {
         return Err(ConduitError::Invalid(
-            "AC code is the twelve-zero pattern or otherwise not in the table (§3.9, §5.4)",
+            "DC size code is not one of the documented codes (§5.2)",
         ));
     }
 
     reader.consume(u32::from(entry.length))?;
 
-    Ok(match entry.kind {
-        KIND_EOB => AcSymbol::Eob,
-        KIND_ESCAPE => AcSymbol::Escape,
-        _ => AcSymbol::RunLevel {
-            run: entry.run,
-            level: entry.level,
-        },
+    Ok(entry.size)
+}
+
+/// Reads one AC symbol: end-of-block, escape, or a run/level table entry (§5.3, §5.4).
+///
+/// The escape payload and the sign bit of a direct entry are left to the caller,
+/// because their layout differs (§5.3, §4.7). The code space is prefix-free, so a single
+/// 16-bit peek decides the symbol through the two levels of the AC lookup: the first
+/// byte of the window through the first level, and the byte after it through the second
+/// when the code is longer than a byte. The entry carries the code's whole length, so
+/// one consume follows.
+///
+/// # Errors
+///
+/// Returns [`ConduitError::Invalid`] for the twelve-zero-bit prefix, which is not a
+/// code at all (§3.9), for any other non-code, or when a matched code crosses the end of
+/// its chunk.
+pub fn read_ac_symbol(reader: &mut BitReader<'_>) -> Result<AcSymbol, ConduitError> {
+    let window = reader.peek(AC_CODE_MAX_BITS);
+    let entry = ac_lookup(window);
+    let length = u32::from(entry.length);
+
+    if length == 0 {
+        return Err(ConduitError::Invalid(
+            "AC code is the twelve-zero pattern or otherwise not in the table (§3.9, §5.4)",
+        ));
+    }
+
+    if entry.kind != KIND_RUN_LEVEL {
+        reader.consume(length)?;
+
+        return Ok(if entry.kind == KIND_EOB {
+            AcSymbol::Eob
+        } else {
+            AcSymbol::Escape
+        });
+    }
+
+    // §5.4: a sign bit follows every table entry and the caller reads it.
+    reader.consume(length)?;
+
+    Ok(AcSymbol::RunLevel {
+        run: entry.run,
+        level: entry.level,
     })
 }
 
@@ -543,27 +888,23 @@ pub fn read_ac_symbol(reader: &mut BitReader<'_>) -> Result<AcSymbol, ConduitErr
 /// Returns [`ConduitError::Invalid`] when the prefix crosses the end of its chunk.
 pub fn read_block_kind(reader: &mut BitReader<'_>) -> Result<BlockKind, ConduitError> {
     // `KIND_FULL_CODE` is `0`; otherwise `KIND_REPEAT_CODE` is `10` and
-    // `KIND_DC_ONLY_CODE` is `11` (§5.7).
-    if reader.read(1)? == 0 {
+    // `KIND_DC_ONLY_CODE` is `11` (§5.7). One peek of two bits decides which, and how
+    // many of them belong to the prefix.
+    let window = reader.peek(2);
+
+    if window & 1 == 0 {
+        reader.consume(1)?;
+
         return Ok(BlockKind::Full);
     }
 
-    if reader.read(1)? == 0 {
+    reader.consume(2)?;
+
+    if window & 2 == 0 {
         Ok(BlockKind::Repeat)
     } else {
         Ok(BlockKind::DcOnly)
     }
-}
-
-/// Whether the next `code.len()` bits of `value` equal `code` in transmission order.
-///
-/// `value` is the LSB-first peek window, so character `i` of the code is bit `i` of
-/// `value` (§3.8).
-fn code_matches(code: &str, value: u32) -> bool {
-    code.bytes().enumerate().all(|(index, byte)| {
-        let expected = u32::from(byte == b'1');
-        ((value >> index) & 1) == expected
-    })
 }
 
 #[cfg(test)]
@@ -617,7 +958,7 @@ mod tests {
             assert!(run <= 31, "runs 32 and above use ESC");
             assert!(level >= 1, "a table entry has a non-zero level");
             assert!(!code.is_empty());
-            assert!(code.len() <= AC_CODE_MAX_BITS);
+            assert!(code.len() <= AC_CODE_MAX_BITS as usize);
             assert!(code.bytes().all(|byte| byte == b'0' || byte == b'1'));
         }
 
@@ -728,7 +1069,7 @@ mod tests {
     /// documented code of that length matching the window's low bits wins.
     fn reference_scan(
         window: u32,
-        by_length: &[Vec<(u32, AcSymbol)>; AC_CODE_MAX_BITS + 1],
+        by_length: &[Vec<(u32, AcSymbol)>; AC_CODE_MAX_BITS as usize + 1],
     ) -> Option<(AcSymbol, usize)> {
         for (length, codes) in by_length.iter().enumerate().skip(1) {
             let prefix = window & ((1u32 << length) - 1);
@@ -745,15 +1086,17 @@ mod tests {
 
     #[test]
     fn every_documented_ac_code_resolves_through_one_peek() {
-        let mut cases: Vec<(&str, AcSymbol)> = AC_CODES
+        // Every code, with the bits that follow it, and how many bits the reader must
+        // use: a table entry leaves its sign bit to the caller.
+        let mut cases: Vec<(&str, AcSymbol, usize)> = AC_CODES
             .iter()
-            .map(|&(run, level, code)| (code, AcSymbol::RunLevel { run, level }))
+            .map(|&(run, level, code)| (code, AcSymbol::RunLevel { run, level }, code.len()))
             .collect();
 
-        cases.push((EOB_CODE, AcSymbol::Eob));
-        cases.push((ESC_CODE, AcSymbol::Escape));
+        cases.push((EOB_CODE, AcSymbol::Eob, EOB_CODE.len()));
+        cases.push((ESC_CODE, AcSymbol::Escape, ESC_CODE.len()));
 
-        for (code, expected) in cases {
+        for (code, expected, consumed) in cases {
             // Bits after the code must not change what it resolves to.
             let bits = format!("{code}1010101");
             let bytes = pack(&bits);
@@ -766,7 +1109,7 @@ mod tests {
             );
             assert_eq!(
                 reader.remaining(),
-                bytes.len() * 8 - code.len(),
+                bytes.len() * 8 - consumed,
                 "code {code} must consume exactly its own length"
             );
         }
@@ -774,7 +1117,7 @@ mod tests {
 
     #[test]
     fn ac_lookup_agrees_with_the_reference_scan_for_every_window() {
-        let mut by_length: [Vec<(u32, AcSymbol)>; AC_CODE_MAX_BITS + 1] =
+        let mut by_length: [Vec<(u32, AcSymbol)>; AC_CODE_MAX_BITS as usize + 1] =
             std::array::from_fn(|_| Vec::new());
 
         for &(run, level, code) in &AC_CODES {
@@ -784,14 +1127,119 @@ mod tests {
         by_length[EOB_CODE.len()].push((code_value_of(EOB_CODE), AcSymbol::Eob));
         by_length[ESC_CODE.len()].push((code_value_of(ESC_CODE), AcSymbol::Escape));
 
-        // Every 16-bit window, valid or not: the table must accept exactly the bit
+        // Every 16-bit window, valid or not: the two levels must accept exactly the bit
         // patterns the scan accepted, with the same symbol and the same length.
         for window in 0..=u32::from(u16::MAX) {
             assert_eq!(
-                entry_symbol(AC_LOOKUP[window as usize]),
+                entry_symbol(ac_lookup(window)),
                 reference_scan(window, &by_length),
                 "window {window:#018b}"
             );
+        }
+    }
+
+    #[test]
+    fn the_two_level_tables_hold_what_the_flat_table_held() {
+        // The flat table this replaced held one entry per 16-bit window: 256 KB. The
+        // two levels hold one entry per first-level window and one per second-level
+        // tail, which is a fifty-second of that, and the first level is the whole of
+        // what a decoder reads for 38 of the 123 code words.
+        let entry = std::mem::size_of::<AcLookupEntry>();
+        let flat = (1usize << AC_CODE_MAX_BITS) * entry;
+        let split = (AC_FIRST_LEN + AC_SECOND_LEN) * entry;
+
+        assert_eq!(entry, 4);
+        assert_eq!(flat, 262_144);
+        assert_eq!(AC_SECOND_BUCKETS, 4);
+        assert_eq!(split, 5_120);
+    }
+
+    #[test]
+    fn only_the_long_prefixes_leave_the_first_level() {
+        // The first level decides every window outright except the four first bytes
+        // that start a code longer than a byte.
+        let second = AC_TABLES
+            .first
+            .iter()
+            .filter(|entry| entry.kind == KIND_SECOND_LEVEL)
+            .count();
+
+        assert_eq!(second, AC_SECOND_BUCKETS);
+        assert_eq!(second, 4);
+        assert!(AC_TABLES.first.iter().all(|entry| entry.kind != KIND_NONE));
+
+        // Every long code is reachable at its own length through its bucket.
+        for &(_, _, code) in &AC_CODES {
+            if code.len() > AC_FIRST_BITS as usize {
+                let value = code_value_of(code);
+                let bucket = AC_TABLES.first[(value & AC_FIRST_MASK) as usize];
+
+                assert_eq!(bucket.kind, KIND_SECOND_LEVEL);
+                assert_eq!(u32::from(bucket.length), AC_FIRST_BITS);
+                assert_eq!(ac_lookup(value).length as usize, code.len());
+                assert_eq!(ac_lookup(value).kind, KIND_RUN_LEVEL);
+            }
+        }
+    }
+
+    /// The symbol a DC lookup entry holds, unless the window is not a code.
+    fn dc_entry_symbol(entry: DcLookupEntry) -> Option<(u8, usize)> {
+        if entry.length == 0 {
+            return None;
+        }
+
+        Some((entry.size, usize::from(entry.length)))
+    }
+
+    /// The scan the DC tables replaced: at each length 1..=10, the first documented
+    /// code of that length matching the window's low bits wins.
+    fn dc_reference_scan(window: u32, codes: &[&str; 12]) -> Option<(u8, usize)> {
+        for length in 1..=DC_CODE_MAX_BITS as usize {
+            let prefix = window & ((1u32 << length) - 1);
+
+            for (size, code) in codes.iter().enumerate() {
+                if code.len() == length && code_value_of(code) == prefix {
+                    return Some((size as u8, length));
+                }
+            }
+        }
+
+        None
+    }
+
+    #[test]
+    fn dc_size_codes_are_prefix_free() {
+        for codes in [&DC_LUMA_CODES, &DC_CHROMA_CODES] {
+            let mut sorted: Vec<&str> = codes.to_vec();
+
+            sorted.sort_unstable();
+
+            for (index, code) in sorted.iter().enumerate() {
+                for other in &sorted[index + 1..] {
+                    assert!(
+                        !other.starts_with(code),
+                        "code {code} is a prefix of {other}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dc_lookup_agrees_with_the_reference_scan_for_every_window() {
+        for (codes, table) in [
+            (&DC_LUMA_CODES, &DC_LUMA_LOOKUP),
+            (&DC_CHROMA_CODES, &DC_CHROMA_LOOKUP),
+        ] {
+            // Every 10-bit window: the table must accept exactly the patterns the scan
+            // accepted, with the same size and the same length.
+            for window in 0..DC_LOOKUP_LEN as u32 {
+                assert_eq!(
+                    dc_entry_symbol(table[window as usize]),
+                    dc_reference_scan(window, codes),
+                    "window {window:#012b}"
+                );
+            }
         }
     }
 
@@ -851,11 +1299,15 @@ mod tests {
 
     #[test]
     fn ac_symbols_decode_including_eob_and_escape() {
+        // A table entry is followed by its sign bit, so the packed code carries one.
         let cases: [(&str, AcSymbol); 4] = [
-            ("10", AcSymbol::RunLevel { run: 0, level: 1 }),
+            ("100", AcSymbol::RunLevel { run: 0, level: 1 }),
             ("0110", AcSymbol::Eob),
             ("000001", AcSymbol::Escape),
-            ("0000000000011011", AcSymbol::RunLevel { run: 31, level: 1 }),
+            (
+                "00000000000110110",
+                AcSymbol::RunLevel { run: 31, level: 1 },
+            ),
         ];
 
         for (code, expected) in cases {
