@@ -12,15 +12,16 @@ avconduit-net.workspace = true
 if-addrs = "0.15"
 log.workspace = true
 
+# The intra picture codec implementation. It lives in its own repository and is
+# pinned to an exact commit so a checkout builds the same bitstream code every time;
+# this crate keeps the wire framing and the integration around it.
+shq = { git = "https://github.com/MikanseiLaboratory/shq-rs", rev = "5b121a64b1522c7bb42e7c20d06dba199659105a" }
+
 [dev-dependencies]
 proptest = "1"
 criterion = { version = "0.7", default-features = false, features = [
     "cargo_bench_support",
 ] }
-
-[[bench]]
-name = "codec"
-harness = false
 
 [[bench]]
 name = "paths"

@@ -277,6 +277,7 @@ dependencies = [
  "if-addrs",
  "log",
  "proptest",
+ "shq",
 ]
 
 [[package]]
@@ -1060,6 +1061,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "shq"
+version = "0.1.0"
+source = "git+https://github.com/MikanseiLaboratory/shq-rs?rev=5b121a64b1522c7bb42e7c20d06dba199659105a#5b121a64b1522c7bb42e7c20d06dba199659105a"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1166,6 +1175,26 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

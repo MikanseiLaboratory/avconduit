@@ -120,6 +120,24 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 Run them all with `cargo test --workspace --all-features`. The async scenario needs one
 of the runtime features; CI runs the whole matrix.
 
+## The codec in its own crate
+
+The intra picture codec implementation is not in this repository any more. It lives in
+the separate [`shq`](https://github.com/MikanseiLaboratory/shq-rs) crate, pinned to the
+exact commit in `crates/avconduit-relay/Cargo.toml`, and its correctness is verified
+there: 85 unit tests, the captured fixture, and the encode/decode round trip (that
+repository's CI runs them). This workspace does not repeat those tests.
+
+What this workspace still verifies is the integration, through `avconduit_relay::codec`:
+the compatibility module and its `ConduitError` mapping, the wire layouts and field
+positions the codec is handed, and the codec in a real session. The rows that carry
+that are `tests/fuzz_corpus.rs::mutated_payloads_never_panic`,
+`tests/properties.rs::decoding_arbitrary_payloads_never_panics`,
+`tests/properties.rs::encoding_round_trips_within_tolerance`,
+`tests/captures.rs::every_capture_decodes_to_its_reference_picture`, and the session
+loopback tests above (`session::tests::loopback_sends_and_receives_one_mid_grey_picture`,
+plus the rows that reach the codec through the sender).
+
 ## In CI
 
 `.github/workflows/ci.yml` runs, on Windows and Linux: formatting, clippy with

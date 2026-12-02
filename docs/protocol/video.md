@@ -4,9 +4,9 @@
 
 This document specifies the compressed picture format carried in video messages by the
 protocol library: an intra-only, block-DCT codec whose wire tag family is `SHQ0`, `SHQ2`,
-`SHQ4`, `SHQ7` and `SHQ9`. The implementation names it SpeedHQ and calls the module `shq`;
-this document calls it "the intra picture codec" or "SHQ" and keeps the wire literals
-verbatim.
+`SHQ4`, `SHQ7` and `SHQ9`. The implementation lives in the separate
+[`shq`](https://github.com/MikanseiLaboratory/shq-rs) crate; this document calls it "the
+intra picture codec" or "SHQ" and keeps the wire literals verbatim.
 
 It covers, in order: how a picture is described on the wire (chapter 2); the container and
 payload layout down to byte offsets (chapter 3); the compression scheme in enough detail to
@@ -1173,8 +1173,17 @@ When the only evidence is a capture from a commercial sender:
 
 ## 10. Sources
 
-Public repository `ADC-Industries/idn-open-protocol`, branch `main`, fetched as raw files
+The table below is the evidence base this document was written from: the public
+repository `ADC-Industries/idn-open-protocol`, branch `main`, fetched as raw files
 while writing this document.
+
+The implementation this workspace builds is not that repository: it lives in the
+separate [`shq`](https://github.com/MikanseiLaboratory/shq-rs) crate, pinned to an
+exact commit in `crates/avconduit-relay/Cargo.toml`. Its `src/lib.rs` holds the
+decoder entry points and the picture types, `src/wire.rs` the layouts and field
+positions, `src/block.rs` the block syntax, `src/tables.rs` the bitstream tables and
+`src/encode.rs` the encoder. Every path below cites the reference implementation the
+specification was derived from, not the code this workspace builds.
 
 | Path | Used for |
 |---|---|
