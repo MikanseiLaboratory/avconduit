@@ -230,3 +230,11 @@ The wire formats are documented in [`docs/protocol`](docs/protocol/README.md),
 written from packet captures, public standards and observed behaviour of
 commercial peers. Each document separates what is confirmed from what is still
 an open question.
+
+## Licence
+
+MIT OR Apache-2.0, at your option. The full texts are in [`LICENSE-MIT`](LICENSE-MIT) and
+[`LICENSE-APACHE`](LICENSE-APACHE).
+
+The SpeedHQ codec is the separate [`shq`](https://github.com/MikanseiLaboratory/shq-rs) crate
+under the same terms; this workspace keeps the wire framing and the transport around it.
