@@ -15,7 +15,7 @@ log.workspace = true
 # The intra picture codec implementation. It lives in its own repository and is
 # pinned to an exact commit so a checkout builds the same bitstream code every time;
 # this crate keeps the wire framing and the integration around it.
-shq = { git = "https://github.com/MikanseiLaboratory/shq-rs", rev = "5b121a64b1522c7bb42e7c20d06dba199659105a" }
+shq = { git = "https://github.com/MikanseiLaboratory/shq-rs", rev = "d3b237b8c460b4e5c3a098b226936120570ec566" }
 
 [dev-dependencies]
 proptest = "1"
