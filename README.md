@@ -179,12 +179,16 @@ rather than a pass that proves nothing.
 
 ## Performance
 
-The codec and the connection's per-frame paths have benchmarks:
+The connection's per-frame paths have a benchmark:
 
 ```text
-cargo bench -p avconduit-relay --bench codec
 cargo bench -p avconduit-relay --bench paths
 ```
+
+The codec's own benchmarks moved with the implementation to the
+[`shq`](https://github.com/MikanseiLaboratory/shq-rs) crate: `cargo bench` there runs
+`benches/codec.rs`. The codec rows below were measured before the implementation
+moved, and that bench reproduces them.
 
 Measured on one desktop machine (1920×1080, the layout the session encodes unless a caller
 asks for another):
