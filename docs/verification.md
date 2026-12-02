@@ -120,6 +120,23 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 Run them all with `cargo test --workspace --all-features`. The async scenario needs one
 of the runtime features; CI runs the whole matrix.
 
+### The bridge example
+
+`cargo run -p avconduit --example bridge` walks the path an external capture
+application takes when it replaces its own SDK bindings with this library: it
+discovers sources, opens one, prints the peer's name and capabilities, receives
+video and audio, switches the open session to the reduced stream and back, sets
+tally, and publishes a synthetic picture and audio block that a receiver of its own
+confirms. It is a runnable check, not a test: it asserts nothing, it is not part of
+CI, and it fails only when a call it makes returns an error. The external consumer
+this example exists for (eiviz) pins this path for its migration.
+
+On the machine the example was added on, one run against the reference
+screen-capture source reported 1920×1080 before the request, 640×360 after asking
+for the reduced stream, and 1920×1080 again after asking for the full one, with
+`reconnects` zero throughout — the session was never reopened. A run against a
+source that carries audio delivered 48 kHz stereo blocks beside the pictures.
+
 ## The codec in its own crate
 
 The intra picture codec implementation is not in this repository any more. It lives in

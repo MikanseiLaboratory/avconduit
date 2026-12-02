@@ -146,6 +146,26 @@ cargo run -p avconduit --example receive
 cargo run -p avconduit --features tokio --example async_receive
 ```
 
+### The bridge example
+
+`crates/avconduit/examples/bridge.rs` is a runnable tour of the path another
+project follows when it replaces its own capture SDK bindings with this library:
+discovery, receive (video, audio, peer information), a quality change on a session
+that stays open, tally, and a short synthetic send loop that connects a receiver of
+its own.
+
+```sh
+cargo run -p avconduit --example bridge
+cargo run -p avconduit --example bridge -- --quality reduced
+cargo run -p avconduit --example bridge -- --quality full --source "STUDIO"
+```
+
+Without `--source` it opens the first discovered source that carries video; without
+`--quality` it only reports what arrives. With `--quality` it prints the picture
+size before and after the request together with the reconnect count, so a source
+that honours the change is visible without the session being reopened. The send
+half runs even when discovery finds nothing.
+
 ## Checks
 
 ```sh
