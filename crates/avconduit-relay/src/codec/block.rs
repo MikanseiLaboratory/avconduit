@@ -15,8 +15,9 @@
 //! arithmetic above is recorded here so that adding the path later does not require
 //! reading §6.5 again.
 
-use avconduit_core::ConduitError;
+use avconduit_core::{ConduitError, simd_capabilities};
 
+use super::basis;
 use super::bits::BitReader;
 use super::tables::{self, AcSymbol, INTRA_QUANT, ZIGZAG};
 
@@ -264,51 +265,102 @@ fn dequantise(level: i32, multiplier: i32) -> i16 {
 
 /// The separable 8×8 inverse DCT of §6.2, in double precision.
 ///
-/// Rows are accumulated in increasing `u` and the second pass in increasing `v`;
-/// all-zero rows and zero coefficients contribute no term, which is exact in double
-/// precision. `round_clamped` clamps before it rounds.
+/// [`inverse_dct_scalar`] is the definition; on a machine that reports AVX2 the same
+/// sums run through [`inverse_dct_avx2`], which keeps their order.
 fn inverse_dct(coefficients: &[i16; 64]) -> [u8; 64] {
+    #[cfg(target_arch = "x86_64")]
+    if simd_capabilities().avx2 {
+        // SAFETY: the kernel only reads the 64 coefficients it is handed and the shared
+        // basis, both of which outlive the call, and the CPU reports AVX2.
+        return unsafe { inverse_dct_avx2(coefficients) };
+    }
+
+    inverse_dct_scalar(coefficients)
+}
+
+/// The columns of one coefficient row that hold a non-zero coefficient, as one bit per
+/// column.
+///
+/// A zero coefficient adds exactly nothing to a double-precision sum, so the first pass
+/// can leave it out: `cell + w · 0.0` is `cell` for every `cell` except `-0.0`, and
+/// `-0.0` rounds to the same sample as `+0.0` (see [`round_clamped`]). Skipping is what
+/// lets a block that carried a handful of coefficients — which is what a low quality
+/// picture produces — cost a handful of terms instead of sixty-four.
+#[inline]
+fn nonzero_columns(row: &[i16; 8]) -> u8 {
+    let mut mask = 0u8;
+
+    for (u, &coefficient) in row.iter().enumerate() {
+        if coefficient != 0 {
+            mask |= 1 << u;
+        }
+    }
+
+    mask
+}
+
+/// The separable 8×8 inverse DCT of §6.2, in double precision, one sum at a time.
+///
+/// Rows are accumulated in increasing `u` and the second pass in increasing `v`; an
+/// all-zero row is skipped, and a zero coefficient inside a used row adds exactly
+/// nothing in double precision, so only the non-zero columns of a row are summed.
+/// `round_clamped` clamps before it rounds. The basis of §6.2 comes from
+/// [`basis::table`], so no `cos()` is evaluated per coefficient and the sums keep the
+/// order they had when it was.
+///
+/// This is the definition [`inverse_dct_avx2`] is tested against.
+fn inverse_dct_scalar(coefficients: &[i16; 64]) -> [u8; 64] {
+    let table = basis::table();
     let mut intermediate = [[0.0f64; 8]; 8];
-    let mut used_rows = [false; 8];
 
     // First pass over rows: `intermediate[v][x]`.
     for (v, row) in coefficients.as_chunks::<8>().0.iter().enumerate() {
-        if row.iter().all(|&coefficient| coefficient == 0) {
-            continue;
-        }
+        let mut remaining = nonzero_columns(row);
 
-        used_rows[v] = true;
+        while remaining != 0 {
+            let u = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
 
-        for (u, &coefficient) in row.iter().enumerate() {
-            if coefficient == 0 {
-                continue;
-            }
-
-            let value = f64::from(coefficient);
+            let value = f64::from(row[u]);
+            let weights = &table[u];
 
             for (x, cell) in intermediate[v].iter_mut().enumerate() {
-                *cell += basis(x, u) * value;
+                *cell += weights[x] * value;
             }
+        }
+    }
+
+    // The rows that carry anything into the second pass are the rows the first pass
+    // filled. Deriving them from `intermediate` keeps the transform free of a side
+    // array: a row that no coefficient reached is zero here too.
+    let mut used = 0u8;
+
+    for (v, row) in intermediate.iter().enumerate() {
+        if row.iter().any(|&cell| cell != 0.0) {
+            used |= 1 << v;
         }
     }
 
     // Second pass over rows: `s[x]`, then round and clamp to a sample.
     let mut samples = [0u8; 64];
 
-    for y in 0..8 {
+    for (y, line) in samples.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let mut sum = [0.0f64; 8];
 
-        for (v, &used) in used_rows.iter().enumerate() {
-            if !used {
+        for v in 0..8 {
+            if used & (1 << v) == 0 {
                 continue;
             }
 
-            for (x, cell) in sum.iter_mut().enumerate() {
-                *cell += basis(y, v) * intermediate[v][x];
+            // `B[y][v]`, one weight for the whole row.
+            let weight = table[v][y];
+
+            for (cell, &value) in sum.iter_mut().zip(intermediate[v].iter()) {
+                *cell += weight * value;
             }
         }
 
-        for (sample, &value) in samples[y * 8..y * 8 + 8].iter_mut().zip(sum.iter()) {
+        for (sample, &value) in line.iter_mut().zip(sum.iter()) {
             *sample = round_clamped(value);
         }
     }
@@ -316,19 +368,117 @@ fn inverse_dct(coefficients: &[i16; 64]) -> [u8; 64] {
     samples
 }
 
-/// `B[x][u] = C(u)/2 · cos((2x + 1)·u·π/16)` with `C(0) = 1/√2` and `C(u) = 1`
-/// otherwise (§6.2).
+/// The separable 8×8 inverse DCT of §6.2 with AVX2, four output samples at a time.
 ///
-/// Evaluated in double precision rather than read from the table of nine decimals,
-/// as §6.2 requires.
-fn basis(x: usize, u: usize) -> f64 {
-    let scale = if u == 0 {
-        core::f64::consts::FRAC_1_SQRT_2
-    } else {
-        1.0
-    };
+/// Every output sample is a sum over 64 terms in a fixed order (§6.2), and this kernel
+/// keeps that order: the lanes are four **different** output samples, so each lane's
+/// additions happen in the order the scalar pass makes them, in the same double
+/// precision, with the multiply and the add written out separately (no fused multiply
+/// add, which would round differently). The result is the same sample bits the scalar
+/// definition produces.
+///
+/// The first pass computes `intermediate[v][x]` four `x` at a time and the second
+/// `s[x]` four `x` at a time; both keep the scalar pass's skip of a row that carries
+/// nothing, so even the additions by zero happen the same number of times.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn inverse_dct_avx2(coefficients: &[i16; 64]) -> [u8; 64] {
+    use core::arch::x86_64::*;
 
-    scale / 2.0 * ((2.0 * x as f64 + 1.0) * u as f64 * core::f64::consts::PI / 16.0).cos()
+    let table = basis::table();
+    let mut intermediate = [[0.0f64; 8]; 8];
+
+    // First pass over rows: `intermediate[v][x]`, four `x` per vector.
+    for (v, row) in coefficients.as_chunks::<8>().0.iter().enumerate() {
+        let mut remaining = nonzero_columns(row);
+
+        if remaining == 0 {
+            continue;
+        }
+
+        let mut low = _mm256_setzero_pd();
+        let mut high = _mm256_setzero_pd();
+
+        while remaining != 0 {
+            let u = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+
+            let value = _mm256_set1_pd(f64::from(row[u]));
+            let weights = table[u].as_ptr();
+
+            low = _mm256_add_pd(low, _mm256_mul_pd(_mm256_loadu_pd(weights), value));
+            high = _mm256_add_pd(high, _mm256_mul_pd(_mm256_loadu_pd(weights.add(4)), value));
+        }
+
+        _mm256_storeu_pd(intermediate[v].as_mut_ptr(), low);
+        _mm256_storeu_pd(intermediate[v].as_mut_ptr().add(4), high);
+    }
+
+    // The rows that carry anything into the second pass, from `intermediate` itself.
+    let mut used = 0u8;
+
+    for (v, row) in intermediate.iter().enumerate() {
+        if row.iter().any(|&cell| cell != 0.0) {
+            used |= 1 << v;
+        }
+    }
+
+    // Second pass over rows: `s[x]`, then round and clamp to a sample.
+    let mut samples = [0u8; 64];
+
+    for (y, line) in samples.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mut low = _mm256_setzero_pd();
+        let mut high = _mm256_setzero_pd();
+
+        for v in 0..8 {
+            if used & (1 << v) == 0 {
+                continue;
+            }
+
+            let weight = _mm256_set1_pd(table[v][y]);
+            let cells = intermediate[v].as_ptr();
+
+            low = _mm256_add_pd(low, _mm256_mul_pd(weight, _mm256_loadu_pd(cells)));
+            high = _mm256_add_pd(high, _mm256_mul_pd(weight, _mm256_loadu_pd(cells.add(4))));
+        }
+
+        let packed = _mm_packus_epi16(
+            _mm_packs_epi32(round_clamped_avx2(low), round_clamped_avx2(high)),
+            _mm_setzero_si128(),
+        );
+
+        _mm_storel_epi64(line.as_mut_ptr().cast::<__m128i>(), packed);
+    }
+
+    samples
+}
+
+/// Clamps four lanes to `0..=255` and rounds them half up (§6.2).
+///
+/// This is [`round_clamped`] four times over: the clamp is before the round, and the
+/// round adds one exactly when the clamped fraction reaches a half.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn round_clamped_avx2(value: core::arch::x86_64::__m256d) -> core::arch::x86_64::__m128i {
+    use core::arch::x86_64::*;
+
+    let zero = _mm256_setzero_pd();
+    let top = _mm256_set1_pd(255.0);
+    let clamped = _mm256_min_pd(_mm256_max_pd(value, zero), top);
+    let floor = _mm256_floor_pd(clamped);
+    let fraction = _mm256_sub_pd(clamped, floor);
+    let half = _mm256_cmp_pd(fraction, _mm256_set1_pd(0.5), _CMP_GE_OQ);
+    let rounded = _mm256_add_pd(floor, _mm256_and_pd(half, _mm256_set1_pd(1.0)));
+
+    _mm256_cvttpd_epi32(rounded)
 }
 
 /// Clamps to `0..=255` and then rounds half up (§6.2).
@@ -518,5 +668,68 @@ mod tests {
         let mut context = Context::new(98, false);
 
         assert!(context.read_ac(&mut reader).is_err());
+    }
+
+    /// The vector kernel must produce the scalar definition's samples, bit for bit.
+    #[test]
+    fn the_inverse_dct_kernel_matches_its_scalar_definition() {
+        // The scalar path is the definition, so it is exercised on every machine; the
+        // kernel only exists on x86-64 and only runs where AVX2 is reported.
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !simd_capabilities().avx2 {
+                return;
+            }
+
+            let mut noise = 0x6a09_e667u32;
+            let check = |coefficients: &[i16; 64]| {
+                // SAFETY: the coefficients are a full 8 × 8 block (as the kernel's
+                // chunks require) and the CPU reports AVX2.
+                let vector = unsafe { inverse_dct_avx2(coefficients) };
+
+                assert_eq!(
+                    vector,
+                    inverse_dct_scalar(coefficients),
+                    "the kernel differs from the scalar definition for {coefficients:?}"
+                );
+            };
+
+            // The degenerate blocks: no AC at all, a single DC, and the extremes.
+            check(&[0i16; 64]);
+
+            for value in [-32768i16, -2048, -1, 1, 8, 32767] {
+                let mut block = [0i16; 64];
+                block[0] = value;
+                check(&block);
+
+                for position in [1usize, 7, 8, 63] {
+                    block[position] = value;
+                    check(&block);
+                }
+            }
+
+            // Random blocks at every sparsity, which is what a bitstream produces.
+            for block in 0..2048u32 {
+                let mut coefficients = [0i16; 64];
+
+                for coefficient in &mut coefficients {
+                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+
+                    *coefficient = match block % 8 {
+                        0 => 0,
+                        1 => (noise >> 16) as i16,
+                        2 => ((noise >> 16) as i16).saturating_neg(),
+                        3 => i16::MAX,
+                        4 => i16::MIN,
+                        _ => {
+                            // Mostly small, as real dequantised coefficients are.
+                            ((noise >> 24) as i16) - 128
+                        }
+                    };
+                }
+
+                check(&coefficients);
+            }
+        }
     }
 }

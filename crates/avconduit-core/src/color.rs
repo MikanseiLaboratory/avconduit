@@ -1283,9 +1283,12 @@ fn clamp_channel(sum: i64) -> u8 {
 }
 /// Converts eight pixels at a time with AVX2.
 ///
-/// Returns whether it handled the whole picture. The geometry it does not cover — an
-/// alpha plane, a chroma step other than one or two, a width below one vector — is
-/// left to the scalar loop, which is also what this is checked against.
+/// Returns whether it handled the whole picture. The geometry it does not cover — a
+/// chroma step other than one or two, a width below one vector, an alpha plane that is
+/// not laid out like the luma plane — is left to the scalar loop, which is also what
+/// this is checked against. An alpha plane is otherwise handled by the same kernel:
+/// alpha is copied, not computed, so it only changes where the fourth byte of a pixel
+/// comes from.
 ///
 /// The arithmetic is the scalar one in 32 bits: the intermediate sums stay below 2^31
 /// because a sample is at most 255 and the fixed-point scale is 2^16.
@@ -1296,6 +1299,56 @@ fn clamp_channel(sum: i64) -> u8 {
     reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
 )]
 unsafe fn convert_rows_avx2(
+    picture: &PlanarPicture<'_>,
+    geometry: &Geometry,
+    c: &Coefficients,
+    out: &mut [u8],
+) -> bool {
+    if !vector_kernel_handles(picture, geometry) {
+        return false;
+    }
+
+    if picture.alpha.is_some() {
+        convert_rows_kernel::<true>(picture, geometry, c, out)
+    } else {
+        convert_rows_kernel::<false>(picture, geometry, c, out)
+    }
+}
+
+/// Whether the AVX2 kernel can take the whole picture.
+///
+/// The scalar loop reads alpha at the luma row and column, so a picture with an alpha
+/// plane only goes through the kernel when that addresses the whole plane the caller
+/// validated — anything else stays with the loop that has the bounds checks.
+#[cfg(target_arch = "x86_64")]
+fn vector_kernel_handles(picture: &PlanarPicture<'_>, geometry: &Geometry) -> bool {
+    if !(geometry.step_x == 1 || geometry.step_x == 2) || geometry.width < 8 {
+        return false;
+    }
+
+    match picture.alpha {
+        None => true,
+        Some(alpha) => {
+            alpha.width as usize == geometry.width
+                && alpha.height as usize == geometry.height
+                && alpha.stride >= geometry.width
+        }
+    }
+}
+
+/// The conversion loop, monomorphised on whether there is an alpha plane.
+///
+/// Both directions of the fourth byte are written once: `WITH_ALPHA` picks between a
+/// copy of the alpha sample and the opaque value the scalar loop uses. The four output
+/// bytes of a pixel are assembled in one register and stored as one word, which is why
+/// the layout of `out` is taken as pixels rather than bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(
+    unsafe_op_in_unsafe_fn,
+    reason = "the whole body is one kernel; every operation in it needs the target feature the caller checked for"
+)]
+unsafe fn convert_rows_kernel<const WITH_ALPHA: bool>(
     picture: &PlanarPicture<'_>,
     geometry: &Geometry,
     c: &Coefficients,
@@ -1312,10 +1365,6 @@ unsafe fn convert_rows_avx2(
         step_y,
     } = *geometry;
 
-    if picture.alpha.is_some() || !(step_x == 1 || step_x == 2) || width < 8 {
-        return false;
-    }
-
     let ky = _mm256_set1_epi32(c.ky as i32);
     let kcr_r = _mm256_set1_epi32(c.kcr_r as i32);
     let kcb_g = _mm256_set1_epi32(c.kcb_g as i32);
@@ -1326,12 +1375,21 @@ unsafe fn convert_rows_avx2(
     let chroma_mid = _mm256_set1_epi32(128);
     let zero = _mm256_setzero_si256();
     let top = _mm256_set1_epi32(255);
+    let opaque = _mm256_set1_epi32(0xFF);
+
+    let alpha = picture.alpha;
+    let (pixels, _) = out[..width * height * 4].as_chunks_mut::<4>();
+
+    // Two pixels share one chroma sample when the chroma is subsampled, so the four
+    // samples a vector block covers have to be spread over its eight lanes.
+    let duplicate = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
 
     for row in 0..height {
         let luma_row = row * picture.luma.stride;
         let chroma_row = (row / step_y).min(chroma_height - 1);
         let cb_row = chroma_row * picture.cb.stride;
         let cr_row = chroma_row * picture.cr.stride;
+        let alpha_row = alpha.map_or(0, |plane| row * plane.stride);
         let base = row * width;
 
         let mut column = 0;
@@ -1367,31 +1425,24 @@ unsafe fn convert_rows_avx2(
                 (cb, cr)
             } else {
                 // Two pixels share one chroma sample; the block starts on an even
-                // column, so four samples cover it.
+                // column, so four samples cover it. One four-byte load and a lane
+                // permutation duplicate each sample instead of eight scalar loads.
                 let half = column / 2;
                 let cb = picture.cb.data.as_ptr().add(cb_row + half);
                 let cr = picture.cr.data.as_ptr().add(cr_row + half);
 
                 (
-                    _mm256_setr_epi32(
-                        i32::from(*cb),
-                        i32::from(*cb),
-                        i32::from(*cb.add(1)),
-                        i32::from(*cb.add(1)),
-                        i32::from(*cb.add(2)),
-                        i32::from(*cb.add(2)),
-                        i32::from(*cb.add(3)),
-                        i32::from(*cb.add(3)),
+                    _mm256_permutevar8x32_epi32(
+                        _mm256_cvtepu8_epi32(_mm_cvtsi32_si128(core::ptr::read_unaligned(
+                            cb.cast::<i32>(),
+                        ))),
+                        duplicate,
                     ),
-                    _mm256_setr_epi32(
-                        i32::from(*cr),
-                        i32::from(*cr),
-                        i32::from(*cr.add(1)),
-                        i32::from(*cr.add(1)),
-                        i32::from(*cr.add(2)),
-                        i32::from(*cr.add(2)),
-                        i32::from(*cr.add(3)),
-                        i32::from(*cr.add(3)),
+                    _mm256_permutevar8x32_epi32(
+                        _mm256_cvtepu8_epi32(_mm_cvtsi32_si128(core::ptr::read_unaligned(
+                            cr.cast::<i32>(),
+                        ))),
+                        duplicate,
                     ),
                 )
             };
@@ -1407,31 +1458,32 @@ unsafe fn convert_rows_avx2(
             );
             let blue = _mm256_add_epi32(yv, _mm256_mullo_epi32(cbv, kcb_b));
 
-            let mut reds = [0i32; 8];
-            let mut greens = [0i32; 8];
-            let mut blues = [0i32; 8];
+            let alphas = match alpha {
+                Some(plane) if WITH_ALPHA => _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    plane
+                        .data
+                        .as_ptr()
+                        .add(alpha_row + column)
+                        .cast::<__m128i>(),
+                )),
+                _ => opaque,
+            };
 
-            _mm256_storeu_si256(
-                reds.as_mut_ptr().cast::<__m256i>(),
+            // R in the low byte, then G, B and A: one word per pixel, and the eight
+            // words are stored as one vector rather than unpacked byte by byte.
+            let rg = _mm256_or_si256(
                 clamp_avx2(red, mid, zero, top),
+                _mm256_slli_epi32(clamp_avx2(green, mid, zero, top), 8),
             );
-            _mm256_storeu_si256(
-                greens.as_mut_ptr().cast::<__m256i>(),
-                clamp_avx2(green, mid, zero, top),
-            );
-            _mm256_storeu_si256(
-                blues.as_mut_ptr().cast::<__m256i>(),
-                clamp_avx2(blue, mid, zero, top),
+            let ba = _mm256_or_si256(
+                _mm256_slli_epi32(clamp_avx2(blue, mid, zero, top), 16),
+                _mm256_slli_epi32(alphas, 24),
             );
 
-            for index in 0..8 {
-                let at = (base + column + index) * 4;
-
-                out[at] = reds[index] as u8;
-                out[at + 1] = greens[index] as u8;
-                out[at + 2] = blues[index] as u8;
-                out[at + 3] = 0xFF;
-            }
+            _mm256_storeu_si256(
+                pixels.as_mut_ptr().add(base + column).cast::<__m256i>(),
+                _mm256_or_si256(rg, ba),
+            );
 
             column += 8;
         }
@@ -1446,12 +1498,17 @@ unsafe fn convert_rows_avx2(
 
             let yv = (luma - i64::from(c.yo)) * c.ky;
 
-            let at = (base + column) * 4;
+            let alpha_byte = match alpha {
+                Some(plane) if WITH_ALPHA => plane.data[alpha_row + column],
+                _ => 0xFF,
+            };
 
-            out[at] = clamp_channel(yv + c.kcr_r * cr);
-            out[at + 1] = clamp_channel(yv + c.kcb_g * cb + c.kcr_g * cr);
-            out[at + 2] = clamp_channel(yv + c.kcb_b * cb);
-            out[at + 3] = 0xFF;
+            pixels[base + column] = [
+                clamp_channel(yv + c.kcr_r * cr),
+                clamp_channel(yv + c.kcb_g * cb + c.kcr_g * cr),
+                clamp_channel(yv + c.kcb_b * cb),
+                alpha_byte,
+            ];
         }
     }
 
@@ -1750,6 +1807,227 @@ mod planar_tests {
                     assert_eq!(
                         scalar, vector,
                         "{width}x{height} step {step_x}x{step_y}, {matrix:?} {range:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A picture with an alpha plane must go through the vector kernel and come out
+    /// byte for byte what the scalar loop writes.
+    ///
+    /// The case that matters is an odd width: every row then ends in a partial vector,
+    /// so the scalar loop inside the kernel and the vector blocks write neighbouring
+    /// pixels of the same row. 79 × 41 is 3 239 pixels of that shape, and the alpha
+    /// samples are a pattern rather than a constant, so a fourth byte that is copied
+    /// through by accident cannot pass by being `0xFF` everywhere.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_alpha_vector_path_matches_the_scalar_path() {
+        use crate::simd::SimdCaps;
+
+        if !SimdCaps::detect().avx2 {
+            return;
+        }
+
+        let mut seed = 0x9E37_79B9u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+
+            (seed >> 16) as u8
+        };
+
+        // Odd width and odd height first — 3 239 pixels with a partial vector on every
+        // row — then the cases around one vector, then a whole 1080-row width.
+        let cases = [
+            (79usize, 41usize, 2usize, 2usize),
+            (79, 41, 1, 1),
+            (13, 7, 2, 2),
+            (9, 5, 2, 1),
+            (8, 3, 2, 2),
+            (1920, 9, 2, 2),
+        ];
+
+        for (width, height, step_x, step_y) in cases {
+            let chroma_width = width.div_ceil(step_x);
+            let chroma_height = height.div_ceil(step_y);
+
+            let luma: Vec<u8> = (0..width * height).map(|_| sample()).collect();
+            let cb: Vec<u8> = (0..chroma_width * chroma_height)
+                .map(|_| sample())
+                .collect();
+            let cr: Vec<u8> = (0..chroma_width * chroma_height)
+                .map(|_| sample())
+                .collect();
+            let alpha: Vec<u8> = (0..width * height).map(|_| sample()).collect();
+
+            let picture = PlanarPicture {
+                luma: PlaneView {
+                    data: &luma,
+                    width: width as u32,
+                    height: height as u32,
+                    stride: width,
+                },
+                cb: PlaneView {
+                    data: &cb,
+                    width: chroma_width as u32,
+                    height: chroma_height as u32,
+                    stride: chroma_width,
+                },
+                cr: PlaneView {
+                    data: &cr,
+                    width: chroma_width as u32,
+                    height: chroma_height as u32,
+                    stride: chroma_width,
+                },
+                alpha: Some(PlaneView {
+                    data: &alpha,
+                    width: width as u32,
+                    height: height as u32,
+                    stride: width,
+                }),
+            };
+
+            // The comparison is only worth something when the vector path is the one
+            // under test rather than the scalar loop run twice.
+            let geometry = Geometry {
+                width,
+                height,
+                chroma_width,
+                chroma_height,
+                step_x,
+                step_y,
+            };
+
+            assert!(
+                vector_kernel_handles(&picture, &geometry),
+                "{width}x{height} step {step_x}x{step_y} with alpha must take the vector path"
+            );
+
+            for matrix in [ColorMatrix::BT709, ColorMatrix::BT601] {
+                for range in [ColorRange::Limited, ColorRange::Full] {
+                    let mut scalar = vec![0u8; width * height * 4];
+                    let mut vector = vec![0u8; width * height * 4];
+
+                    convert_with(&picture, &mut scalar, matrix, range, false).expect("scalar");
+                    convert_with(&picture, &mut vector, matrix, range, true).expect("vector");
+
+                    assert_eq!(
+                        scalar, vector,
+                        "{width}x{height} step {step_x}x{step_y} with alpha, {matrix:?} {range:?}"
+                    );
+
+                    // Alpha is copied, never computed: every fourth byte must be the
+                    // sample the alpha plane carries at that pixel.
+                    for (index, pixel) in vector.as_chunks::<4>().0.iter().enumerate() {
+                        assert_eq!(pixel[3], alpha[index], "{width}x{height} alpha at {index}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The five protocol layouts, at the geometry the decoder gives them.
+    ///
+    /// `SHQ0` is 4:2:0, `SHQ2` and `SHQ7` are 4:2:2, `SHQ4` and `SHQ9` are 4:4:4,
+    /// and the last two carry an alpha plane. Every one of them has a chroma step the
+    /// kernel covers, so every one must take the vector path and write the scalar
+    /// loop's bytes — odd widths included, because a row then ends in a partial
+    /// vector.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn every_protocol_layout_takes_the_vector_path() {
+        use crate::simd::SimdCaps;
+
+        if !SimdCaps::detect().avx2 {
+            return;
+        }
+
+        let mut seed = 0x2545_F491u32;
+        let mut sample = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+
+            (seed >> 16) as u8
+        };
+
+        // (layout, width, height, chroma step x, step y, alpha)
+        let layouts = [
+            ("SHQ0", 1919usize, 1079usize, 2usize, 2usize, false),
+            ("SHQ2", 1920, 1080, 2, 1, false),
+            ("SHQ4", 1921, 1081, 1, 1, false),
+            ("SHQ7", 1920, 1080, 2, 1, true),
+            ("SHQ9", 1921, 1081, 1, 1, true),
+        ];
+
+        for (layout, width, height, step_x, step_y, alpha) in layouts {
+            let chroma_width = width.div_ceil(step_x);
+            let chroma_height = height.div_ceil(step_y);
+
+            let luma: Vec<u8> = (0..width * height).map(|_| sample()).collect();
+            let cb: Vec<u8> = (0..chroma_width * chroma_height)
+                .map(|_| sample())
+                .collect();
+            let cr: Vec<u8> = (0..chroma_width * chroma_height)
+                .map(|_| sample())
+                .collect();
+            let alpha_plane: Vec<u8> = if alpha {
+                (0..width * height).map(|_| sample()).collect()
+            } else {
+                Vec::new()
+            };
+
+            let picture = PlanarPicture {
+                luma: PlaneView {
+                    data: &luma,
+                    width: width as u32,
+                    height: height as u32,
+                    stride: width,
+                },
+                cb: PlaneView {
+                    data: &cb,
+                    width: chroma_width as u32,
+                    height: chroma_height as u32,
+                    stride: chroma_width,
+                },
+                cr: PlaneView {
+                    data: &cr,
+                    width: chroma_width as u32,
+                    height: chroma_height as u32,
+                    stride: chroma_width,
+                },
+                alpha: alpha.then(|| PlaneView {
+                    data: &alpha_plane,
+                    width: width as u32,
+                    height: height as u32,
+                    stride: width,
+                }),
+            };
+
+            let geometry = Geometry {
+                width,
+                height,
+                chroma_width,
+                chroma_height,
+                step_x,
+                step_y,
+            };
+
+            assert!(
+                vector_kernel_handles(&picture, &geometry),
+                "{layout} at {width}x{height} must take the vector path"
+            );
+
+            for matrix in [ColorMatrix::BT709, ColorMatrix::BT601] {
+                for range in [ColorRange::Limited, ColorRange::Full] {
+                    let mut scalar = vec![0u8; width * height * 4];
+                    let mut vector = vec![0u8; width * height * 4];
+
+                    convert_with(&picture, &mut scalar, matrix, range, false).expect("scalar");
+                    convert_with(&picture, &mut vector, matrix, range, true).expect("vector");
+
+                    assert_eq!(
+                        scalar, vector,
+                        "{layout} at {width}x{height}, {matrix:?} {range:?}"
                     );
                 }
             }

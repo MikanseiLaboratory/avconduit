@@ -12,7 +12,7 @@
 
 use avconduit_core::ConduitError;
 
-use super::{read_f32, read_i64, read_u32};
+use super::{read_i64, read_u32};
 
 /// Length of the fixed part of the audio extension header (§3.2).
 pub const FIXED_LEN: usize = 32;
@@ -255,15 +255,53 @@ pub fn encode_lossless(
         .filter(|channel| bitmap[channel / BITMAP_BITS] & (1u32 << (channel % BITMAP_BITS)) != 0)
         .collect();
 
-    let mut out = Vec::with_capacity(4 * words + 4 * present.len() * samples);
+    // The payload is exactly `bitmap + present × samples` bytes, so it is allocated
+    // once and written through fixed-size slots instead of extended sample by sample.
+    let bitmap_bytes = 4 * words;
+    let mut out = vec![0u8; bitmap_bytes + 4 * present.len() * samples];
 
-    for word in &bitmap {
-        out.extend_from_slice(&word.to_le_bytes());
+    for (slot, word) in out[..bitmap_bytes]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&bitmap)
+    {
+        *slot = word.to_le_bytes();
     }
 
-    for channel in &present {
-        for frame in 0..samples {
-            out.extend_from_slice(&interleaved[frame * channels + channel].to_le_bytes());
+    let body = &mut out[bitmap_bytes..];
+
+    if channels == 2 && present.len() == channels {
+        // The common block: two present channels, so the interleaved input is two
+        // stride-2 streams and the output is those two streams one after the other.
+        // Reading whole frames and writing four-byte slots is the de-interleave.
+        let (left, right) = body.split_at_mut(4 * samples);
+
+        for ((left, right), frame) in left
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(right.as_chunks_mut::<4>().0.iter_mut())
+            .zip(interleaved.as_chunks::<2>().0.iter())
+        {
+            *left = frame[0].to_le_bytes();
+            *right = frame[1].to_le_bytes();
+        }
+    } else if !present.is_empty() {
+        // Channel after channel: the payload is channel-major, so the input is read
+        // with a stride and the output is written end to end.
+        let slots = body.as_chunks_mut::<4>().0;
+        let mut at = 0;
+
+        for &channel in &present {
+            for (slot, sample) in slots[at..at + samples]
+                .iter_mut()
+                .zip(interleaved.iter().skip(channel).step_by(channels))
+            {
+                *slot = sample.to_le_bytes();
+            }
+
+            at += samples;
         }
     }
 
@@ -330,12 +368,32 @@ pub fn decode_lossless(
     }
 
     let mut out = vec![0f32; channels * samples];
-    let mut at = bitmap_bytes;
 
-    for channel in &present {
-        for frame in 0..samples {
-            out[frame * channels + channel] = read_f32(payload, at);
-            at += 4;
+    // The payload's sample region is exactly `present × samples` four-byte words, so
+    // it is read as fixed-size slots rather than assembled byte by byte.
+    let body = payload[bitmap_bytes..].as_chunks::<4>().0;
+
+    if channels == 2 && present.len() == channels {
+        // The common block: two present channels, stored one after the other in the
+        // payload and interleaved in the output.
+        let (left, right) = body.split_at(samples);
+
+        for ((left, right), frame) in left
+            .iter()
+            .zip(right.iter())
+            .zip(out.as_chunks_mut::<2>().0.iter_mut())
+        {
+            frame[0] = f32::from_le_bytes(*left);
+            frame[1] = f32::from_le_bytes(*right);
+        }
+    } else {
+        let mut at = 0;
+
+        for channel in &present {
+            for frame in 0..samples {
+                out[frame * channels + channel] = f32::from_le_bytes(body[at]);
+                at += 1;
+            }
         }
     }
 

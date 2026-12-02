@@ -59,9 +59,23 @@ impl<'a> BitReader<'a> {
 
         let first_byte = self.position / 8;
         let bit_offset = (self.position % 8) as u32;
+        let mask = (1u32 << n) - 1;
 
-        // A 16-bit field starting at any bit offset spans at most three bytes.
-        let mut window = 0u32;
+        // A window of at most 16 bits starting at any bit offset spans at most three
+        // bytes, so while eight bytes remain one load holds it whole. This is the path
+        // every field of a block takes.
+        if let Some(eight) = self.bytes.get(first_byte..first_byte + 8) {
+            let mut word = [0u8; 8];
+
+            word.copy_from_slice(eight);
+
+            return ((u64::from_le_bytes(word) >> bit_offset) as u32) & mask;
+        }
+
+        // Near the end of the slice fewer than eight bytes remain, so the window is
+        // assembled from the bytes that are there and reads zeros past the end (§3.8).
+        let mut window = 0u64;
+
         for index in 0..3 {
             let byte = match self.bytes.get(first_byte + index) {
                 Some(&byte) => byte,
@@ -69,10 +83,10 @@ impl<'a> BitReader<'a> {
                 None => 0,
             };
 
-            window |= u32::from(byte) << (8 * index as u32);
+            window |= u64::from(byte) << (8 * index as u32);
         }
 
-        (window >> bit_offset) & ((1u32 << n) - 1)
+        ((window >> bit_offset) as u32) & mask
     }
 
     /// Consumes and returns the next `n` bits (§3.8).

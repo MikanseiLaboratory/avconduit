@@ -273,6 +273,7 @@ version = "0.1.0"
 dependencies = [
  "avconduit-core",
  "avconduit-net",
+ "criterion",
  "if-addrs",
  "log",
  "proptest",
