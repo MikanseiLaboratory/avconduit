@@ -148,16 +148,16 @@ cargo run -p avconduit --features tokio --example async_receive
 
 ### The bridge example
 
-`crates/avconduit/examples/ndi_bridge.rs` is a runnable tour of the path another
+`crates/avconduit/examples/bridge.rs` is a runnable tour of the path another
 project follows when it replaces its own capture SDK bindings with this library:
 discovery, receive (video, audio, peer information), a quality change on a session
 that stays open, tally, and a short synthetic send loop that connects a receiver of
 its own.
 
 ```sh
-cargo run -p avconduit --example ndi_bridge
-cargo run -p avconduit --example ndi_bridge -- --quality reduced
-cargo run -p avconduit --example ndi_bridge -- --quality full --source "STUDIO"
+cargo run -p avconduit --example bridge
+cargo run -p avconduit --example bridge -- --quality reduced
+cargo run -p avconduit --example bridge -- --quality full --source "STUDIO"
 ```
 
 Without `--source` it opens the first discovered source that carries video; without

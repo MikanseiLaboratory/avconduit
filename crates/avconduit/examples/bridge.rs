@@ -8,9 +8,9 @@
 //! Run it with:
 //!
 //! ```text
-//! cargo run -p avconduit --example ndi_bridge
-//! cargo run -p avconduit --example ndi_bridge -- --quality reduced
-//! cargo run -p avconduit --example ndi_bridge -- --quality full --source "STUDIO"
+//! cargo run -p avconduit --example bridge
+//! cargo run -p avconduit --example bridge -- --quality reduced
+//! cargo run -p avconduit --example bridge -- --quality full --source "STUDIO"
 //! ```
 //!
 //! Without `--source` the first discovered source that carries video is opened.
@@ -168,7 +168,7 @@ fn quality_label(quality: StreamQuality) -> &'static str {
 
 /// Prints how to run the example.
 fn print_usage() {
-    println!("Usage: cargo run -p avconduit --example ndi_bridge -- [options]");
+    println!("Usage: cargo run -p avconduit --example bridge -- [options]");
     println!();
     println!("  --quality full|reduced  ask the open session for that stream");
     println!("  --source <name>         open the first source whose name contains <name>");

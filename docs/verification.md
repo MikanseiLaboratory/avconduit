@@ -122,7 +122,7 @@ of the runtime features; CI runs the whole matrix.
 
 ### The bridge example
 
-`cargo run -p avconduit --example ndi_bridge` walks the path an external capture
+`cargo run -p avconduit --example bridge` walks the path an external capture
 application takes when it replaces its own SDK bindings with this library: it
 discovers sources, opens one, prints the peer's name and capabilities, receives
 video and audio, switches the open session to the reduced stream and back, sets
