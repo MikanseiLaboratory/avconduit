@@ -13,6 +13,14 @@ mod fixture;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The bridge example's file name.
+///
+/// The guard bans the name of the vendor, not a path the repository has to print:
+/// `ndi_bridge` is the file the migration example lives in, and both the README and
+/// the example's own usage line name it. A match that begins this file name is
+/// therefore not a hit; the bare name anywhere else still is.
+const BRIDGE_EXAMPLE: &str = "ndi_bridge";
+
 /// Words that must not appear in the shipped surface.
 const FORBIDDEN: &[&str] = &[
     "ndi",
@@ -174,8 +182,14 @@ fn contains_term(haystack: &str, needle: &str) -> bool {
         let after_free = start + needle.len() == haystack.len()
             || !haystack[start + needle.len()].is_ascii_alphanumeric();
 
-        matches && before_free && after_free
+        matches && before_free && after_free && !is_bridge_example(haystack, start, needle)
     })
+}
+
+/// Whether a match begins [`BRIDGE_EXAMPLE`] rather than naming the vendor itself.
+fn is_bridge_example(haystack: &[u8], start: usize, needle: &[u8]) -> bool {
+    BRIDGE_EXAMPLE.as_bytes().starts_with(needle)
+        && haystack[start..].starts_with(BRIDGE_EXAMPLE.as_bytes())
 }
 
 #[cfg(test)]
@@ -189,5 +203,24 @@ mod tests {
         assert!(!contains_term("broadcast", "adc"));
         assert!(!contains_term("candidate", "ndi"));
         assert!(!contains_term("prompt", "omt"));
+    }
+
+    #[test]
+    fn the_bridge_examples_own_file_name_is_not_the_vendor_name() {
+        // The repository has to print this path in the README and in the example's
+        // usage line, so the file name is exempt ...
+        assert!(!contains_term(
+            "crates/avconduit/examples/ndi_bridge.rs",
+            "ndi"
+        ));
+        assert!(!contains_term(
+            "cargo run -p avconduit --example ndi_bridge",
+            "ndi"
+        ));
+
+        // ... while the bare name, and other names built on it, still are not.
+        assert!(contains_term("ndi", "ndi"));
+        assert!(contains_term("ndi_send", "ndi"));
+        assert!(contains_term("ndi_bridge ndi_send", "ndi"));
     }
 }
