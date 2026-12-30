@@ -15,7 +15,7 @@ use avconduit_core::{
     ColorPrimaries, ColorRange, ColorTransfer, ConduitError, EncodedAudio, EncodedFrame, Event,
     Kinds, KvmButtons, KvmEvent, MediaSink, MediaSource, Metadata, PictureInfo, PixelFormat,
     PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, State,
-    StreamQuality, VideoFrame, planes_to_rgba8,
+    StreamQuality, TallyState, VideoFrame, planes_to_rgba8,
 };
 
 use super::encoder::{PictureEncoder, ShqEncoder};
@@ -1341,6 +1341,53 @@ fn tally_is_the_or_across_receivers_and_echoed_to_all() {
     assert_eq!(wait_for_tally(&first, (false, false)), (false, false));
     assert_eq!(wait_for_tally(&second, (false, false)), (false, false));
     assert_eq!(wait_for_tally(&third, (false, false)), (false, false));
+}
+
+/// Program and preview are combined independently, and the source reports the
+/// same combination through `Sender::tally_state` (`control.md` §3.7).
+#[test]
+fn program_and_preview_are_combined_independently_and_reported() {
+    let (sender, target) = source();
+    let first = Receiver::connect(&target).expect("connect the first receiver");
+    let second = Receiver::connect(&target).expect("connect the second receiver");
+
+    wait_for_sessions(&sender, 2);
+
+    assert_eq!(sender.tally_state(), TallyState::OFF);
+
+    // Preview alone: program stays off, and every receiver hears the echo.
+    first
+        .set_tally_state(false, true)
+        .expect("set the preview tally");
+    assert_eq!(wait_for_tally(&first, (false, true)), (false, true));
+    assert_eq!(wait_for_tally(&second, (false, true)), (false, true));
+    assert_eq!(sender.tally_state(), TallyState::new(false, true));
+
+    // The second receiver joins program while the first keeps preview: the two
+    // flags are ORed separately.
+    second
+        .set_tally_state(true, false)
+        .expect("set the program tally");
+    assert_eq!(wait_for_tally(&first, (true, true)), (true, true));
+    assert_eq!(wait_for_tally(&second, (true, true)), (true, true));
+    assert_eq!(sender.tally_state(), TallyState::new(true, true));
+
+    // The legacy call is still program on and preview off, so it clears the
+    // first receiver's preview.
+    first.set_tally(true).expect("set the program tally");
+    assert_eq!(wait_for_tally(&first, (true, false)), (true, false));
+    assert_eq!(wait_for_tally(&second, (true, false)), (true, false));
+    assert_eq!(sender.tally_state(), TallyState::new(true, false));
+
+    // Clearing both flags on the first receiver leaves the second's program on,
+    // and clearing the last program tally turns the combination off again.
+    first
+        .set_tally_state(false, false)
+        .expect("clear both tallies");
+    second.set_tally(false).expect("clear the program tally");
+    assert_eq!(wait_for_tally(&first, (false, false)), (false, false));
+    assert_eq!(wait_for_tally(&second, (false, false)), (false, false));
+    assert_eq!(sender.tally_state(), TallyState::OFF);
 }
 /// Sends a metadata document and reads it back on the other side.
 ///

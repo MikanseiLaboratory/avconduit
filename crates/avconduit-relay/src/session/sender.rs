@@ -59,7 +59,8 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, Event, KvmEvent,
-    MediaSink, Metadata, RoutingTarget, Statistics, StreamQuality, StreamStats, VideoFrame,
+    MediaSink, Metadata, RoutingTarget, Statistics, StreamQuality, StreamStats, TallyState,
+    VideoFrame,
 };
 use avconduit_net::Queue;
 
@@ -249,6 +250,12 @@ impl Tally {
     /// off again.
     fn any(self) -> bool {
         self.on_program || self.on_preview
+    }
+}
+
+impl From<Tally> for TallyState {
+    fn from(tally: Tally) -> Self {
+        Self::new(tally.on_program, tally.on_preview)
     }
 }
 
@@ -490,6 +497,16 @@ impl Sender {
     /// left.
     pub fn stream_quality(&self) -> StreamQuality {
         self.shared.stream_quality()
+    }
+
+    /// The combined tally of every connected receiver (`control.md` §3.7).
+    ///
+    /// Each flag is the logical OR of that flag across the source's sessions: the
+    /// same combination the source echoes back to its receivers. A receiver that
+    /// leaves stops contributing, and [`TallyState::OFF`] is reported while no
+    /// receiver has set a tally.
+    pub fn tally_state(&self) -> TallyState {
+        self.shared.combined_tally().into()
     }
 
     /// How many keyframe requests the source has accepted.
@@ -1131,6 +1148,10 @@ impl MediaSink for Sender {
 
     fn stream_quality(&self) -> StreamQuality {
         self.shared.stream_quality()
+    }
+
+    fn tally_state(&self) -> TallyState {
+        Sender::tally_state(self)
     }
 
     fn recv_event(&self, timeout: Duration) -> Option<Event> {

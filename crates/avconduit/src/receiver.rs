@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use avconduit_core::Notifier;
 use avconduit_core::{
     AudioFrame, ConduitError, Event, KvmEvent, MediaSource, PeerInfo, PictureInfo, PixelFormat,
-    ReceiverConfig, SourceId, Statistics, StreamQuality, Transport, VideoFrame,
+    ReceiverConfig, SourceId, Statistics, StreamQuality, TallyState, Transport, VideoFrame,
 };
 
 /// How many events may be held back while the caller asks for a specific kind.
@@ -88,13 +88,45 @@ impl Receiver {
         self.source.statistics()
     }
 
-    /// Signals tally to the source.
+    /// Signals the program tally to the source, with preview off.
+    ///
+    /// This is the one-flag form kept for callers that only drive program: it is
+    /// equivalent to [`Receiver::set_tally_state`]`(on, false)`, so it also clears
+    /// the preview tally. Use [`Receiver::set_tally_state`] to set the two flags
+    /// independently.
     ///
     /// # Errors
     ///
     /// Returns [`ConduitError::Unsupported`] when the transport has no tally.
     pub fn set_tally(&self, on: bool) -> Result<(), ConduitError> {
         self.source.set_tally(on)
+    }
+
+    /// Signals the program and preview tallies to the source independently.
+    ///
+    /// The two flags travel in one tally document (`control.md` §3.7), so setting
+    /// one does not require clearing the other. The source combines the tally of
+    /// every connected receiver with a logical OR per flag and echoes the result
+    /// back; read it through [`Receiver::peer_info`] or [`Receiver::tally_state`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when the transport cannot carry the
+    /// requested tally, [`ConduitError::Disconnected`] when the session is gone,
+    /// and the transport's own error when the message cannot be written.
+    pub fn set_tally_state(&self, program: bool, preview: bool) -> Result<(), ConduitError> {
+        self.source.set_tally_state(program, preview)
+    }
+
+    /// The tally state the source last echoed to this receiver.
+    ///
+    /// This is the source's combined tally across every connected receiver, not
+    /// only this receiver's own request. [`TallyState::OFF`] until an echo arrives
+    /// and for a transport that reports no peer information.
+    pub fn tally_state(&self) -> TallyState {
+        self.peer_info().map_or(TallyState::OFF, |info| {
+            TallyState::new(info.on_program, info.on_preview)
+        })
     }
 
     /// Asks the running source for the full or the reduced stream, mid-session.

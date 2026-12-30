@@ -34,6 +34,7 @@ mod quality;
 mod simd;
 mod source;
 mod stats;
+mod tally;
 
 pub use backend::{
     BackendFactory, BackendSource, MediaSink, MediaSource, Notifier, SourceBrowser, SourceEvent,
@@ -59,3 +60,4 @@ pub use quality::StreamQuality;
 pub use simd::{SimdCaps, simd_capabilities};
 pub use source::{Capabilities, PeerInfo, SourceId, SourceInfo};
 pub use stats::{Statistics, StreamStats};
+pub use tally::TallyState;
