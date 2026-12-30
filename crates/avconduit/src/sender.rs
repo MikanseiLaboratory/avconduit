@@ -7,7 +7,7 @@ use std::time::Duration;
 use avconduit_core::Notifier;
 use avconduit_core::{
     AudioFrame, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds, MediaSink, Metadata,
-    SenderConfig, Statistics, StreamQuality, Transport, VideoFrame,
+    SenderConfig, Statistics, StreamQuality, TallyState, Transport, VideoFrame,
 };
 
 /// Publishes one named source.
@@ -213,6 +213,17 @@ impl Sender {
     /// [`StreamQuality::Full`].
     pub fn stream_quality(&self) -> StreamQuality {
         self.sink.stream_quality()
+    }
+
+    /// The combined tally of every receiver connected to this source.
+    ///
+    /// Each flag is the logical OR of that flag across the connected receivers,
+    /// which is the same combination the source echoes back to them
+    /// (`control.md` §3.7). A receiver that leaves stops contributing, and
+    /// [`TallyState::OFF`] is reported while no receiver has set a tally or when
+    /// the transport carries no tally.
+    pub fn tally_state(&self) -> TallyState {
+        self.sink.tally_state()
     }
 
     /// The local port a receiver can connect to, when the transport listens.

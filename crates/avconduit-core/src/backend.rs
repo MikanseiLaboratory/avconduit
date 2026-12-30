@@ -21,6 +21,7 @@ use crate::metadata::Metadata;
 use crate::quality::StreamQuality;
 use crate::source::{Capabilities, PeerInfo, SourceId};
 use crate::stats::Statistics;
+use crate::tally::TallyState;
 
 /// Which transport a source or sink belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -238,6 +239,16 @@ pub trait MediaSink: Send + Sync {
         StreamQuality::Full
     }
 
+    /// The combined tally of every receiver connected to this sink.
+    ///
+    /// A transport that aggregates receiver tallies reports the logical OR of each
+    /// flag across its sessions here, which is the same combination it echoes back
+    /// to those receivers. The default is [`TallyState::OFF`], for a transport
+    /// that carries no tally.
+    fn tally_state(&self) -> TallyState {
+        TallyState::OFF
+    }
+
     /// Whether this transport calls back through a [`Notifier`] once a full send
     /// queue has room again.
     fn supports_notifier(&self) -> bool {
@@ -347,6 +358,25 @@ pub trait MediaSource: Send + Sync {
 
     /// Signals tally to the source.
     fn set_tally(&self, on: bool) -> Result<(), ConduitError>;
+
+    /// Signals the program and preview tallies to the source independently.
+    ///
+    /// The default maps a request without preview onto [`MediaSource::set_tally`]
+    /// and reports [`ConduitError::Unsupported`] when preview is requested, for a
+    /// transport that only carries the program flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when the transport cannot carry the
+    /// requested tally, and the transport's own error when the message cannot be
+    /// written.
+    fn set_tally_state(&self, program: bool, preview: bool) -> Result<(), ConduitError> {
+        if preview {
+            return Err(ConduitError::Unsupported("preview tally"));
+        }
+
+        self.set_tally(program)
+    }
 
     /// The counters for this source.
     fn statistics(&self) -> Statistics;

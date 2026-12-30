@@ -7,7 +7,7 @@ use avconduit::{
     AudioFrame, BitDepth, ColorDescription, ColorMatrixKind, ConduitError, Discovery,
     DiscoveryConfig, Event, Kinds, KvmButtons, KvmEvent, PictureInfo, PixelFormat, Receiver,
     ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, Sender, SenderConfig,
-    StreamQuality, Transport, VideoFrame, available_transports,
+    StreamQuality, TallyState, Transport, VideoFrame, available_transports,
 };
 
 #[test]
@@ -270,6 +270,87 @@ fn loopback_source() -> (Sender, Receiver) {
     .expect("connect the receiver");
 
     (sender, receiver)
+}
+
+/// Waits until `receiver` has read the tally echo `expected` through both
+/// `PeerInfo` and `Receiver::tally_state`.
+#[cfg(feature = "relay")]
+fn wait_for_peer_tally(receiver: &Receiver, expected: TallyState) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        let info = receiver.peer_info();
+
+        if let Some(info) = &info
+            && info.on_program == expected.program
+            && info.on_preview == expected.preview
+        {
+            assert_eq!(receiver.tally_state(), expected);
+
+            return;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the receiver never saw the tally echo {expected:?}: {info:?}"
+        );
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The facade exposes program and preview independently, reports the combined
+/// tally at the source, and updates the `PeerInfo` each receiver reads from the
+/// echo (`control.md` §3.7).
+#[cfg(feature = "relay")]
+#[test]
+fn the_facade_exposes_program_and_preview_tally_independently() {
+    let (sender, first) = loopback_source();
+    let port = sender.port().expect("the source listens");
+    let second = Receiver::open_at(
+        &format!("127.0.0.1:{port}"),
+        ReceiverConfig {
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the second receiver");
+
+    assert_eq!(sender.tally_state(), TallyState::OFF);
+    assert_eq!(first.tally_state(), TallyState::OFF);
+    assert_eq!(second.tally_state(), TallyState::OFF);
+
+    // Preview alone reaches both receivers as preview, with program off.
+    first
+        .set_tally_state(false, true)
+        .expect("set the preview tally");
+    wait_for_peer_tally(&first, TallyState::new(false, true));
+    wait_for_peer_tally(&second, TallyState::new(false, true));
+    assert_eq!(sender.tally_state(), TallyState::new(false, true));
+
+    // Program from the second receiver joins the first receiver's preview.
+    second
+        .set_tally_state(true, false)
+        .expect("set the program tally");
+    wait_for_peer_tally(&first, TallyState::new(true, true));
+    wait_for_peer_tally(&second, TallyState::new(true, true));
+    assert_eq!(sender.tally_state(), TallyState::new(true, true));
+
+    // The existing one-flag call still means program on and preview off.
+    first.set_tally(true).expect("set the program tally");
+    wait_for_peer_tally(&first, TallyState::new(true, false));
+    wait_for_peer_tally(&second, TallyState::new(true, false));
+    assert_eq!(sender.tally_state(), TallyState::new(true, false));
+
+    // Clearing both flags on one receiver leaves the other's program tally on;
+    // the legacy clear on the last receiver turns the combination off.
+    first
+        .set_tally_state(false, false)
+        .expect("clear both tallies");
+    second.set_tally(false).expect("clear the program tally");
+    wait_for_peer_tally(&first, TallyState::OFF);
+    wait_for_peer_tally(&second, TallyState::OFF);
+    assert_eq!(sender.tally_state(), TallyState::OFF);
 }
 
 /// A mid-grey RGBA picture.

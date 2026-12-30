@@ -275,7 +275,7 @@ fn decode_block_scaled_with(
             let scale = scales[channel];
             let usable = scale.is_finite() && scale > 0.0;
 
-            (channel, usable.then(|| scale / 32_767.0))
+            (channel, usable.then_some(scale / 32_767.0))
         })
         .collect();
 

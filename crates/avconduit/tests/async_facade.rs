@@ -182,3 +182,82 @@ async fn a_sender_waits_out_backpressure() {
 
     assert_eq!(*sink.sent.lock().expect("sent"), 1);
 }
+
+/// Waits until the async source reports `expected` and the async receiver has
+/// read the same tally echo through both `PeerInfo` and `AsyncReceiver::tally_state`.
+#[cfg(feature = "relay")]
+async fn wait_for_async_tally(
+    sender: &AsyncSender,
+    receiver: &AsyncReceiver,
+    expected: avconduit::TallyState,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    loop {
+        let peer = receiver.peer_info();
+
+        if sender.tally_state() == expected
+            && peer.as_ref().is_some_and(|info| {
+                info.on_program == expected.program && info.on_preview == expected.preview
+            })
+        {
+            assert_eq!(receiver.tally_state(), expected);
+
+            return;
+        }
+
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the async facade never saw the tally {expected:?}: source {:?}, peer {peer:?}",
+            sender.tally_state()
+        );
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The async wrappers expose the same independent program and preview tally as
+/// the blocking facade (`control.md` §3.7).
+#[cfg(feature = "relay")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_async_facade_sets_and_reads_program_and_preview_tally() {
+    use avconduit::{ReceiverConfig, ReconnectPolicy, SenderConfig, TallyState};
+
+    let sender = AsyncSender::create(
+        "Async Tally Source",
+        Kinds::video(),
+        SenderConfig::default(),
+    )
+    .await
+    .expect("create the async source");
+    let port = sender.sender().port().expect("the source listens");
+    let receiver = AsyncReceiver::open(
+        SourceId::address(Transport::Relay, format!("127.0.0.1:{port}")),
+        ReceiverConfig {
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .await
+    .expect("connect the async receiver");
+
+    assert_eq!(sender.tally_state(), TallyState::OFF);
+    assert_eq!(receiver.tally_state(), TallyState::OFF);
+
+    receiver
+        .set_tally_state(false, true)
+        .expect("set the preview tally");
+    wait_for_async_tally(&sender, &receiver, TallyState::new(false, true)).await;
+
+    receiver
+        .set_tally_state(true, true)
+        .expect("set both tallies");
+    wait_for_async_tally(&sender, &receiver, TallyState::new(true, true)).await;
+
+    // The existing one-flag call still means program on and preview off.
+    receiver.set_tally(true).expect("set the program tally");
+    wait_for_async_tally(&sender, &receiver, TallyState::new(true, false)).await;
+
+    receiver.set_tally(false).expect("clear the program tally");
+    wait_for_async_tally(&sender, &receiver, TallyState::OFF).await;
+}

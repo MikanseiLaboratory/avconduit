@@ -291,6 +291,46 @@ fn normalise_group(name: &str) -> String {
     name.trim().to_ascii_lowercase()
 }
 
+/// What the source told us about itself on the connection.
+///
+/// A receiver learns this from the text frames the source sends while opening the
+/// session: its name, what it says it can do, where its remote-input endpoint is, and
+/// whether it considers us on program or preview. Empty capabilities mean the source
+/// advertised none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerInfo {
+    /// The name the source reported, if it reported one.
+    pub name: Option<String>,
+
+    /// The capabilities the source advertised, as attribute name and value.
+    pub capabilities: Vec<(String, String)>,
+
+    /// The address the source named for its own remote-input endpoint
+    /// (`docs/protocol/kvm.md` §1.2), if it named one.
+    ///
+    /// `None` means the source sent no remote-input element, or an element with no
+    /// address; it is never an empty string standing in for "unknown". The address is
+    /// reported rather than dialled: the library sends its input events on the control
+    /// connection, and the caller serves this endpoint itself if it wants one.
+    pub remote_input: Option<String>,
+
+    /// Whether the source considers this receiver on program.
+    pub on_program: bool,
+
+    /// Whether the source considers this receiver on preview.
+    pub on_preview: bool,
+}
+
+impl PeerInfo {
+    /// One advertised capability, if the source sent it.
+    pub fn capability(&self, name: &str) -> Option<&str> {
+        self.capabilities
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,44 +435,5 @@ mod tests {
         assert_eq!(source.attribute("routing"), Some(""));
         assert_eq!(source.attribute("Routing"), None);
         assert_eq!(source.attribute("vendor_ext"), Some("resume/1 stats/1"));
-    }
-}
-/// What the source told us about itself on the connection.
-///
-/// A receiver learns this from the text frames the source sends while opening the
-/// session: its name, what it says it can do, where its remote-input endpoint is, and
-/// whether it considers us on program or preview. Empty capabilities mean the source
-/// advertised none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PeerInfo {
-    /// The name the source reported, if it reported one.
-    pub name: Option<String>,
-
-    /// The capabilities the source advertised, as attribute name and value.
-    pub capabilities: Vec<(String, String)>,
-
-    /// The address the source named for its own remote-input endpoint
-    /// (`docs/protocol/kvm.md` §1.2), if it named one.
-    ///
-    /// `None` means the source sent no remote-input element, or an element with no
-    /// address; it is never an empty string standing in for "unknown". The address is
-    /// reported rather than dialled: the library sends its input events on the control
-    /// connection, and the caller serves this endpoint itself if it wants one.
-    pub remote_input: Option<String>,
-
-    /// Whether the source considers this receiver on program.
-    pub on_program: bool,
-
-    /// Whether the source considers this receiver on preview.
-    pub on_preview: bool,
-}
-
-impl PeerInfo {
-    /// One advertised capability, if the source sent it.
-    pub fn capability(&self, name: &str) -> Option<&str> {
-        self.capabilities
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
     }
 }

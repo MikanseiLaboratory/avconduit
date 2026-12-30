@@ -26,7 +26,7 @@ use std::time::Duration;
 use avconduit_core::{
     AudioFrame, BackendFactory, ConduitError, EncodedAudio, EncodedFrame, Event, Kinds, MediaSink,
     MediaSource, Metadata, ReceiverConfig, SenderConfig, SourceBrowser, SourceId, Statistics,
-    StreamQuality, Transport, VideoFrame,
+    StreamQuality, TallyState, Transport, VideoFrame,
 };
 
 /// The local-network video transport.
@@ -167,6 +167,10 @@ impl MediaSink for Announced {
 
     fn stream_quality(&self) -> StreamQuality {
         self.sender.stream_quality()
+    }
+
+    fn tally_state(&self) -> TallyState {
+        self.sender.tally_state()
     }
 
     fn recv_event(&self, timeout: Duration) -> Option<Event> {

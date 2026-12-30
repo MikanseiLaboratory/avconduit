@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 use async_channel::Receiver as EventStream;
 use avconduit_core::{
     AudioFrame, ConduitError, DiscoveryConfig, Event, Kinds, MediaSink, MediaSource, Metadata,
-    Notifier, ReceiverConfig, SenderConfig, SourceId, SourceInfo, Statistics, StreamQuality,
-    Transport, VideoFrame,
+    Notifier, PeerInfo, ReceiverConfig, SenderConfig, SourceId, SourceInfo, Statistics,
+    StreamQuality, TallyState, Transport, VideoFrame,
 };
 use futures_timer::Delay;
 
@@ -347,6 +347,17 @@ impl AsyncSender {
         self.inner.stream_quality()
     }
 
+    /// The combined tally of every receiver connected to this source.
+    ///
+    /// Each flag is the logical OR of that flag across the connected receivers,
+    /// which is the same combination the source echoes back to them
+    /// (`control.md` §3.7). A receiver that leaves stops contributing, and
+    /// [`TallyState::OFF`] is reported while no receiver has set a tally or when
+    /// the transport carries no tally.
+    pub fn tally_state(&self) -> TallyState {
+        self.inner.tally_state()
+    }
+
     /// Ends the session now rather than when the value is dropped.
     pub fn close(&self) {
         self.inner.close();
@@ -483,13 +494,53 @@ impl AsyncReceiver {
         self.inner.statistics()
     }
 
-    /// Signals tally to the source.
+    /// What the source has told us about itself: its name, what it can do, and the
+    /// tally echo it last sent.
+    ///
+    /// Available once the source's opening messages have arrived; `None` before that
+    /// and for a transport that does not report it.
+    pub fn peer_info(&self) -> Option<PeerInfo> {
+        self.inner.peer_info()
+    }
+
+    /// Signals the program tally to the source, with preview off.
+    ///
+    /// This is the one-flag form kept for callers that only drive program: it is
+    /// equivalent to [`AsyncReceiver::set_tally_state`]`(on, false)`, so it also
+    /// clears the preview tally. Use [`AsyncReceiver::set_tally_state`] to set the
+    /// two flags independently.
     ///
     /// # Errors
     ///
     /// Returns [`ConduitError::Unsupported`] when the transport has no tally.
     pub fn set_tally(&self, on: bool) -> Result<(), ConduitError> {
         self.inner.set_tally(on)
+    }
+
+    /// Signals the program and preview tallies to the source independently.
+    ///
+    /// The two flags travel in one tally document (`control.md` §3.7), so setting
+    /// one does not require clearing the other. The source combines the tally of
+    /// every connected receiver with a logical OR per flag and echoes the result
+    /// back; read it through [`AsyncReceiver::peer_info`] or
+    /// [`AsyncReceiver::tally_state`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConduitError::Unsupported`] when the transport cannot carry the
+    /// requested tally, [`ConduitError::Disconnected`] when the session is gone,
+    /// and the transport's own error when the message cannot be written.
+    pub fn set_tally_state(&self, program: bool, preview: bool) -> Result<(), ConduitError> {
+        self.inner.set_tally_state(program, preview)
+    }
+
+    /// The tally state the source last echoed to this receiver.
+    ///
+    /// This is the source's combined tally across every connected receiver, not
+    /// only this receiver's own request. [`TallyState::OFF`] until an echo arrives
+    /// and for a transport that reports no peer information.
+    pub fn tally_state(&self) -> TallyState {
+        self.inner.tally_state()
     }
 
     /// Asks the running source for the full or the reduced stream, mid-session.

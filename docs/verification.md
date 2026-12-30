@@ -73,6 +73,9 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | The per-address limit is enforced | `session::tests::the_seventeenth_receiver_from_one_address_is_closed` |
 | One receiver leaving does not stop the others | `session::tests::a_source_keeps_serving_after_one_receiver_leaves` |
 | Tally is combined and echoed to every receiver | `session::tests::tally_is_the_or_across_receivers_and_echoed_to_all` |
+| Program and preview are combined independently, and the source reports the combination through `Sender::tally_state` | `session::tests::program_and_preview_are_combined_independently_and_reported` |
+| The facade sets program and preview independently, reports the combined tally at the source, and updates the `PeerInfo` tally echo | `tests/facade.rs::the_facade_exposes_program_and_preview_tally_independently` |
+| The async wrappers expose the same independent program and preview tally | `tests/async_facade.rs::the_async_facade_sets_and_reads_program_and_preview_tally` |
 | A receiver rejoins a source that comes back | `session::tests::a_receiver_reconnects_when_the_source_returns` |
 | A receiver switches to the reduced stream mid-session and back | `session::tests::a_receiver_asks_for_the_reduced_stream_and_gets_it` |
 | The reduced stream is half the caller's size, carries header `stream` zero, and is encoded at a lower quality | `session::tests::a_receiver_asks_for_the_reduced_stream_and_gets_it`, `session::encoder::tests::a_reduced_picture_is_half_the_size_at_a_lower_quality` |

@@ -581,11 +581,15 @@ impl MediaSource for Receiver {
     }
 
     fn set_tally(&self, on: bool) -> Result<(), ConduitError> {
+        self.set_tally_state(on, false)
+    }
+
+    fn set_tally_state(&self, program: bool, preview: bool) -> Result<(), ConduitError> {
         if self.shared.closed.load(Ordering::Relaxed) {
             return Err(ConduitError::Disconnected);
         }
 
-        let document = xml::tally(on, false);
+        let document = xml::tally(program, preview);
         let mut writer = lock(&self.shared.writer);
         let connection = writer.as_mut().ok_or(ConduitError::Disconnected)?;
 
