@@ -74,7 +74,12 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | One receiver leaving does not stop the others | `session::tests::a_source_keeps_serving_after_one_receiver_leaves` |
 | A picture of any generated geometry reaches every connected receiver, and every receiver gets the same decoded bytes from one encode | `session::tests::properties::a_generated_picture_reaches_every_receiver` |
 | A source keeps serving every receiver through any generated pattern of departures and joins | `session::tests::properties::a_source_keeps_serving_through_client_churn` |
+| Concurrent send calls reach both receivers in the same order, and the source counts each picture once | `session::tests::properties::concurrent_senders_serialise_frames_for_every_receiver` |
+| A receiver rejoins a source that restarts at the same address, for generated restart counts and frames per cycle | `session::tests::properties::a_receiver_rejoins_after_generated_source_restarts` |
+| The source and every receiver agree on the OR of generated tally changes, joins and departures | `session::tests::properties::tally_agrees_through_generated_changes` |
+| The source encodes the lowest quality any receiver asked for through generated quality changes and churn, and every receiver gets a picture of that size | `session::tests::properties::quality_choice_agrees_through_generated_changes` |
 | Garbage bytes, truncated frames, oversized headers and malformed or unknown documents on other connections do not stop a live receiver or one that joins afterwards | `session::tests::properties::unexpected_connections_do_not_disturb_a_media_session` |
+| With the caller behind, every picture and audio block received is delivered or counted as dropped, never both and never neither; evicting state or metadata is not counted as a media drop | `session::tests::properties::receiver_counters_account_for_a_burst` |
 | Idle peers are admitted up to the per-address limit; below it a real receiver still works, at it a real receiver is refused, and after the idle peers leave a new receiver is served | `session::tests::properties::the_source_recovers_after_many_idle_connections` |
 | Tally is combined and echoed to every receiver | `session::tests::tally_is_the_or_across_receivers_and_echoed_to_all` |
 | Program and preview are combined independently, and the source reports the combination through `Sender::tally_state` | `session::tests::program_and_preview_are_combined_independently_and_reported` |
@@ -127,7 +132,7 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 Run them all with `cargo test --workspace --all-features`. The async scenario needs one
 of the runtime features; CI runs the whole matrix.
 
-The four `session::tests::properties` cases drive real loopback sessions over the
+The nine `session::tests::properties` cases drive real loopback sessions over the
 inline carrier, the only media carrier implemented today. Multi-TCP, UDP
 unicast/multicast and QUIC are specified in `protocol/transport.md` but not built;
 none of these properties is claimed for them yet.
