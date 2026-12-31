@@ -2961,6 +2961,85 @@ mod properties {
         }
     }
 
+    /// Waits until the source and every connected receiver agree on the OR of
+    /// the tallies the receivers asked for.
+    fn wait_for_tally_agreement(sender: &Sender, clients: &[(Receiver, (bool, bool))]) {
+        let expected = TallyState::new(
+            clients.iter().any(|(_, (program, _))| *program),
+            clients.iter().any(|(_, (_, preview))| *preview),
+        );
+        let deadline = Instant::now() + TIMEOUT;
+
+        loop {
+            let combined = sender.tally_state();
+            let receivers_agree = clients
+                .iter()
+                .all(|(receiver, _)| receiver.tally() == (expected.program, expected.preview));
+
+            if combined == expected && receivers_agree {
+                return;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "tally did not converge: source {combined:?}, expected {expected:?}, receivers {:?}",
+                clients
+                    .iter()
+                    .map(|(receiver, _)| receiver.tally())
+                    .collect::<Vec<_>>()
+            );
+
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum TallyOp {
+        Add {
+            program: bool,
+            preview: bool,
+        },
+        Set {
+            index: usize,
+            program: bool,
+            preview: bool,
+        },
+        Remove {
+            index: usize,
+        },
+    }
+
+    fn tally_op() -> impl Strategy<Value = TallyOp> {
+        prop_oneof![
+            (any::<bool>(), any::<bool>())
+                .prop_map(|(program, preview)| TallyOp::Add { program, preview }),
+            (0usize..8, any::<bool>(), any::<bool>()).prop_map(|(index, program, preview)| {
+                TallyOp::Set {
+                    index,
+                    program,
+                    preview,
+                }
+            }),
+            (0usize..8).prop_map(|index| TallyOp::Remove { index }),
+        ]
+    }
+
+    #[derive(Clone, Debug)]
+    enum QualityOp {
+        Add { reduced: bool },
+        Set { index: usize, reduced: bool },
+        Remove { index: usize },
+    }
+
+    fn quality_op() -> impl Strategy<Value = QualityOp> {
+        prop_oneof![
+            any::<bool>().prop_map(|reduced| QualityOp::Add { reduced }),
+            (0usize..8, any::<bool>())
+                .prop_map(|(index, reduced)| QualityOp::Set { index, reduced }),
+            (0usize..8).prop_map(|index| QualityOp::Remove { index }),
+        ]
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 24,
@@ -3078,6 +3157,316 @@ mod properties {
 
             prop_assert_eq!(statistics.video.frames, 3);
             prop_assert_eq!(statistics.video.dropped, 0);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 8,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Concurrent send calls are serialised for every receiver: both receive
+        /// the same sequence of generated pictures, and the source counts each
+        /// picture once.
+        #[test]
+        fn concurrent_senders_serialise_frames_for_every_receiver(
+            threads in 2usize..=3,
+            per_thread in 1usize..=2,
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let receivers: Vec<Receiver> = (0..2)
+                .map(|_| {
+                    Receiver::connect_with(&target, &no_reconnect())
+                        .expect("connect a receiver for concurrent send")
+                })
+                .collect();
+
+            wait_for_sessions(&sender, 2);
+
+            std::thread::scope(|scope| {
+                for thread in 0..threads {
+                    let sender = &sender;
+
+                    scope.spawn(move || {
+                        for index in 0..per_thread {
+                            let frame = generated(
+                                32 + thread as u32 * 2,
+                                16,
+                                seed.wrapping_add(index as u8),
+                            );
+
+                            send_picture(sender, &frame);
+                        }
+                    });
+                }
+            });
+
+            let total = threads * per_thread;
+            let mut sequences: Vec<Vec<u32>> = Vec::new();
+
+            for receiver in &receivers {
+                let mut widths = Vec::with_capacity(total);
+
+                for _ in 0..total {
+                    widths.push(next_picture(receiver).width());
+                }
+
+                sequences.push(widths);
+            }
+
+            prop_assert_eq!(&sequences[0], &sequences[1]);
+            prop_assert_eq!(sequences[0].len(), total);
+
+            let statistics = sender.statistics();
+
+            prop_assert_eq!(statistics.video.frames, total as u64);
+            prop_assert_eq!(statistics.video.dropped, 0);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 10,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Any sequence of tally changes, joins and departures leaves the source
+        /// and every connected receiver agreeing on the OR of the requested
+        /// program and preview flags.
+        #[test]
+        fn tally_agrees_through_generated_changes(
+            operations in proptest::collection::vec(tally_op(), 1..=10),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let mut clients: Vec<(Receiver, (bool, bool))> = Vec::new();
+
+            for operation in operations {
+                match operation {
+                    TallyOp::Add { program, preview } => {
+                        let receiver =
+                            Receiver::connect(&target).expect("connect a receiver for tally");
+                        wait_for_sessions(&sender, clients.len() + 1);
+                        receiver
+                            .set_tally_state(program, preview)
+                            .expect("set the new receiver's tally");
+                        clients.push((receiver, (program, preview)));
+                    }
+                    TallyOp::Set {
+                        index,
+                        program,
+                        preview,
+                    } => {
+                        if clients.is_empty() {
+                            continue;
+                        }
+                        let index = index % clients.len();
+                        clients[index]
+                            .0
+                            .set_tally_state(program, preview)
+                            .expect("set the receiver's tally");
+                        clients[index].1 = (program, preview);
+                    }
+                    TallyOp::Remove { index } => {
+                        if clients.is_empty() {
+                            continue;
+                        }
+                        let index = index % clients.len();
+                        let _ = clients.remove(index);
+                        wait_for_sessions(&sender, clients.len());
+                    }
+                }
+
+                wait_for_tally_agreement(&sender, &clients);
+            }
+
+            clients.clear();
+            wait_for_sessions(&sender, 0);
+            wait_for_tally_agreement(&sender, &[]);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 8,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Any sequence of quality requests, joins and departures leaves the
+        /// source encoding the lowest quality any active receiver asked for,
+        /// and every receiver gets a picture of that stream's size.
+        #[test]
+        fn quality_choice_agrees_through_generated_changes(
+            operations in proptest::collection::vec(quality_op(), 1..=8),
+            width in (16u32..=64).prop_map(|width| width * 2),
+            height in (8u32..=32).prop_map(|height| height * 2),
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let mut clients: Vec<(Receiver, StreamQuality)> = Vec::new();
+            let frame = generated(width, height, seed);
+
+            for operation in operations {
+                match operation {
+                    QualityOp::Add { reduced } => {
+                        let receiver = Receiver::connect_with(&target, &no_reconnect())
+                            .expect("connect a receiver for quality");
+                        wait_for_sessions(&sender, clients.len() + 1);
+                        let quality = if reduced {
+                            StreamQuality::Reduced
+                        } else {
+                            StreamQuality::Full
+                        };
+                        receiver
+                            .request_quality(quality)
+                            .expect("set the new receiver's quality");
+                        clients.push((receiver, quality));
+                    }
+                    QualityOp::Set { index, reduced } => {
+                        if clients.is_empty() {
+                            continue;
+                        }
+                        let index = index % clients.len();
+                        let quality = if reduced {
+                            StreamQuality::Reduced
+                        } else {
+                            StreamQuality::Full
+                        };
+                        clients[index]
+                            .0
+                            .request_quality(quality)
+                            .expect("set the receiver's quality");
+                        clients[index].1 = quality;
+                    }
+                    QualityOp::Remove { index } => {
+                        if clients.is_empty() {
+                            continue;
+                        }
+                        let index = index % clients.len();
+                        let _ = clients.remove(index);
+                        wait_for_sessions(&sender, clients.len());
+                    }
+                }
+
+                let expected = clients
+                    .iter()
+                    .map(|(_, quality)| *quality)
+                    .min()
+                    .unwrap_or(StreamQuality::Full);
+
+                wait_for_source_quality(&sender, expected);
+
+                if !clients.is_empty() {
+                    send_picture(&sender, &frame);
+
+                    let (expected_width, expected_height) = match expected {
+                        StreamQuality::Full => (width, height),
+                        StreamQuality::Reduced => (width / 2, height / 2),
+                    };
+
+                    for (receiver, _) in &clients {
+                        let picture = next_picture(receiver);
+
+                        prop_assert_eq!(
+                            (picture.width(), picture.height()),
+                            (expected_width, expected_height)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 4,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// A receiver rejoins a source that restarts at the same address, for
+        /// any generated number of restarts and frames per cycle.
+        #[test]
+        fn a_receiver_rejoins_after_generated_source_restarts(
+            cycles in 1usize..=3,
+            frames in 1usize..=3,
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+            let address = sender.local_addr().to_string();
+            let receiver = Receiver::connect_with(
+                &address,
+                &ReceiverConfig {
+                    reconnect: ReconnectPolicy::Always {
+                        min: Duration::from_millis(20),
+                        max: Duration::from_millis(80),
+                    },
+                    ..ReceiverConfig::default()
+                },
+            )
+            .expect("connect the receiver");
+
+            wait_for_sessions(&sender, 1);
+            let mut sender = Some(sender);
+
+            for cycle in 0..cycles {
+                let current = sender.as_ref().expect("a bound source");
+
+                for index in 0..frames {
+                    let frame = generated(
+                        64,
+                        16,
+                        seed.wrapping_add((cycle * frames + index) as u8),
+                    );
+
+                    send_picture(current, &frame);
+                }
+
+                for _ in 0..frames {
+                    prop_assert_eq!(next_picture(&receiver).width(), 64);
+                }
+
+                drop(sender.take());
+
+                let deadline = Instant::now() + TIMEOUT;
+
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+
+                    prop_assert!(!remaining.is_zero(), "the receiver never reported a reconnect");
+
+                    if let Some(Event::State(State::Reconnecting { .. })) =
+                        receiver.recv(remaining.min(POLL))
+                    {
+                        break;
+                    }
+                }
+
+                let next = Sender::bind(address.as_str()).expect("rebind the source");
+
+                wait_for_sessions(&next, 1);
+                sender = Some(next);
+            }
+
+            let current = sender.as_ref().expect("a bound source");
+            send_picture(current, &generated(64, 16, seed));
+            prop_assert_eq!(next_picture(&receiver).width(), 64);
         }
     }
 
@@ -3222,6 +3611,70 @@ mod properties {
             failure_persistence: None,
             ..ProptestConfig::default()
         })]
+
+        /// With the caller behind, the receiver's counters account for every
+        /// picture and audio block exactly once: what was received is either
+        /// delivered or counted as dropped, never both and never neither.
+        #[test]
+        fn receiver_counters_account_for_a_burst(
+            pictures in 8usize..=24,
+            audio_blocks in 0usize..=8,
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let receiver =
+                Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+            wait_for_sessions(&sender, 1);
+
+            for index in 0..pictures {
+                send_picture(&sender, &generated(64, 16, seed.wrapping_add(index as u8)));
+            }
+            for _ in 0..audio_blocks {
+                send_audio_block(&sender, &audio_block(96));
+            }
+
+            // Wait until the receiver has decoded every media item that was sent.
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let statistics = receiver.statistics();
+
+                if statistics.video.frames == pictures as u64
+                    && statistics.audio.frames == audio_blocks as u64
+                {
+                    break;
+                }
+
+                prop_assert!(Instant::now() < deadline, "the receiver did not decode the burst");
+                std::thread::sleep(POLL);
+            }
+
+            let mut delivered_video = 0u64;
+            let mut delivered_audio = 0u64;
+
+            loop {
+                match receiver.recv(Duration::from_millis(200)) {
+                    Some(Event::Video(_)) => delivered_video += 1,
+                    Some(Event::Audio(_)) => delivered_audio += 1,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+
+            let statistics = receiver.statistics();
+
+            prop_assert_eq!(
+                statistics.video.frames,
+                delivered_video + statistics.video.dropped
+            );
+            prop_assert_eq!(
+                statistics.audio.frames,
+                delivered_audio + statistics.audio.dropped
+            );
+        }
 
         /// Idle peers are admitted up to the per-address limit; below the limit
         /// a real receiver still works, at the limit it is refused, and after
