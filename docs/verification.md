@@ -72,6 +72,10 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 | Several receivers are served at once | `session::tests::two_receivers_receive_the_same_picture` |
 | The per-address limit is enforced | `session::tests::the_seventeenth_receiver_from_one_address_is_closed` |
 | One receiver leaving does not stop the others | `session::tests::a_source_keeps_serving_after_one_receiver_leaves` |
+| A picture of any generated geometry reaches every connected receiver, and every receiver gets the same decoded bytes from one encode | `session::tests::properties::a_generated_picture_reaches_every_receiver` |
+| A source keeps serving every receiver through any generated pattern of departures and joins | `session::tests::properties::a_source_keeps_serving_through_client_churn` |
+| Garbage bytes, truncated frames, oversized headers and malformed or unknown documents on other connections do not stop a live receiver or one that joins afterwards | `session::tests::properties::unexpected_connections_do_not_disturb_a_media_session` |
+| Idle peers are admitted up to the per-address limit; below it a real receiver still works, at it a real receiver is refused, and after the idle peers leave a new receiver is served | `session::tests::properties::the_source_recovers_after_many_idle_connections` |
 | Tally is combined and echoed to every receiver | `session::tests::tally_is_the_or_across_receivers_and_echoed_to_all` |
 | Program and preview are combined independently, and the source reports the combination through `Sender::tally_state` | `session::tests::program_and_preview_are_combined_independently_and_reported` |
 | The facade sets program and preview independently, reports the combined tally at the source, and updates the `PeerInfo` tally echo | `tests/facade.rs::the_facade_exposes_program_and_preview_tally_independently` |
@@ -122,6 +126,11 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 
 Run them all with `cargo test --workspace --all-features`. The async scenario needs one
 of the runtime features; CI runs the whole matrix.
+
+The four `session::tests::properties` cases drive real loopback sessions over the
+inline carrier, the only media carrier implemented today. Multi-TCP, UDP
+unicast/multicast and QUIC are specified in `protocol/transport.md` but not built;
+none of these properties is claimed for them yet.
 
 ### The bridge example
 

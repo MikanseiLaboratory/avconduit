@@ -184,6 +184,7 @@ requires live in a `wire` module and are exempt.
 |---|---|
 | `cargo test --workspace --all-features` | The library's own behaviour, including the loopback session |
 | `cargo test -p avconduit-relay --test properties` | Parsers never panic on arbitrary input; round trips close |
+| `cargo test -p avconduit-relay --lib session::tests::properties` | Generated pictures fan out to every receiver; churn, unexpected traffic and idle peers leave the source healthy |
 | `cargo test -p avconduit-relay --test fuzz_corpus` | Mutated streams are refused, never a panic, on every platform |
 | `cargo test -p avconduit-core --test properties` | Frame validation and the colour kernel hold on arbitrary input |
 | `cargo test -p avconduit-relay --test captures` | A captured picture still decodes to the picture it should, or the run names the fixture and the shortfall |
