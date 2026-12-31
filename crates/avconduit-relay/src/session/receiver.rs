@@ -939,9 +939,7 @@ fn handle_frame(frame: Frame, shared: &Shared) -> Step {
                         }
                     }
                 } else {
-                    if push_event(shared, Event::Metadata(Metadata::new(text))) {
-                        log::debug!("dropped a metadata document: the caller is behind");
-                    }
+                    push_event(shared, Event::Metadata(Metadata::new(text)));
 
                     Step::Continue
                 }
@@ -1039,9 +1037,7 @@ fn handle_audio(frame: Frame, shared: &Shared) {
                 .audio_bytes
                 .fetch_add(unit.data.len() as u64, Ordering::Relaxed);
 
-            if push_event(shared, Event::EncodedAudio(unit)) {
-                shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
-            }
+            push_event(shared, Event::EncodedAudio(unit));
         }
     }
 }
@@ -1074,9 +1070,7 @@ fn deliver_audio(header: &audio::AudioHeader, floats: Vec<f32>, shared: &Shared)
         .audio_bytes
         .fetch_add(block.data().len() as u64, Ordering::Relaxed);
 
-    if push_event(shared, Event::Audio(block)) {
-        shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
-    }
+    push_event(shared, Event::Audio(block));
 }
 
 /// Whether an element name is one of this layer's own control messages.
@@ -1327,9 +1321,9 @@ fn handle_picture(frame: Frame, shared: &Shared) {
         // The picture is converted on the caller's thread: a caller that lends a
         // buffer has it written straight into that memory, and one that calls `recv`
         // gets the same frame it always did.
-        if shared.events.push(Delivery::Picture(decoded)) {
-            shared.video_dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        let evicted = shared.events.push_with_eviction(Delivery::Picture(decoded));
+
+        count_evicted(shared, evicted);
 
         return;
     }
@@ -1360,9 +1354,7 @@ fn handle_picture(frame: Frame, shared: &Shared) {
                 .video_bytes
                 .fetch_add(encoded.data.len() as u64, Ordering::Relaxed);
 
-            if push_event(shared, Event::Encoded(encoded)) {
-                shared.video_dropped.fetch_add(1, Ordering::Relaxed);
-            }
+            push_event(shared, Event::Encoded(encoded));
         }
         other => {
             log::debug!("ignoring a {other:?} payload: this build does not decode it");
@@ -1387,10 +1379,31 @@ fn wire_time(stamp: i64) -> Option<Duration> {
 }
 
 /// Offers an event that needs no conversion to the caller.
+fn push_event(shared: &Shared, event: Event) {
+    let evicted = shared.events.push_with_eviction(Delivery::Event(event));
+
+    count_evicted(shared, evicted);
+}
+
+/// Counts an item displaced from the bounded receiver queue against the media
+/// stream it belonged to.
 ///
-/// Returns whether the queue had to drop the oldest item to make room.
-fn push_event(shared: &Shared, event: Event) -> bool {
-    shared.events.push(Delivery::Event(event))
+/// The queue holds state and metadata beside media, so an overflow is not
+/// necessarily a media drop, and a picture can displace audio (or the other way
+/// round). Counting the item that actually left keeps the delivered count and
+/// the dropped count equal to the number of frames or blocks received.
+fn count_evicted(shared: &Shared, evicted: Option<Delivery>) {
+    match evicted {
+        Some(Delivery::Picture(_))
+        | Some(Delivery::Event(Event::Video(_)))
+        | Some(Delivery::Event(Event::Encoded(_))) => {
+            shared.video_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Delivery::Event(Event::Audio(_))) | Some(Delivery::Event(Event::EncodedAudio(_))) => {
+            shared.audio_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Delivery::Event(_)) | None => {}
+    }
 }
 
 /// Converts a decoded picture to one RGBA frame, allocating its buffer.
