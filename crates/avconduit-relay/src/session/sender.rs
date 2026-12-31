@@ -555,6 +555,13 @@ impl Sender {
         self.shared.active_sessions().len()
     }
 
+    /// Every accepted session, active or not. Tests use this to observe the
+    /// admission limits of §2.2 before a session has built a media path.
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        lock(&self.shared.sessions).len()
+    }
+
     /// Ends every session and stops accepting.
     ///
     /// Idempotent; also called when the value is dropped. The session threads are

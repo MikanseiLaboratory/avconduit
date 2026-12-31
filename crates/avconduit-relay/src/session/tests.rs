@@ -2904,3 +2904,830 @@ fn a_one_pixel_wide_422_frame_is_refused_by_the_sender() {
         }
     }
 }
+
+mod properties {
+    //! Property tests for live sessions.
+    //!
+    //! The wire and codec properties live in `tests/properties.rs`. These drive
+    //! real sources and receivers over loopback and vary what a session cannot
+    //! control: the pictures, how many receivers are connected, which of them
+    //! leave, and what unexpected bytes arrive on other connections. Every
+    //! property is a statement about the source staying healthy, not about the
+    //! particular timing of one run.
+    //!
+    //! Only the inline carrier exists today (`transport.md` §4.5), so these
+    //! exercise that path. Multi-TCP, UDP unicast/multicast and QUIC would have
+    //! to satisfy the same fan-out, churn and admission properties when built.
+
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::wire::FrameHeader;
+
+    /// Runs one session property at a time.
+    ///
+    /// Each case opens several loopback TCP connections. Letting all four
+    /// properties hammer the loopback stack at once exhausts the Windows
+    /// ephemeral-port and socket-buffer budget long before the properties have
+    /// found anything about the source. Serialising them keeps the test about
+    /// the session, not about the host's TCP stack.
+    static SESSION_PROPERTY_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A small RGBA picture with geometry and content that vary per case.
+    fn generated(width: u32, height: u32, seed: u8) -> VideoFrame {
+        gradient(width, height, seed)
+    }
+
+    /// Waits until the source holds exactly `expected` sessions, active or not.
+    fn wait_for_session_count(sender: &Sender, expected: usize) {
+        let deadline = Instant::now() + TIMEOUT;
+
+        loop {
+            let count = sender.session_count();
+
+            if count == expected {
+                return;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "{count} sessions were accepted, expected {expected}"
+            );
+
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Waits until the source and every connected receiver agree on the OR of
+    /// the tallies the receivers asked for.
+    fn wait_for_tally_agreement(sender: &Sender, clients: &[(Receiver, (bool, bool))]) {
+        let expected = TallyState::new(
+            clients.iter().any(|(_, (program, _))| *program),
+            clients.iter().any(|(_, (_, preview))| *preview),
+        );
+        let deadline = Instant::now() + TIMEOUT;
+
+        loop {
+            let combined = sender.tally_state();
+            let receivers_agree = clients
+                .iter()
+                .all(|(receiver, _)| receiver.tally() == (expected.program, expected.preview));
+
+            if combined == expected && receivers_agree {
+                return;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "tally did not converge: source {combined:?}, expected {expected:?}, receivers {:?}",
+                clients
+                    .iter()
+                    .map(|(receiver, _)| receiver.tally())
+                    .collect::<Vec<_>>()
+            );
+
+            std::thread::sleep(POLL);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum TallyOp {
+        Add {
+            program: bool,
+            preview: bool,
+        },
+        Set {
+            index: usize,
+            program: bool,
+            preview: bool,
+        },
+        Remove {
+            index: usize,
+        },
+    }
+
+    fn tally_op() -> impl Strategy<Value = TallyOp> {
+        prop_oneof![
+            (any::<bool>(), any::<bool>())
+                .prop_map(|(program, preview)| TallyOp::Add { program, preview }),
+            (0usize..8, any::<bool>(), any::<bool>()).prop_map(|(index, program, preview)| {
+                TallyOp::Set {
+                    index,
+                    program,
+                    preview,
+                }
+            }),
+            (0usize..8).prop_map(|index| TallyOp::Remove { index }),
+        ]
+    }
+
+    #[derive(Clone, Debug)]
+    enum QualityOp {
+        Add { reduced: bool },
+        Set { index: usize, reduced: bool },
+        Remove { index: usize },
+    }
+
+    fn quality_op() -> impl Strategy<Value = QualityOp> {
+        prop_oneof![
+            any::<bool>().prop_map(|reduced| QualityOp::Add { reduced }),
+            (0usize..8, any::<bool>())
+                .prop_map(|(index, reduced)| QualityOp::Set { index, reduced }),
+            (0usize..8).prop_map(|index| QualityOp::Remove { index }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 24,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// A picture of any generated geometry reaches every connected receiver,
+        /// and every receiver gets the same decoded bytes from one encode.
+        #[test]
+        fn a_generated_picture_reaches_every_receiver(
+            width in (8u32..=32).prop_map(|width| width * 2),
+            height in 8u32..=32,
+            seed in any::<u8>(),
+            receivers in 1usize..=6,
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let clients: Vec<Receiver> = (0..receivers)
+                .map(|_| Receiver::connect(&target).expect("connect a receiver"))
+                .collect();
+
+            wait_for_sessions(&sender, receivers);
+
+            let frame = generated(width, height, seed);
+            let expected = expected_rgba(&frame, ColorMatrix::BT709, ColorRange::Limited);
+
+            send_picture(&sender, &frame);
+
+            let first = next_picture(&clients[0]);
+
+            prop_assert_eq!((first.width(), first.height()), (width, height));
+            prop_assert_eq!(first.data().as_ref(), expected.as_slice());
+
+            for client in &clients[1..] {
+                let picture = next_picture(client);
+
+                prop_assert_eq!((picture.width(), picture.height()), (width, height));
+                prop_assert_eq!(picture.data().as_ref(), expected.as_slice());
+            }
+
+            let statistics = sender.statistics();
+
+            prop_assert_eq!(statistics.video.frames, 1);
+            prop_assert_eq!(statistics.video.dropped, 0);
+            prop_assert_eq!(sender.active_sessions(), receivers);
+        }
+
+        /// Receivers leaving and joining in any combination leave the source
+        /// serving every receiver that is still connected.
+        #[test]
+        fn a_source_keeps_serving_through_client_churn(
+            receivers in 1usize..=6,
+            leave_mask in any::<u8>(),
+            joiners in 0usize..=3,
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let clients: Vec<Receiver> = (0..receivers)
+                .map(|_| Receiver::connect(&target).expect("connect a receiver"))
+                .collect();
+
+            wait_for_sessions(&sender, receivers);
+
+            let frame = generated(64, 16, seed);
+
+            send_picture(&sender, &frame);
+
+            for client in &clients {
+                prop_assert_eq!(next_picture(client).width(), 64);
+            }
+
+            let mut staying = Vec::new();
+            let mut leaving = Vec::new();
+
+            for (index, client) in clients.into_iter().enumerate() {
+                // The last receiver always stays, so there is always a receiver
+                // left to observe after the departures.
+                if index + 1 == receivers || (leave_mask >> index) & 1 == 0 {
+                    staying.push(client);
+                } else {
+                    leaving.push(client);
+                }
+            }
+
+            prop_assert!(!staying.is_empty());
+
+            drop(leaving);
+            wait_for_sessions(&sender, staying.len());
+
+            send_picture(&sender, &frame);
+
+            for client in &staying {
+                prop_assert_eq!(next_picture(client).width(), 64);
+            }
+
+            let joining: Vec<Receiver> = (0..joiners)
+                .map(|_| Receiver::connect(&target).expect("connect a joining receiver"))
+                .collect();
+
+            wait_for_sessions(&sender, staying.len() + joiners);
+
+            send_picture(&sender, &frame);
+
+            for client in staying.iter().chain(joining.iter()) {
+                prop_assert_eq!(next_picture(client).width(), 64);
+            }
+
+            let statistics = sender.statistics();
+
+            prop_assert_eq!(statistics.video.frames, 3);
+            prop_assert_eq!(statistics.video.dropped, 0);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 8,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Concurrent send calls are serialised for every receiver: both receive
+        /// the same sequence of generated pictures, and the source counts each
+        /// picture once.
+        #[test]
+        fn concurrent_senders_serialise_frames_for_every_receiver(
+            threads in 2usize..=3,
+            per_thread in 1usize..=2,
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let receivers: Vec<Receiver> = (0..2)
+                .map(|_| {
+                    Receiver::connect_with(&target, &no_reconnect())
+                        .expect("connect a receiver for concurrent send")
+                })
+                .collect();
+
+            wait_for_sessions(&sender, 2);
+
+            std::thread::scope(|scope| {
+                for thread in 0..threads {
+                    let sender = &sender;
+
+                    scope.spawn(move || {
+                        for index in 0..per_thread {
+                            let frame = generated(
+                                32 + thread as u32 * 2,
+                                16,
+                                seed.wrapping_add(index as u8),
+                            );
+
+                            send_picture(sender, &frame);
+                        }
+                    });
+                }
+            });
+
+            let total = threads * per_thread;
+            let mut sequences: Vec<Vec<u32>> = Vec::new();
+
+            for receiver in &receivers {
+                let mut widths = Vec::with_capacity(total);
+
+                for _ in 0..total {
+                    widths.push(next_picture(receiver).width());
+                }
+
+                sequences.push(widths);
+            }
+
+            prop_assert_eq!(&sequences[0], &sequences[1]);
+            prop_assert_eq!(sequences[0].len(), total);
+
+            let statistics = sender.statistics();
+
+            prop_assert_eq!(statistics.video.frames, total as u64);
+            prop_assert_eq!(statistics.video.dropped, 0);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 10,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Any sequence of tally changes, joins and departures leaves the source
+        /// and every connected receiver agreeing on the OR of the requested
+        /// program and preview flags.
+        #[test]
+        fn tally_agrees_through_generated_changes(
+            operations in proptest::collection::vec(tally_op(), 1..=10),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let mut clients: Vec<(Receiver, (bool, bool))> = Vec::new();
+
+            for operation in operations {
+                match operation {
+                    TallyOp::Add { program, preview } => {
+                        let receiver =
+                            Receiver::connect(&target).expect("connect a receiver for tally");
+                        wait_for_sessions(&sender, clients.len() + 1);
+                        receiver
+                            .set_tally_state(program, preview)
+                            .expect("set the new receiver's tally");
+                        clients.push((receiver, (program, preview)));
+                    }
+                    TallyOp::Set {
+                        index,
+                        program,
+                        preview,
+                    } => {
+                        if clients.is_empty() {
+                            continue;
+                        }
+                        let index = index % clients.len();
+                        clients[index]
+                            .0
+                            .set_tally_state(program, preview)
+                            .expect("set the receiver's tally");
+                        clients[index].1 = (program, preview);
+                    }
+                    TallyOp::Remove { index } => {
+                        if clients.is_empty() {
+                            continue;
+                        }
+                        let index = index % clients.len();
+                        let _ = clients.remove(index);
+                        wait_for_sessions(&sender, clients.len());
+                    }
+                }
+
+                wait_for_tally_agreement(&sender, &clients);
+            }
+
+            clients.clear();
+            wait_for_sessions(&sender, 0);
+            wait_for_tally_agreement(&sender, &[]);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 8,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Any sequence of quality requests, joins and departures leaves the
+        /// source encoding the lowest quality any active receiver asked for,
+        /// and every receiver gets a picture of that stream's size.
+        #[test]
+        fn quality_choice_agrees_through_generated_changes(
+            operations in proptest::collection::vec(quality_op(), 1..=8),
+            width in (16u32..=64).prop_map(|width| width * 2),
+            height in (8u32..=32).prop_map(|height| height * 2),
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let mut clients: Vec<(Receiver, StreamQuality)> = Vec::new();
+            let frame = generated(width, height, seed);
+
+            for operation in operations {
+                match operation {
+                    QualityOp::Add { reduced } => {
+                        let receiver = Receiver::connect_with(&target, &no_reconnect())
+                            .expect("connect a receiver for quality");
+                        wait_for_sessions(&sender, clients.len() + 1);
+                        let quality = if reduced {
+                            StreamQuality::Reduced
+                        } else {
+                            StreamQuality::Full
+                        };
+                        receiver
+                            .request_quality(quality)
+                            .expect("set the new receiver's quality");
+                        clients.push((receiver, quality));
+                    }
+                    QualityOp::Set { index, reduced } => {
+                        if clients.is_empty() {
+                            continue;
+                        }
+                        let index = index % clients.len();
+                        let quality = if reduced {
+                            StreamQuality::Reduced
+                        } else {
+                            StreamQuality::Full
+                        };
+                        clients[index]
+                            .0
+                            .request_quality(quality)
+                            .expect("set the receiver's quality");
+                        clients[index].1 = quality;
+                    }
+                    QualityOp::Remove { index } => {
+                        if clients.is_empty() {
+                            continue;
+                        }
+                        let index = index % clients.len();
+                        let _ = clients.remove(index);
+                        wait_for_sessions(&sender, clients.len());
+                    }
+                }
+
+                let expected = clients
+                    .iter()
+                    .map(|(_, quality)| *quality)
+                    .min()
+                    .unwrap_or(StreamQuality::Full);
+
+                wait_for_source_quality(&sender, expected);
+
+                if !clients.is_empty() {
+                    send_picture(&sender, &frame);
+
+                    let (expected_width, expected_height) = match expected {
+                        StreamQuality::Full => (width, height),
+                        StreamQuality::Reduced => (width / 2, height / 2),
+                    };
+
+                    for (receiver, _) in &clients {
+                        let picture = next_picture(receiver);
+
+                        prop_assert_eq!(
+                            (picture.width(), picture.height()),
+                            (expected_width, expected_height)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 4,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// A receiver rejoins a source that restarts at the same address, for
+        /// any generated number of restarts and frames per cycle.
+        #[test]
+        fn a_receiver_rejoins_after_generated_source_restarts(
+            cycles in 1usize..=3,
+            frames in 1usize..=3,
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let sender = Sender::bind("127.0.0.1:0").expect("bind the source");
+            let address = sender.local_addr().to_string();
+            let receiver = Receiver::connect_with(
+                &address,
+                &ReceiverConfig {
+                    reconnect: ReconnectPolicy::Always {
+                        min: Duration::from_millis(20),
+                        max: Duration::from_millis(80),
+                    },
+                    ..ReceiverConfig::default()
+                },
+            )
+            .expect("connect the receiver");
+
+            wait_for_sessions(&sender, 1);
+            let mut sender = Some(sender);
+
+            for cycle in 0..cycles {
+                let current = sender.as_ref().expect("a bound source");
+
+                for index in 0..frames {
+                    let frame = generated(
+                        64,
+                        16,
+                        seed.wrapping_add((cycle * frames + index) as u8),
+                    );
+
+                    send_picture(current, &frame);
+                }
+
+                for _ in 0..frames {
+                    prop_assert_eq!(next_picture(&receiver).width(), 64);
+                }
+
+                drop(sender.take());
+
+                let deadline = Instant::now() + TIMEOUT;
+
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+
+                    prop_assert!(!remaining.is_zero(), "the receiver never reported a reconnect");
+
+                    if let Some(Event::State(State::Reconnecting { .. })) =
+                        receiver.recv(remaining.min(POLL))
+                    {
+                        break;
+                    }
+                }
+
+                let next = Sender::bind(address.as_str()).expect("rebind the source");
+
+                wait_for_sessions(&next, 1);
+                sender = Some(next);
+            }
+
+            let current = sender.as_ref().expect("a bound source");
+            send_picture(current, &generated(64, 16, seed));
+            prop_assert_eq!(next_picture(&receiver).width(), 64);
+        }
+    }
+
+    /// One connection that is not a well-behaved receiver.
+    #[derive(Clone, Debug)]
+    enum Unexpected {
+        RawBytes(Vec<u8>),
+        OversizedPayload,
+        OversizedExtension,
+        TruncatedFrame(u32),
+        MalformedDocument(String),
+        UnknownDocument(String),
+        Idle,
+    }
+
+    fn unexpected_connection() -> impl Strategy<Value = Unexpected> {
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..=128).prop_map(Unexpected::RawBytes),
+            Just(Unexpected::OversizedPayload),
+            Just(Unexpected::OversizedExtension),
+            (32u32..=256).prop_map(Unexpected::TruncatedFrame),
+            "[ -~]{0,120}"
+                .prop_map(|text| Unexpected::MalformedDocument(format!("<hostile>{text}"))),
+            "[a-zA-Z0-9 _.-]{0,120}".prop_map(|value| {
+                Unexpected::UnknownDocument(format!("<hostile value=\"{value}\"/>"))
+            }),
+            Just(Unexpected::Idle),
+        ]
+    }
+
+    /// Connects once, writes the unexpected payload and drops the socket.
+    fn inject_unexpected(sender: &Sender, unexpected: Unexpected) {
+        let mut stream =
+            TcpStream::connect(sender.local_addr()).expect("connect an unexpected peer");
+
+        stream
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("set a write timeout");
+
+        match unexpected {
+            Unexpected::RawBytes(bytes) => {
+                let _ = stream.write_all(&bytes);
+            }
+            Unexpected::OversizedPayload => {
+                let header = FrameHeader {
+                    kind: Kind::Control,
+                    version: 2,
+                    scrambled: false,
+                    header_len: 8,
+                    data_len: (1 << 20) + 2,
+                };
+
+                let _ = stream.write_all(&header.encode());
+            }
+            Unexpected::OversizedExtension => {
+                let header = FrameHeader {
+                    kind: Kind::Control,
+                    version: 2,
+                    scrambled: false,
+                    header_len: 65,
+                    data_len: 0,
+                };
+
+                let _ = stream.write_all(&header.encode());
+            }
+            Unexpected::TruncatedFrame(data_len) => {
+                let header = FrameHeader {
+                    kind: Kind::Control,
+                    version: 2,
+                    scrambled: false,
+                    header_len: 8,
+                    data_len,
+                };
+
+                let _ = stream.write_all(&header.encode());
+                let _ = stream.write_all(&[0u8; 4]);
+            }
+            Unexpected::MalformedDocument(text) | Unexpected::UnknownDocument(text) => {
+                let mut connection =
+                    Connection::new(stream, Limits::DEFAULT).expect("configure the peer");
+
+                let _ = connection.write_text(Kind::Control, &text);
+            }
+            Unexpected::Idle => {}
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 16,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Garbage, truncated frames, oversized headers and unknown documents
+        /// on other connections do not stop a live receiver or a receiver that
+        /// joins afterwards.
+        #[test]
+        fn unexpected_connections_do_not_disturb_a_media_session(
+            unexpected in proptest::collection::vec(unexpected_connection(), 1..=4),
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let receiver =
+                Receiver::connect(&target).expect("connect the legitimate receiver");
+
+            wait_for_sessions(&sender, 1);
+
+            for hostile in unexpected {
+                inject_unexpected(&sender, hostile);
+            }
+
+            wait_for_sessions(&sender, 1);
+
+            let frame = generated(64, 16, seed);
+
+            send_picture(&sender, &frame);
+            prop_assert_eq!(next_picture(&receiver).width(), 64);
+
+            let late =
+                Receiver::connect(&target).expect("connect after the unexpected traffic");
+
+            wait_for_sessions(&sender, 2);
+            send_picture(&sender, &frame);
+
+            prop_assert_eq!(next_picture(&receiver).width(), 64);
+            prop_assert_eq!(next_picture(&late).width(), 64);
+
+            let statistics = sender.statistics();
+
+            prop_assert_eq!(statistics.video.frames, 2);
+            prop_assert_eq!(statistics.video.dropped, 0);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 12,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// With the caller behind, the receiver's counters account for every
+        /// picture and audio block exactly once: what was received is either
+        /// delivered or counted as dropped, never both and never neither.
+        #[test]
+        fn receiver_counters_account_for_a_burst(
+            pictures in 8usize..=24,
+            audio_blocks in 0usize..=8,
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let receiver =
+                Receiver::connect_with(&target, &no_reconnect()).expect("connect the receiver");
+
+            wait_for_sessions(&sender, 1);
+
+            for index in 0..pictures {
+                send_picture(&sender, &generated(64, 16, seed.wrapping_add(index as u8)));
+            }
+            for _ in 0..audio_blocks {
+                send_audio_block(&sender, &audio_block(96));
+            }
+
+            // Wait until the receiver has decoded every media item that was sent.
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let statistics = receiver.statistics();
+
+                if statistics.video.frames == pictures as u64
+                    && statistics.audio.frames == audio_blocks as u64
+                {
+                    break;
+                }
+
+                prop_assert!(Instant::now() < deadline, "the receiver did not decode the burst");
+                std::thread::sleep(POLL);
+            }
+
+            let mut delivered_video = 0u64;
+            let mut delivered_audio = 0u64;
+
+            loop {
+                match receiver.recv(Duration::from_millis(200)) {
+                    Some(Event::Video(_)) => delivered_video += 1,
+                    Some(Event::Audio(_)) => delivered_audio += 1,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+
+            let statistics = receiver.statistics();
+
+            prop_assert_eq!(
+                statistics.video.frames,
+                delivered_video + statistics.video.dropped
+            );
+            prop_assert_eq!(
+                statistics.audio.frames,
+                delivered_audio + statistics.audio.dropped
+            );
+        }
+
+        /// Idle peers are admitted up to the per-address limit; below the limit
+        /// a real receiver still works, at the limit it is refused, and after
+        /// the idle peers leave the source accepts and serves a new receiver.
+        #[test]
+        fn the_source_recovers_after_many_idle_connections(
+            idle_connections in 1usize..=20,
+            seed in any::<u8>(),
+        ) {
+            let _serial = SESSION_PROPERTY_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (sender, target) = source();
+            let mut idle = Vec::with_capacity(idle_connections);
+
+            for _ in 0..idle_connections {
+                idle.push(TcpStream::connect(sender.local_addr()).expect("connect an idle peer"));
+            }
+
+            let admitted = idle_connections.min(MAX_SESSIONS_PER_ADDRESS);
+
+            wait_for_session_count(&sender, admitted);
+
+            let receiver = Receiver::connect_with(&target, &no_reconnect());
+
+            if idle_connections < MAX_SESSIONS_PER_ADDRESS {
+                let receiver = receiver.expect("connect within the per-address limit");
+
+                wait_for_sessions(&sender, 1);
+                send_picture(&sender, &generated(64, 16, seed));
+                prop_assert_eq!(next_picture(&receiver).width(), 64);
+                prop_assert_eq!(sender.session_count(), idle_connections + 1);
+            } else {
+                match receiver {
+                    Ok(receiver) => assert_closed_without_media(&receiver),
+                    Err(error) => prop_assert!(matches!(
+                        error,
+                        ConduitError::Io(_) | ConduitError::Transport(_)
+                    )),
+                }
+
+                prop_assert_eq!(sender.session_count(), admitted);
+            }
+
+            drop(idle);
+            wait_for_session_count(&sender, 0);
+
+            let receiver = Receiver::connect_with(&target, &no_reconnect())
+                .expect("connect after the idle peers leave");
+
+            wait_for_sessions(&sender, 1);
+            send_picture(&sender, &generated(64, 16, seed));
+            prop_assert_eq!(next_picture(&receiver).width(), 64);
+        }
+    }
+}

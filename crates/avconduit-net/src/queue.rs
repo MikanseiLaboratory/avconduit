@@ -47,13 +47,21 @@ impl<T> Queue<T> {
     ///
     /// Returns whether something had to be dropped.
     pub fn push(&self, item: T) -> bool {
+        self.push_with_eviction(item).is_some()
+    }
+
+    /// Adds an item, dropping the oldest when the queue is full.
+    ///
+    /// Returns the item that was dropped to make room, or `None` when there was
+    /// room. A caller that counts drops by kind uses this to account for the item
+    /// that actually left, rather than assuming it was the kind just pushed.
+    pub fn push_with_eviction(&self, item: T) -> Option<T> {
         let mut state = self.lock();
-        let mut overflowed = false;
+        let mut evicted = None;
 
         if state.items.len() >= self.capacity {
-            state.items.pop_front();
+            evicted = state.items.pop_front();
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            overflowed = true;
         }
 
         state.items.push_back(item);
@@ -61,7 +69,7 @@ impl<T> Queue<T> {
 
         self.ready.notify_one();
 
-        overflowed
+        evicted
     }
 
     /// Takes the oldest item if one is waiting.
@@ -151,6 +159,17 @@ mod tests {
         assert_eq!(queue.try_pop(), Some(2));
         assert_eq!(queue.try_pop(), Some(3));
         assert_eq!(queue.dropped(), 1);
+    }
+
+    #[test]
+    fn push_with_eviction_names_the_item_that_was_dropped() {
+        let queue = Queue::new(2);
+
+        assert_eq!(queue.push_with_eviction("one"), None);
+        assert_eq!(queue.push_with_eviction("two"), None);
+        assert_eq!(queue.push_with_eviction("three"), Some("one"));
+        assert_eq!(queue.try_pop(), Some("two"));
+        assert_eq!(queue.try_pop(), Some("three"));
     }
 
     #[test]

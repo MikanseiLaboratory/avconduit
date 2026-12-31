@@ -170,7 +170,10 @@ would do:
 3. **Matrix second.** Every cell above, with the addressing mode recorded.
 4. **Properties third.** `tests/properties.rs` in `avconduit-relay` and
    `avconduit-core` require that no parser unwinds on arbitrary input and that
-   round trips close.
+   round trips close. `session::tests::properties` drives generated pictures,
+   concurrent senders, receiver churn, source restarts, tally and quality changes,
+   unexpected connections and the per-address admission limit through real
+   loopback sessions.
 5. **Mutations fourth.** `tests/fuzz_corpus.rs` mutates valid payloads and
    containers and runs anywhere; `fuzz/` adds coverage-guided targets for CI.
 6. **Captures last.** Where a peer disagrees, the packet decides.
