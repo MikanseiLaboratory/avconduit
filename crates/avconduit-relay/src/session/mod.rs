@@ -86,9 +86,12 @@
 //!   the bytes back as [`Event::Encoded`](avconduit_core::Event). Nothing decodes or
 //!   re-encodes them, so the caller keeps control of the codec and the picture type.
 //!
-//! - **Only the inline carrier exists.** The multi-TCP, UDP unicast, multicast and
-//!   link carriers of `transport.md` are not built; media always shares the control
-//!   connection.
+//! - **Out-of-band carriers are built; the QUIC link is not.** Inline, multi-TCP, UDP
+//!   unicast and UDP multicast (15 + 1 FEC) are implemented and selected from the
+//!   enabled-streams offer. The multicast proxy entry shares the full video stream;
+//!   a separate reduced proxy is not encoded yet. multi-TCP can be selected from a
+//!   TCP offer alone, and a UDP unicast probe must be answered before that path is
+//!   used, so a blocked path falls back.
 //! - **The encoding policy is a local choice.** [`encoder::ShqEncoder`] encodes the
 //!   full stream as SHQ2 at quality 98, the layout and quality of the examples in
 //!   `video.md` §3.4 and §3.5, and the reduced stream at quality 70 with both sides
@@ -181,9 +184,8 @@
 //!   the bytes back as [`Event::Encoded`](avconduit_core::Event). Nothing decodes or
 //!   re-encodes them, so the caller keeps control of the codec and the picture type.
 //!
-//! - **Only the inline carrier exists.** Multi-TCP, UDP unicast, multicast and the
-//!   QUIC link of `transport.md` §2 are not implemented; the enabled-streams element
-//!   with no transport attributes is the form this layer sends.
+//! - **The QUIC link is not built.** Inline, multi-TCP, UDP unicast and UDP multicast
+//!   with FEC are implemented; the enabled-streams offer carries their ports and ids.
 
 pub mod audio;
 mod carrier;
