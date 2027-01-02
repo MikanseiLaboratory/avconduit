@@ -490,6 +490,15 @@ pub(crate) fn picture_message(
     container_bytes(Kind::Video, MEDIA_VERSION, true, &extension, payload)
 }
 
+/// Builds one complete picture message for the multicast carrier, which is not scrambled.
+#[allow(dead_code)] // used by the multicast integration in the next step
+pub(crate) fn picture_message_plain(
+    header: &PictureHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, ConduitError> {
+    container_bytes(Kind::Video, MEDIA_VERSION, false, &header.encode(), payload)
+}
+
 /// Builds one complete audio message for an out-of-band carrier.
 pub(crate) fn audio_message(
     header: &super::audio::AudioHeader,
@@ -498,6 +507,15 @@ pub(crate) fn audio_message(
     let mut extension = header.encode();
     scramble::scramble_header(Kind::Audio, AUDIO_VERSION, &mut extension, payload.len());
     container_bytes(Kind::Audio, AUDIO_VERSION, true, &extension, payload)
+}
+
+/// Builds one complete audio message for the multicast carrier, which is not scrambled.
+#[allow(dead_code)] // used by the multicast integration in the next step
+pub(crate) fn audio_message_plain(
+    header: &super::audio::AudioHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, ConduitError> {
+    container_bytes(Kind::Audio, AUDIO_VERSION, false, &header.encode(), payload)
 }
 
 fn container_bytes(

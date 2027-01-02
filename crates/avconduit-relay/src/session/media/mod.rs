@@ -9,6 +9,7 @@ use avconduit_core::ConduitError;
 use crate::session::frame::{Frame, Limits, decode_message};
 
 pub(crate) mod multi_tcp;
+pub(crate) mod multicast;
 pub(crate) mod udp;
 
 /// Accumulates one media message from carrier packets and decodes it into a `Frame`.
