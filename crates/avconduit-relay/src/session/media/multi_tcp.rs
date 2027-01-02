@@ -12,7 +12,9 @@ use std::io::{self, IoSlice, Read, Write};
 
 use avconduit_core::ConduitError;
 
-use crate::session::frame::{Frame, Limits, decode_message};
+use crate::session::frame::{Frame, Limits};
+
+use super::MessageAssembly;
 
 pub(crate) const CHUNK_HEADER: usize = 6;
 pub(crate) const FLAG_FIRST: u8 = 0x01;
@@ -189,32 +191,6 @@ impl<R: Read> ChunkReader<R> {
     }
 }
 
-/// Accumulates one media message from its chunks and decodes it into a `Frame`.
-#[derive(Default)]
-struct MessageAssembly {
-    bytes: Vec<u8>,
-}
-
-impl MessageAssembly {
-    fn start(&mut self) {
-        self.bytes.clear();
-    }
-
-    fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    fn push(&mut self, data: &[u8]) {
-        self.bytes.extend_from_slice(data);
-    }
-
-    fn finish(&mut self, limits: Limits) -> Result<Frame, ConduitError> {
-        let result = decode_message(&self.bytes, limits);
-        self.bytes.clear();
-        result
-    }
-}
-
 /// Merges the chunks of one media type from both connections and rebuilds messages.
 pub(crate) struct TcpReassembler {
     limits: Limits,
@@ -341,7 +317,7 @@ impl TcpReassembler {
 
 /// The full count of sequence `seq`, which counts modulo `modulus` (a power of two),
 /// nearest `base`, the highest seen so far, at most half the range behind or ahead.
-fn unwrap_seq(base: u64, seq: u64, modulus: u64) -> u64 {
+pub(crate) fn unwrap_seq(base: u64, seq: u64, modulus: u64) -> u64 {
     let candidate = (base & !(modulus - 1)) | seq;
 
     if candidate + modulus / 2 < base {
