@@ -101,6 +101,42 @@ pub const SKIP_BLOCK: &str = "shq_skip_block";
 /// Attribute announcing the short DC coefficient variant ([`ENABLED_STREAMS`]).
 pub const SHORT_DC: &str = "shq_short_dc";
 
+/// Receiver's video listener for the multi-TCP carrier ([`ENABLED_STREAMS`]).
+pub const VIDEO_TCP_PORT: &str = "video_tcp_port_v1";
+
+/// Receiver's audio listener for the multi-TCP carrier ([`ENABLED_STREAMS`]).
+pub const AUDIO_TCP_PORT: &str = "audio_tcp_port_v1";
+
+/// Receiver's video socket for the UDP unicast carrier ([`ENABLED_STREAMS`]).
+pub const VIDEO_UNICAST_PORT: &str = "video_unicast_port_v2";
+
+/// Stream identifier the receiver chose for its UDP video stream.
+pub const VIDEO_UNICAST_ID: &str = "video_unicast_id_v2";
+
+/// Receiver's audio socket for the UDP unicast carrier ([`ENABLED_STREAMS`]).
+pub const AUDIO_UNICAST_PORT: &str = "audio_unicast_port_v2";
+
+/// Stream identifier the receiver chose for its UDP audio stream.
+pub const AUDIO_UNICAST_ID: &str = "audio_unicast_id_v2";
+
+/// Receiver's UDP endpoint for the QUIC link carrier ([`ENABLED_STREAMS`]).
+pub const VIDEO_QUIC_PORT: &str = "video_quic_port_v1";
+
+/// Stream identifier the receiver chose for its QUIC video stream.
+pub const VIDEO_QUIC_ID: &str = "video_quic_id_v1";
+
+/// Receiver's UDP endpoint for the QUIC audio stream ([`ENABLED_STREAMS`]).
+pub const AUDIO_QUIC_PORT: &str = "audio_quic_port_v1";
+
+/// Stream identifier the receiver chose for its QUIC audio stream.
+pub const AUDIO_QUIC_ID: &str = "audio_quic_id_v1";
+
+/// Attribute asking the source for multicast video ([`ENABLED_STREAMS`]).
+pub const VIDEO_MULTICAST: &str = "video_multicast_v2";
+
+/// Attribute asking the source for multicast audio ([`ENABLED_STREAMS`]).
+pub const AUDIO_MULTICAST: &str = "audio_multicast_v2";
+
 /// Attribute carrying the program tally ([`TALLY`], [`TALLY_ECHO`]).
 pub const ON_PROGRAM: &str = "on_program";
 
@@ -492,6 +528,18 @@ mod tests {
             (REQUEST_KEYFRAME, "request_keyframe"),
             (SKIP_BLOCK, "shq_skip_block"),
             (SHORT_DC, "shq_short_dc"),
+            (VIDEO_TCP_PORT, "video_tcp_port_v1"),
+            (AUDIO_TCP_PORT, "audio_tcp_port_v1"),
+            (VIDEO_UNICAST_PORT, "video_unicast_port_v2"),
+            (VIDEO_UNICAST_ID, "video_unicast_id_v2"),
+            (AUDIO_UNICAST_PORT, "audio_unicast_port_v2"),
+            (AUDIO_UNICAST_ID, "audio_unicast_id_v2"),
+            (VIDEO_QUIC_PORT, "video_quic_port_v1"),
+            (VIDEO_QUIC_ID, "video_quic_id_v1"),
+            (AUDIO_QUIC_PORT, "audio_quic_port_v1"),
+            (AUDIO_QUIC_ID, "audio_quic_id_v1"),
+            (VIDEO_MULTICAST, "video_multicast_v2"),
+            (AUDIO_MULTICAST, "audio_multicast_v2"),
             (ON_PROGRAM, "on_program"),
             (ON_PREVIEW, "on_preview"),
             (REASON, "reason"),

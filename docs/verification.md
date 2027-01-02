@@ -123,6 +123,23 @@ Every state in [`scope.md`](scope.md) is one of four things, and this page says 
 Run them all with `cargo test --workspace --all-features`. The async scenario needs one
 of the runtime features; CI runs the whole matrix.
 
+### Media carriers
+
+The default carrier remains inline. The opt-in carriers and their local evidence:
+
+- `session::tests::a_multi_tcp_session_carries_a_picture_and_audio`, `two_multi_tcp_receivers_get_the_same_picture`, `a_multi_tcp_offer_falls_back_to_inline_when_the_source_does_not_allow_it` — multi-TCP loopback video/audio, two receivers and inline fallback.
+- `session::media::multi_tcp::tests::*` — chunk splitting, striped writes across two connections, reassembly and short-chunk refusal.
+- `session::tests::a_udp_unicast_session_carries_a_picture_and_audio` and `session::media::udp::tests::*` — UDP unicast probe/reply, 15+1 FEC single-loss recovery, multi-loss, foreign id and oversized datagram refusal.
+- `session::tests::a_multicast_session_carries_a_picture_and_audio` and `session::media::multicast::tests::*` — announcement round-trip, malformed stream refusal and multicast loopback video/audio.
+- `session::carrier::tests::*` — offer parsing, zero/out-of-range port refusal, and the documented selection order.
+
+Real-peer check (2027-01-02, vMix Pro 30.0.0.25 NDI source `DESKTOP-BUIITN0
+(vMix - Output 1)`): offering only UDP unicast received 1920x1080 video and 48 kHz
+stereo audio; offering multi-TCP + UDP also received video and audio; offering
+multicast only also received, though that probe does not distinguish multicast from
+an inline fallback. The multicast proxy entry shares the full video group, and QUIC
+is not implemented.
+
 ### The bridge example
 
 `cargo run -p avconduit --example bridge` walks the path an external capture

@@ -12,6 +12,7 @@ avconduit-core.workspace = true
 avconduit-net.workspace = true
 if-addrs = "0.15"
 log.workspace = true
+socket2.workspace = true
 
 # The intra picture codec implementation. It lives in its own repository and is
 # pinned to an exact commit so a checkout builds the same bitstream code every time;

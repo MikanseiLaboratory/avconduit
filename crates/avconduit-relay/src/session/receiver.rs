@@ -48,7 +48,8 @@
 //! name. See [`super`] for the full list of gaps.
 
 use std::collections::VecDeque;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -57,13 +58,17 @@ use std::time::{Duration, Instant};
 use avconduit_core::{
     AudioCodec, BitDepth, Codec, ColorDescription, ConduitError, EncodedAudio, EncodedFrame, Event,
     Kinds, KvmEvent, MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture,
-    PlaneView, ReceiverConfig, ReconnectPolicy, State, Statistics, StreamQuality, StreamStats,
-    VideoFrame, planes_to_rgba8,
+    PlaneView, ReceiverConfig, ReconnectPolicy, RelayCarriers, State, Statistics, StreamQuality,
+    StreamStats, VideoFrame, planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
 use super::audio;
+use super::carrier::TransportOffer;
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
+use super::media::multi_tcp::{ChunkReader, TICK, TcpReassembler};
+use super::media::multicast::{self, MulticastStream};
+use super::media::udp::{UdpReassembler, is_probe, probe_reply};
 use super::xml::{self, Element};
 use crate::codec::{self, Picture, Plane};
 use crate::wire::names;
@@ -179,6 +184,18 @@ struct Shared {
 
     /// Set by [`Receiver::close`] and by the reading thread when it ends.
     closed: AtomicBool,
+
+    /// Media endpoints bound for the current session (multi-TCP today; UDP/QUIC later).
+    media: Mutex<Option<MediaEndpoints>>,
+
+    /// UDP unicast endpoints bound for the current session.
+    udp_media: Mutex<Option<MediaEndpoints>>,
+
+    /// Multicast endpoints joined for the current session.
+    multicast_media: Mutex<Option<MediaEndpoints>>,
+
+    /// A multicast announcement waiting for the reading loop to join its groups.
+    pending_multicast: Mutex<Option<Vec<MulticastStream>>>,
 
     /// What the peer has told us about itself.
     peer: Mutex<Peer>,
@@ -302,6 +319,10 @@ impl Receiver {
             writer: Mutex::new(None),
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
+            media: Mutex::new(None),
+            udp_media: Mutex::new(None),
+            multicast_media: Mutex::new(None),
+            pending_multicast: Mutex::new(None),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
             own_remote_input,
@@ -519,6 +540,10 @@ impl Receiver {
         }
 
         self.shared.events.close();
+        *lock(&self.shared.media) = None;
+        *lock(&self.shared.udp_media) = None;
+        *lock(&self.shared.multicast_media) = None;
+        *lock(&self.shared.pending_multicast) = None;
 
         if let Some(reader) = lock(&self.reader).take() {
             let _ = reader.join();
@@ -712,9 +737,10 @@ fn connect_within_budget(target: &str) -> Result<TcpStream, ConduitError> {
 fn open_session(
     target: &str,
     config: &ReceiverConfig,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> Result<Connection, ConduitError> {
     let stream = connect_within_budget(target)?;
+    let peer_ip = stream.peer_addr().map_err(ConduitError::Io)?.ip();
     let mut connection = Connection::new(stream, Limits::DEFAULT)?;
 
     // A new session answers the source's remote-input element once more, even though
@@ -735,19 +761,385 @@ fn open_session(
         Kind::Control,
         &xml::video(xml::Quality::from_stream(quality)),
     )?;
+
+    let mut offer = TransportOffer::default();
+    let endpoints = if config.carriers.contains(RelayCarriers::MULTI_TCP) {
+        match start_multi_tcp(shared, config, peer_ip) {
+            Ok((video, audio, endpoints)) => {
+                offer.tcp = Some((video, audio));
+                Some(endpoints)
+            }
+            Err(error) => {
+                log::warn!("multi-TCP endpoint could not start: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    *lock(&shared.media) = endpoints;
+
+    let udp_endpoints = if config.carriers.contains(RelayCarriers::UDP_UNICAST) {
+        match start_udp_unicast(shared, config) {
+            Ok((udp, endpoints)) => {
+                offer.udp = Some(udp);
+                Some(endpoints)
+            }
+            Err(error) => {
+                log::warn!("UDP unicast endpoint could not start: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    *lock(&shared.udp_media) = udp_endpoints;
+    if config.carriers.contains(RelayCarriers::UDP_MULTICAST) {
+        offer.multicast = true;
+    }
+
     connection.write_text(
         Kind::Control,
-        // §3.7: with no transport attribute this selects the inline carrier, the only
-        // carrier this layer implements (transport.md §2.2).
-        &xml::enabled_streams(
+        &xml::enabled_streams_with_offer(
             config.kinds.contains(Kinds::VIDEO),
             config.kinds.contains(Kinds::AUDIO),
             true,
+            &offer,
         ),
     )?;
     connection.write_text(Kind::Control, &xml::tally(false, false))?;
 
     Ok(connection)
+}
+
+/// Media endpoints bound for one control session. Dropping it stops the accept
+/// threads and joins them.
+struct MediaEndpoints {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Drop for MediaEndpoints {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Binds the video and audio multi-TCP listeners for one session and returns their
+/// ports with the endpoint handle.
+fn start_multi_tcp(
+    shared: &Arc<Shared>,
+    config: &ReceiverConfig,
+    peer_ip: IpAddr,
+) -> std::io::Result<(u16, u16, MediaEndpoints)> {
+    let bind_ip = config
+        .interface
+        .map(IpAddr::V4)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let video = TcpListener::bind(SocketAddr::new(bind_ip, 0))?;
+    let audio = TcpListener::bind(SocketAddr::new(bind_ip, 0))?;
+    let video_port = video.local_addr()?.port();
+    let audio_port = audio.local_addr()?.port();
+    video.set_nonblocking(true)?;
+    audio.set_nonblocking(true)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+
+    for listener in [video, audio] {
+        let shared = Arc::clone(shared);
+        let stop = Arc::clone(&stop);
+        threads.push(
+            thread::Builder::new()
+                .name("nct-multitcp-accept".into())
+                .spawn(move || {
+                    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, peer)) => {
+                                if peer.ip() != peer_ip || served.load(Ordering::Relaxed) >= 4 {
+                                    continue;
+                                }
+                                let shared = Arc::clone(&shared);
+                                let stop = Arc::clone(&stop);
+                                let served = Arc::clone(&served);
+                                served.fetch_add(1, Ordering::Relaxed);
+                                let _ = thread::Builder::new()
+                                    .name("nct-multitcp-pair".into())
+                                    .spawn(move || {
+                                        serve_multi_tcp_pair(stream, peer, shared, stop);
+                                        served.fetch_sub(1, Ordering::Relaxed);
+                                    });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            Err(error) => {
+                                log::warn!("multi-TCP accept failed: {error}");
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                })?,
+        );
+    }
+
+    Ok((video_port, audio_port, MediaEndpoints { stop, threads }))
+}
+
+static NEXT_UDP_ID: AtomicU64 = AtomicU64::new(0x9e37_79b9);
+
+fn next_udp_stream_id() -> u32 {
+    let counter = NEXT_UDP_ID.fetch_add(0x9e37_79b9, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or_default();
+    ((counter ^ now.rotate_left(17)) as u32) | 1
+}
+
+/// Binds the video and audio UDP unicast sockets for one session and returns the
+/// ports and stream identifiers with the endpoint handle.
+type UdpStreams = ((u16, u32), (u16, u32));
+
+fn start_udp_unicast(
+    shared: &Arc<Shared>,
+    config: &ReceiverConfig,
+) -> std::io::Result<(UdpStreams, MediaEndpoints)> {
+    let bind_ip = config
+        .interface
+        .map(IpAddr::V4)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    let mut streams = Vec::new();
+
+    for _ in 0..2 {
+        let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+        let port = socket.local_addr()?.port();
+        let id = next_udp_stream_id();
+        streams.push((port, id));
+
+        let shared = Arc::clone(shared);
+        let stop = Arc::clone(&stop);
+        threads.push(
+            thread::Builder::new()
+                .name("nct-udp-in".into())
+                .spawn(move || {
+                    receive_udp_stream(socket, id, shared, stop, true);
+                })?,
+        );
+    }
+
+    Ok(((streams[0], streams[1]), MediaEndpoints { stop, threads }))
+}
+
+/// Answers probes and reassembles one UDP media stream into frames.
+fn receive_udp_stream(
+    socket: UdpSocket,
+    id: u32,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    answer_probes: bool,
+) {
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut reassembler = UdpReassembler::new(id, Limits::DEFAULT);
+    let mut buffer = vec![0u8; 65_536];
+    let mut out = Vec::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) => {
+                let datagram = &buffer[..length];
+                if answer_probes && is_probe(datagram, &[id]) {
+                    if let Ok(probe) = <&[u8; 7]>::try_from(datagram) {
+                        let _ = socket.send_to(&probe_reply(probe), from);
+                    }
+                    continue;
+                }
+
+                reassembler.push(datagram, &mut out);
+                for frame in out.drain(..) {
+                    match frame {
+                        Ok(frame) => {
+                            let _ = handle_frame(frame, &shared);
+                        }
+                        Err(error) => {
+                            log::warn!("ignoring a malformed UDP media message: {error}");
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => {
+                log::debug!("UDP receive failed: {error}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Joins the announced multicast streams and starts one receive thread per stream.
+fn start_multicast_endpoints(
+    shared: &Arc<Shared>,
+    streams: &[MulticastStream],
+    config: &ReceiverConfig,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    let (mut have_video, mut have_audio) = (false, false);
+
+    for stream in streams {
+        let is_video = match stream.kind.as_str() {
+            names::STREAM_TYPE_FULL if !have_video => {
+                have_video = true;
+                true
+            }
+            names::STREAM_TYPE_AUDIO if !have_audio => {
+                have_audio = true;
+                false
+            }
+            _ => continue,
+        };
+        let _ = is_video;
+
+        match multicast::join_stream(stream, config.interface) {
+            Ok(socket) => {
+                let shared = Arc::clone(shared);
+                let stop = Arc::clone(&stop);
+                let id = stream.id;
+                match thread::Builder::new()
+                    .name("nct-multicast-in".into())
+                    .spawn(move || receive_udp_stream(socket, id, shared, stop, false))
+                {
+                    Ok(thread) => threads.push(thread),
+                    Err(error) => log::warn!("multicast receive thread failed: {error}"),
+                }
+            }
+            Err(error) => log::warn!("multicast join for {} failed: {error}", stream.address),
+        }
+    }
+
+    *lock(&shared.multicast_media) = if threads.is_empty() {
+        None
+    } else {
+        Some(MediaEndpoints { stop, threads })
+    };
+}
+
+/// Serves one accepted sender connection: dial back to its source port, write the
+/// tick on the accepted connection, and merge both chunk streams into one reassembler.
+fn serve_multi_tcp_pair(
+    mut accepted: TcpStream,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+) {
+    let callback = match TcpStream::connect_timeout(&peer, Duration::from_secs(3)) {
+        Ok(stream) => stream,
+        Err(error) => {
+            log::debug!("multi-TCP callback to {peer} failed: {error}");
+            return;
+        }
+    };
+
+    if let Err(error) = accepted.write_all(&TICK) {
+        log::debug!("multi-TCP tick write to {peer} failed: {error}");
+        return;
+    }
+
+    for stream in [&accepted, &callback] {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reassembler = Arc::new(Mutex::new(TcpReassembler::new(Limits::DEFAULT)));
+
+    let first_done = Arc::clone(&done);
+    let first_reassembler = Arc::clone(&reassembler);
+    let first_shared = Arc::clone(&shared);
+    let first_stop = Arc::clone(&stop);
+    let reader = thread::Builder::new()
+        .name("nct-multitcp-reader".into())
+        .spawn(move || {
+            read_multi_tcp_stream(
+                accepted,
+                first_shared,
+                first_stop,
+                first_done,
+                first_reassembler,
+            );
+        });
+
+    read_multi_tcp_stream(callback, shared, stop, done, reassembler);
+
+    if let Ok(handle) = reader {
+        let _ = handle.join();
+    }
+}
+
+/// Reads chunks from one of the two connections of a multi-TCP pair and feeds the
+/// shared reassembler. A read timeout resumes the same chunk.
+fn read_multi_tcp_stream(
+    stream: TcpStream,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    reassembler: Arc<Mutex<TcpReassembler>>,
+) {
+    let mut reader = ChunkReader::new(stream);
+
+    while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
+        let chunk = match reader.read_chunk() {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                log::debug!("multi-TCP read failed: {error}");
+                break;
+            }
+        };
+
+        let mut frames = Vec::new();
+        let result = {
+            let mut guard = lock(&reassembler);
+            guard.push(chunk, &mut frames)
+        };
+        if let Err(error) = result {
+            log::warn!("multi-TCP reassembly failed: {error}");
+            break;
+        }
+        for frame in frames {
+            match frame {
+                Ok(frame) => {
+                    let _ = handle_frame(frame, &shared);
+                }
+                Err(error) => log::warn!("ignoring a malformed multi-TCP message: {error}"),
+            }
+        }
+    }
+
+    done.store(true, Ordering::Relaxed);
 }
 
 /// Reads frames, follows a routing redirect, and reconnects with a backoff when the
@@ -772,11 +1164,17 @@ fn read_loop(
             }
 
             match connection.read_frame_within(SESSION_POLL) {
-                Ok(Wait::Frame(frame)) => match handle_frame(frame, &shared) {
-                    Step::Continue => {}
-                    Step::Redirect => break,
-                    Step::Stop => break 'session,
-                },
+                Ok(Wait::Frame(frame)) => {
+                    let step = handle_frame(frame, &shared);
+                    if let Some(streams) = lock(&shared.pending_multicast).take() {
+                        start_multicast_endpoints(&shared, &streams, &config);
+                    }
+                    match step {
+                        Step::Continue => {}
+                        Step::Redirect => break,
+                        Step::Stop => break 'session,
+                    }
+                }
                 Ok(Wait::Idle) => {}
                 Ok(Wait::End) => {
                     // End of stream at a frame boundary is a clean end (§4.4), not an
@@ -856,6 +1254,11 @@ fn read_loop(
         }
     }
 
+    *lock(&shared.media) = None;
+    *lock(&shared.udp_media) = None;
+    *lock(&shared.multicast_media) = None;
+    *lock(&shared.pending_multicast) = None;
+
     if !shared.closed.swap(true, Ordering::Relaxed) {
         push_event(&shared, Event::State(State::Disconnected));
     }
@@ -931,6 +1334,12 @@ fn handle_frame(frame: Frame, shared: &Shared) -> Step {
 
                 if is_control {
                     match Element::parse(text.as_bytes()) {
+                        Ok(element) if element.name() == names::MULTICAST_ANNOUNCEMENT => {
+                            *lock(&shared.pending_multicast) =
+                                Some(multicast::parse_announcement(text));
+
+                            Step::Continue
+                        }
                         Ok(element) => handle_text(&element, shared),
                         Err(error) => {
                             log::warn!("ignoring a malformed text message: {error}");
@@ -1527,6 +1936,10 @@ mod tests {
             writer: Mutex::new(None),
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
+            media: Mutex::new(None),
+            udp_media: Mutex::new(None),
+            multicast_media: Mutex::new(None),
+            pending_multicast: Mutex::new(None),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
             own_remote_input: None,

@@ -183,6 +183,8 @@ requires live in a `wire` module and are exempt.
 | Command | What it proves |
 |---|---|
 | `cargo test --workspace --all-features` | The library's own behaviour, including the loopback session |
+| `cargo test -p avconduit-relay --lib session::media` | multi-TCP, UDP/FEC and multicast framing primitives |
+| `cargo test -p avconduit-relay --lib session::tests` | Session loopback tests, including the opt-in multi-TCP, UDP unicast and multicast carriers |
 | `cargo test -p avconduit-relay --test properties` | Parsers never panic on arbitrary input; round trips close |
 | `cargo test -p avconduit-relay --test fuzz_corpus` | Mutated streams are refused, never a panic, on every platform |
 | `cargo test -p avconduit-core --test properties` | Frame validation and the colour kernel hold on arbitrary input |

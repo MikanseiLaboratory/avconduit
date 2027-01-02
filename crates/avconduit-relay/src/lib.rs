@@ -2,15 +2,16 @@
 //!
 //! The wire format is documented in `docs/protocol/`: [`wire`] holds the
 //! container and picture headers, [`codec`] the intra picture decoder and
-//! [`container`] joins them into a frame. [`session`] carries them over one TCP
-//! connection: a receiver dials an `ip:port` target and a source listens on a local
-//! port, with the opening sequences, framing and inline media of `control.md` and
-//! `transport.md`. [`discovery`] makes a published source findable and keeps a
-//! browser's resolved addresses; [`discovery::server`] is the central registry a
-//! network without multicast can use instead, with its client next to it.
+//! [`container`] joins them into a frame. [`session`] carries them over the
+//! control connection or one of the out-of-band media carriers: a receiver dials an
+//! `ip:port` target and a source listens on a local port, with the opening
+//! sequences, framing and media of `control.md` and `transport.md`. [`discovery`]
+//! makes a published source findable and keeps a browser's resolved addresses;
+//! [`discovery::server`] is the central registry a network without multicast can
+//! use instead, with its client next to it.
 //!
-//! The out-of-band media carriers and the link are not written yet; the gaps are
-//! listed in [`session`].
+//! Inline, multi-TCP, UDP unicast and UDP multicast (with 15 + 1 FEC) are built.
+//! The QUIC link is not; the remaining gaps are listed in [`session`].
 
 #![warn(missing_docs)]
 
@@ -68,13 +69,13 @@ impl BackendFactory for Relay {
         let address = std::net::SocketAddr::new(std::net::IpAddr::V4(interface), 0);
         // UNVERIFIED: SenderConfig has no port and this layer does not announce, so
         // the source takes an ephemeral port and a caller reads `local_addr`.
-        let sender = match &config.routing {
-            Some(target) => session::Sender::bind_router_named(address, name, target.clone())?,
-            None if config.accepts_input => {
-                session::Sender::bind_named_accepting_input(address, name)?
-            }
-            None => session::Sender::bind_named(address, name)?,
-        };
+        let sender = session::Sender::bind_configured(
+            address,
+            name,
+            config.routing.clone(),
+            config.accepts_input,
+            config.carriers,
+        )?;
 
         // Announce only once the port is known: the record carries it, and a source
         // nobody can resolve is the same as no source.

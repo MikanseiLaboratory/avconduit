@@ -20,6 +20,11 @@ Five carriers exist. They all carry the *same* media message; only the envelope 
 | UDP multicast | identical to UDP unicast, sent to a group with TTL 1 | datagram |
 | QUIC (the link) | 4-byte stream type, then 4-byte length, then the message | reliable, ordered per stream |
 
+**Implementation status in avconduit:** inline, multi-TCP, UDP unicast and UDP
+multicast with 15 + 1 FEC are implemented (`crates/avconduit-relay/src/session/media/`).
+The QUIC link is not built. The multicast proxy entry currently shares the full-video
+stream, and the new carriers have loopback coverage but not real-peer interop yet.
+
 `source: core/idn-open-protocol/src/transport/mod.rs`
 `source: core/idn-open-protocol/src/transport/udp.rs`
 `source: core/idn-open-protocol/src/transport/tcp.rs`

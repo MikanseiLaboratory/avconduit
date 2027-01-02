@@ -480,6 +480,137 @@ impl Connection {
     }
 }
 
+/// Builds one complete picture message for an out-of-band carrier.
+pub(crate) fn picture_message(
+    header: &PictureHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, ConduitError> {
+    let mut extension = header.encode();
+    scramble::scramble_header(Kind::Video, MEDIA_VERSION, &mut extension, payload.len());
+    container_bytes(Kind::Video, MEDIA_VERSION, true, &extension, payload)
+}
+
+/// Builds one complete picture message for the multicast carrier, which is not scrambled.
+#[allow(dead_code)] // used by the multicast integration in the next step
+pub(crate) fn picture_message_plain(
+    header: &PictureHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, ConduitError> {
+    container_bytes(Kind::Video, MEDIA_VERSION, false, &header.encode(), payload)
+}
+
+/// Builds one complete audio message for an out-of-band carrier.
+pub(crate) fn audio_message(
+    header: &super::audio::AudioHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, ConduitError> {
+    let mut extension = header.encode();
+    scramble::scramble_header(Kind::Audio, AUDIO_VERSION, &mut extension, payload.len());
+    container_bytes(Kind::Audio, AUDIO_VERSION, true, &extension, payload)
+}
+
+/// Builds one complete audio message for the multicast carrier, which is not scrambled.
+#[allow(dead_code)] // used by the multicast integration in the next step
+pub(crate) fn audio_message_plain(
+    header: &super::audio::AudioHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, ConduitError> {
+    container_bytes(Kind::Audio, AUDIO_VERSION, false, &header.encode(), payload)
+}
+
+fn container_bytes(
+    kind: Kind,
+    version: u16,
+    scrambled: bool,
+    extension: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, ConduitError> {
+    if extension.len() > MAX_HEADER_LEN {
+        return Err(ConduitError::Invalid(
+            "extension header is above the protocol limit (control.md §5.3)",
+        ));
+    }
+    if payload.len() > MAX_DATA_LEN {
+        return Err(ConduitError::Invalid(
+            "payload is above the protocol limit (control.md §5.3)",
+        ));
+    }
+
+    let header = FrameHeader {
+        kind,
+        version,
+        scrambled,
+        header_len: u32::try_from(extension.len())
+            .map_err(|_| ConduitError::Invalid("extension header is too long"))?,
+        data_len: u32::try_from(payload.len())
+            .map_err(|_| ConduitError::Invalid("payload is too long"))?,
+    }
+    .encode();
+
+    let mut message = Vec::with_capacity(HEADER_LEN + extension.len() + payload.len());
+    message.extend_from_slice(&header);
+    message.extend_from_slice(extension);
+    message.extend_from_slice(payload);
+    Ok(message)
+}
+
+/// Decodes one complete media message from an out-of-band carrier.
+///
+/// The carriers reassemble a whole message before calling this: the fixed header,
+/// the extension header and the payload are checked against `limits` and the
+/// header's scramble bit is applied exactly as it is for the inline connection.
+pub(crate) fn decode_message(bytes: &[u8], limits: Limits) -> Result<Frame, ConduitError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(ConduitError::Invalid(
+            "a media message is shorter than its fixed header",
+        ));
+    }
+
+    let mut fixed = [0u8; HEADER_LEN];
+    fixed.copy_from_slice(&bytes[..HEADER_LEN]);
+    let header = FrameHeader::parse(&fixed)?;
+    let header_len = usize::try_from(header.header_len)
+        .map_err(|_| ConduitError::Invalid("extension header length does not fit memory"))?;
+    let data_len = usize::try_from(header.data_len)
+        .map_err(|_| ConduitError::Invalid("payload length does not fit memory"))?;
+
+    if header_len > limits.max_header_len {
+        return Err(ConduitError::Invalid(
+            "extension header is above the read limit (control.md §5.3)",
+        ));
+    }
+    if data_len > limits.max_data_len {
+        return Err(ConduitError::Invalid(
+            "payload is above the read limit (control.md §5.3)",
+        ));
+    }
+    if bytes.len() != HEADER_LEN + header_len + data_len {
+        return Err(ConduitError::Invalid(
+            "a media message's length disagrees with its header",
+        ));
+    }
+
+    let mut extension = bytes[HEADER_LEN..HEADER_LEN + header_len].to_vec();
+    let mut payload = bytes[HEADER_LEN + header_len..].to_vec();
+
+    if header.scrambled {
+        scramble::descramble(header.kind, header.version, &mut extension, &mut payload);
+    }
+
+    let frame = Frame {
+        kind: header.kind,
+        version: header.version,
+        extension,
+        payload,
+    };
+
+    if frame.is_text() {
+        let _ = frame.text()?;
+    }
+
+    Ok(frame)
+}
+
 /// Whether an I/O error means "the read timed out" rather than "the stream failed".
 fn is_timeout(error: &io::Error) -> bool {
     matches!(
