@@ -480,6 +480,64 @@ impl Connection {
     }
 }
 
+/// Decodes one complete media message from an out-of-band carrier.
+///
+/// The carriers reassemble a whole message before calling this: the fixed header,
+/// the extension header and the payload are checked against `limits` and the
+/// header's scramble bit is applied exactly as it is for the inline connection.
+#[allow(dead_code)] // used by the carrier integration in the next step
+pub(crate) fn decode_message(bytes: &[u8], limits: Limits) -> Result<Frame, ConduitError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(ConduitError::Invalid(
+            "a media message is shorter than its fixed header",
+        ));
+    }
+
+    let mut fixed = [0u8; HEADER_LEN];
+    fixed.copy_from_slice(&bytes[..HEADER_LEN]);
+    let header = FrameHeader::parse(&fixed)?;
+    let header_len = usize::try_from(header.header_len)
+        .map_err(|_| ConduitError::Invalid("extension header length does not fit memory"))?;
+    let data_len = usize::try_from(header.data_len)
+        .map_err(|_| ConduitError::Invalid("payload length does not fit memory"))?;
+
+    if header_len > limits.max_header_len {
+        return Err(ConduitError::Invalid(
+            "extension header is above the read limit (control.md §5.3)",
+        ));
+    }
+    if data_len > limits.max_data_len {
+        return Err(ConduitError::Invalid(
+            "payload is above the read limit (control.md §5.3)",
+        ));
+    }
+    if bytes.len() != HEADER_LEN + header_len + data_len {
+        return Err(ConduitError::Invalid(
+            "a media message's length disagrees with its header",
+        ));
+    }
+
+    let mut extension = bytes[HEADER_LEN..HEADER_LEN + header_len].to_vec();
+    let mut payload = bytes[HEADER_LEN + header_len..].to_vec();
+
+    if header.scrambled {
+        scramble::descramble(header.kind, header.version, &mut extension, &mut payload);
+    }
+
+    let frame = Frame {
+        kind: header.kind,
+        version: header.version,
+        extension,
+        payload,
+    };
+
+    if frame.is_text() {
+        let _ = frame.text()?;
+    }
+
+    Ok(frame)
+}
+
 /// Whether an I/O error means "the read timed out" rather than "the stream failed".
 fn is_timeout(error: &io::Error) -> bool {
     matches!(

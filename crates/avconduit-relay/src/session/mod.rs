@@ -189,6 +189,7 @@ pub mod audio;
 mod carrier;
 pub mod encoder;
 pub mod frame;
+mod media;
 pub mod receiver;
 pub mod sender;
 pub mod xml;
