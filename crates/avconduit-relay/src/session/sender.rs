@@ -51,7 +51,7 @@
 //! accepts are the same setting.
 
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -63,11 +63,13 @@ use avconduit_core::{
     TallyState, VideoFrame,
 };
 use avconduit_net::Queue;
+use socket2::{Domain, Socket, Type};
 
 use super::audio;
 use super::carrier::{Carrier, TransportOffer, carrier_order};
 use super::encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
-use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
+use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait, audio_message, picture_message};
+use super::media::multi_tcp::write_striped;
 use super::xml::{self, Element};
 use crate::wire::names;
 use crate::wire::{Field, Kind, Layout, PictureHeader, color, kvm};
@@ -221,6 +223,9 @@ struct Session {
     /// The tally this receiver last asked for.
     tally: Mutex<Tally>,
 
+    /// The multi-TCP media path, when this session selected it.
+    multi_tcp: Mutex<Option<MultiTcpPath>>,
+
     /// The stream this receiver last asked for (`control.md` §3.7).
     quality: Mutex<StreamQuality>,
 
@@ -271,10 +276,98 @@ impl Session {
             writer: Mutex::new(None),
             active: AtomicBool::new(false),
             tally: Mutex::new(Tally::default()),
+            multi_tcp: Mutex::new(None),
             quality: Mutex::new(StreamQuality::Full),
             remote_input: Mutex::new(None),
         }
     }
+}
+
+/// The two connections of one multi-TCP media type and its running sequence number.
+struct MultiTcpPath {
+    video: [TcpStream; 2],
+    audio: [TcpStream; 2],
+    video_seq: u32,
+    audio_seq: u32,
+}
+
+impl MultiTcpPath {
+    fn connect(ip: IpAddr, video_port: u16, audio_port: u16) -> io::Result<Self> {
+        Ok(Self {
+            video: tcp_pair(ip, video_port)?,
+            audio: tcp_pair(ip, audio_port)?,
+            video_seq: 0,
+            audio_seq: 0,
+        })
+    }
+
+    fn send_video(&mut self, message: &[u8]) -> io::Result<()> {
+        write_striped(&mut self.video, message, &mut self.video_seq)
+    }
+
+    fn send_audio(&mut self, message: &[u8]) -> io::Result<()> {
+        write_striped(&mut self.audio, message, &mut self.audio_seq)
+    }
+}
+
+/// Opens the two connections of one multi-TCP media type: connect to the receiver
+/// from a local port this side also listens on, then accept the receiver's callback
+/// to that port.
+fn tcp_pair(ip: IpAddr, port: u16) -> io::Result<[TcpStream; 2]> {
+    let make = || -> io::Result<Socket> {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(socket2::Protocol::TCP))?;
+        socket.set_reuse_address(true)?;
+        Ok(socket)
+    };
+
+    let listener = make()?;
+    listener.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).into())?;
+    let local = listener
+        .local_addr()?
+        .as_socket()
+        .ok_or_else(|| io::Error::other("multi-TCP local address is not IP"))?;
+    let connector = make()?;
+
+    if cfg!(target_os = "linux") {
+        connector.bind(&local.into())?;
+        listener.listen(4)?;
+    } else {
+        listener.listen(4)?;
+        connector.bind(&local.into())?;
+    }
+
+    connector.connect_timeout(&SocketAddr::new(ip, port).into(), Duration::from_secs(5))?;
+    let first: TcpStream = connector.into();
+    let listener: TcpListener = listener.into();
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let second = loop {
+        match listener.accept() {
+            Ok((stream, from)) if from.ip() == ip => break stream,
+            Ok(_) if Instant::now() < deadline => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "multi-TCP: the receiver did not connect back",
+                ));
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+
+    second.set_nonblocking(false)?;
+    for stream in [&first, &second] {
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    }
+
+    Ok([first, second])
 }
 
 impl Sender {
@@ -781,6 +874,7 @@ impl Shared {
     /// the reading side.
     fn retire(&self, session: &Arc<Session>) {
         session.active.store(false, Ordering::Relaxed);
+        *lock(&session.multi_tcp) = None;
 
         if let Some(connection) = lock(&session.writer).take() {
             // §4.4: never write on after a partial write; shutting the socket down
@@ -809,6 +903,7 @@ impl Shared {
     fn shutdown_sessions(&self) {
         for session in self.snapshot() {
             session.active.store(false, Ordering::Relaxed);
+            *lock(&session.multi_tcp) = None;
 
             if let Some(connection) = lock(&session.writer).take() {
                 connection.shutdown();
@@ -865,15 +960,30 @@ impl Sender {
             ..audio::AudioHeader::fowt(samples as u32, u32::from(frame.channels()), frame.rate())
         };
         let mut written = 0u64;
+        let any_multi_tcp = sessions
+            .iter()
+            .any(|session| lock(&session.multi_tcp).is_some());
+        let message = if any_multi_tcp {
+            Some(audio_message(&header, &payload)?)
+        } else {
+            None
+        };
 
         for session in sessions {
             if !session.active.load(Ordering::Relaxed) {
                 continue;
             }
 
-            let result = lock(&session.writer)
-                .as_mut()
-                .map(|connection| connection.write_audio(&header, &payload));
+            let result = if let Some(path) = lock(&session.multi_tcp).as_mut() {
+                Some(
+                    path.send_audio(message.as_deref().expect("built for a multi-TCP session"))
+                        .map_err(ConduitError::Io),
+                )
+            } else {
+                lock(&session.writer)
+                    .as_mut()
+                    .map(|connection| connection.write_audio(&header, &payload))
+            };
 
             match result {
                 Some(Ok(())) => written += 1,
@@ -935,6 +1045,14 @@ impl MediaSink for Sender {
         let index = self.shared.frame_index.fetch_add(1, Ordering::Relaxed);
         let header = picture_header(frame, &encoded, index, quality);
         let mut written = 0u64;
+        let any_multi_tcp = sessions
+            .iter()
+            .any(|session| lock(&session.multi_tcp).is_some());
+        let message = if any_multi_tcp {
+            Some(picture_message(&header, &encoded.payload)?)
+        } else {
+            None
+        };
 
         for session in sessions {
             if !session.active.load(Ordering::Relaxed) {
@@ -942,9 +1060,16 @@ impl MediaSink for Sender {
                 continue;
             }
 
-            let result = lock(&session.writer)
-                .as_mut()
-                .map(|connection| connection.write_picture(&header, &encoded.payload));
+            let result = if let Some(path) = lock(&session.multi_tcp).as_mut() {
+                Some(
+                    path.send_video(message.as_deref().expect("built for a multi-TCP session"))
+                        .map_err(ConduitError::Io),
+                )
+            } else {
+                lock(&session.writer)
+                    .as_mut()
+                    .map(|connection| connection.write_picture(&header, &encoded.payload))
+            };
 
             match result {
                 Some(Ok(())) => written += 1,
@@ -1028,15 +1153,30 @@ impl MediaSink for Sender {
             metadata: String::new(),
         };
         let mut written = 0u64;
+        let any_multi_tcp = sessions
+            .iter()
+            .any(|session| lock(&session.multi_tcp).is_some());
+        let message = if any_multi_tcp {
+            Some(picture_message(&header, &frame.data)?)
+        } else {
+            None
+        };
 
         for session in sessions {
             if !session.active.load(Ordering::Relaxed) {
                 continue;
             }
 
-            let result = lock(&session.writer)
-                .as_mut()
-                .map(|connection| connection.write_picture(&header, &frame.data));
+            let result = if let Some(path) = lock(&session.multi_tcp).as_mut() {
+                Some(
+                    path.send_video(message.as_deref().expect("built for a multi-TCP session"))
+                        .map_err(ConduitError::Io),
+                )
+            } else {
+                lock(&session.writer)
+                    .as_mut()
+                    .map(|connection| connection.write_picture(&header, &frame.data))
+            };
 
             match result {
                 Some(Ok(())) => written += 1,
@@ -1103,15 +1243,30 @@ impl MediaSink for Sender {
         }
 
         let mut written = 0u64;
+        let any_multi_tcp = sessions
+            .iter()
+            .any(|session| lock(&session.multi_tcp).is_some());
+        let message = if any_multi_tcp {
+            Some(audio_message(&header, &unit.data)?)
+        } else {
+            None
+        };
 
         for session in sessions {
             if !session.active.load(Ordering::Relaxed) {
                 continue;
             }
 
-            let result = lock(&session.writer)
-                .as_mut()
-                .map(|connection| connection.write_audio(&header, &unit.data));
+            let result = if let Some(path) = lock(&session.multi_tcp).as_mut() {
+                Some(
+                    path.send_audio(message.as_deref().expect("built for a multi-TCP session"))
+                        .map_err(ConduitError::Io),
+                )
+            } else {
+                lock(&session.writer)
+                    .as_mut()
+                    .map(|connection| connection.write_audio(&header, &unit.data))
+            };
 
             match result {
                 Some(Ok(())) => written += 1,
@@ -1573,18 +1728,46 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                         log::debug!("receiver offered only the inline carrier");
                     }
 
-                    for carrier in order.iter().filter(|carrier| **carrier != Carrier::Inline) {
-                        log::debug!(
-                            "receiver offered {}; that carrier is not built yet, trying the next",
-                            carrier.label()
-                        );
+                    let mut selected = Carrier::Inline;
+                    let mut built = false;
+
+                    for carrier in order.iter().copied() {
+                        match carrier {
+                            Carrier::MultiTcp => {
+                                let Some((video_port, audio_port)) = offer.tcp else {
+                                    continue;
+                                };
+
+                                match MultiTcpPath::connect(
+                                    session.peer.ip(),
+                                    video_port,
+                                    audio_port,
+                                ) {
+                                    Ok(path) => {
+                                        *lock(&session.multi_tcp) = Some(path);
+                                        selected = Carrier::MultiTcp;
+                                        built = true;
+                                        break;
+                                    }
+                                    Err(error) => log::debug!(
+                                        "multi-TCP to {} failed: {error}; trying the next carrier",
+                                        session.peer
+                                    ),
+                                }
+                            }
+                            Carrier::Inline => {
+                                *lock(&session.multi_tcp) = None;
+                                selected = Carrier::Inline;
+                                built = true;
+                                break;
+                            }
+                            other => log::debug!(
+                                "receiver offered {}; that carrier is not built yet, trying the next",
+                                other.label()
+                            ),
+                        }
                     }
 
-                    let selected = order
-                        .iter()
-                        .copied()
-                        .find(|carrier| *carrier == Carrier::Inline)
-                        .unwrap_or(Carrier::Inline);
                     log::debug!(
                         "receiver {} selected the {} carrier",
                         session.peer,
@@ -1597,7 +1780,9 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                         );
                     }
 
-                    session.active.store(video || audio, Ordering::Relaxed);
+                    session
+                        .active
+                        .store((video || audio) && built, Ordering::Relaxed);
 
                     true
                 }

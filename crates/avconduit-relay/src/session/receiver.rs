@@ -48,7 +48,8 @@
 //! name. See [`super`] for the full list of gaps.
 
 use std::collections::VecDeque;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -57,13 +58,15 @@ use std::time::{Duration, Instant};
 use avconduit_core::{
     AudioCodec, BitDepth, Codec, ColorDescription, ConduitError, EncodedAudio, EncodedFrame, Event,
     Kinds, KvmEvent, MediaSource, Metadata, PeerInfo, PictureInfo, PixelFormat, PlanarPicture,
-    PlaneView, ReceiverConfig, ReconnectPolicy, State, Statistics, StreamQuality, StreamStats,
-    VideoFrame, planes_to_rgba8,
+    PlaneView, ReceiverConfig, ReconnectPolicy, RelayCarriers, State, Statistics, StreamQuality,
+    StreamStats, VideoFrame, planes_to_rgba8,
 };
 use avconduit_net::Queue;
 
 use super::audio;
+use super::carrier::TransportOffer;
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
+use super::media::multi_tcp::{ChunkReader, TICK, TcpReassembler};
 use super::xml::{self, Element};
 use crate::codec::{self, Picture, Plane};
 use crate::wire::names;
@@ -179,6 +182,9 @@ struct Shared {
 
     /// Set by [`Receiver::close`] and by the reading thread when it ends.
     closed: AtomicBool,
+
+    /// Media endpoints bound for the current session (multi-TCP today; UDP/QUIC later).
+    media: Mutex<Option<MediaEndpoints>>,
 
     /// What the peer has told us about itself.
     peer: Mutex<Peer>,
@@ -302,6 +308,7 @@ impl Receiver {
             writer: Mutex::new(None),
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
+            media: Mutex::new(None),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
             own_remote_input,
@@ -519,6 +526,7 @@ impl Receiver {
         }
 
         self.shared.events.close();
+        *lock(&self.shared.media) = None;
 
         if let Some(reader) = lock(&self.reader).take() {
             let _ = reader.join();
@@ -712,9 +720,10 @@ fn connect_within_budget(target: &str) -> Result<TcpStream, ConduitError> {
 fn open_session(
     target: &str,
     config: &ReceiverConfig,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) -> Result<Connection, ConduitError> {
     let stream = connect_within_budget(target)?;
+    let peer_ip = stream.peer_addr().map_err(ConduitError::Io)?.ip();
     let mut connection = Connection::new(stream, Limits::DEFAULT)?;
 
     // A new session answers the source's remote-input element once more, even though
@@ -735,19 +744,222 @@ fn open_session(
         Kind::Control,
         &xml::video(xml::Quality::from_stream(quality)),
     )?;
+
+    let (offer, endpoints) = if config.carriers.contains(RelayCarriers::MULTI_TCP) {
+        match start_multi_tcp(shared, config, peer_ip) {
+            Ok((video, audio, endpoints)) => (
+                TransportOffer {
+                    tcp: Some((video, audio)),
+                    ..TransportOffer::default()
+                },
+                Some(endpoints),
+            ),
+            Err(error) => {
+                log::warn!("multi-TCP endpoint could not start: {error}");
+                (TransportOffer::default(), None)
+            }
+        }
+    } else {
+        (TransportOffer::default(), None)
+    };
+
+    *lock(&shared.media) = endpoints;
+
     connection.write_text(
         Kind::Control,
-        // §3.7: with no transport attribute this selects the inline carrier, the only
-        // carrier this layer implements (transport.md §2.2).
-        &xml::enabled_streams(
+        &xml::enabled_streams_with_offer(
             config.kinds.contains(Kinds::VIDEO),
             config.kinds.contains(Kinds::AUDIO),
             true,
+            &offer,
         ),
     )?;
     connection.write_text(Kind::Control, &xml::tally(false, false))?;
 
     Ok(connection)
+}
+
+/// Media endpoints bound for one control session. Dropping it stops the accept
+/// threads and joins them.
+struct MediaEndpoints {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Drop for MediaEndpoints {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Binds the video and audio multi-TCP listeners for one session and returns their
+/// ports with the endpoint handle.
+fn start_multi_tcp(
+    shared: &Arc<Shared>,
+    config: &ReceiverConfig,
+    peer_ip: IpAddr,
+) -> std::io::Result<(u16, u16, MediaEndpoints)> {
+    let bind_ip = config
+        .interface
+        .map(IpAddr::V4)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let video = TcpListener::bind(SocketAddr::new(bind_ip, 0))?;
+    let audio = TcpListener::bind(SocketAddr::new(bind_ip, 0))?;
+    let video_port = video.local_addr()?.port();
+    let audio_port = audio.local_addr()?.port();
+    video.set_nonblocking(true)?;
+    audio.set_nonblocking(true)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+
+    for listener in [video, audio] {
+        let shared = Arc::clone(shared);
+        let stop = Arc::clone(&stop);
+        threads.push(
+            thread::Builder::new()
+                .name("nct-multitcp-accept".into())
+                .spawn(move || {
+                    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, peer)) => {
+                                if peer.ip() != peer_ip || served.load(Ordering::Relaxed) >= 4 {
+                                    continue;
+                                }
+                                let shared = Arc::clone(&shared);
+                                let stop = Arc::clone(&stop);
+                                let served = Arc::clone(&served);
+                                served.fetch_add(1, Ordering::Relaxed);
+                                let _ = thread::Builder::new()
+                                    .name("nct-multitcp-pair".into())
+                                    .spawn(move || {
+                                        serve_multi_tcp_pair(stream, peer, shared, stop);
+                                        served.fetch_sub(1, Ordering::Relaxed);
+                                    });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            Err(error) => {
+                                log::warn!("multi-TCP accept failed: {error}");
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                })?,
+        );
+    }
+
+    Ok((video_port, audio_port, MediaEndpoints { stop, threads }))
+}
+
+/// Serves one accepted sender connection: dial back to its source port, write the
+/// tick on the accepted connection, and merge both chunk streams into one reassembler.
+fn serve_multi_tcp_pair(
+    mut accepted: TcpStream,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+) {
+    let callback = match TcpStream::connect_timeout(&peer, Duration::from_secs(3)) {
+        Ok(stream) => stream,
+        Err(error) => {
+            log::debug!("multi-TCP callback to {peer} failed: {error}");
+            return;
+        }
+    };
+
+    if let Err(error) = accepted.write_all(&TICK) {
+        log::debug!("multi-TCP tick write to {peer} failed: {error}");
+        return;
+    }
+
+    for stream in [&accepted, &callback] {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reassembler = Arc::new(Mutex::new(TcpReassembler::new(Limits::DEFAULT)));
+
+    let first_done = Arc::clone(&done);
+    let first_reassembler = Arc::clone(&reassembler);
+    let first_shared = Arc::clone(&shared);
+    let first_stop = Arc::clone(&stop);
+    let reader = thread::Builder::new()
+        .name("nct-multitcp-reader".into())
+        .spawn(move || {
+            read_multi_tcp_stream(
+                accepted,
+                first_shared,
+                first_stop,
+                first_done,
+                first_reassembler,
+            );
+        });
+
+    read_multi_tcp_stream(callback, shared, stop, done, reassembler);
+
+    if let Ok(handle) = reader {
+        let _ = handle.join();
+    }
+}
+
+/// Reads chunks from one of the two connections of a multi-TCP pair and feeds the
+/// shared reassembler. A read timeout resumes the same chunk.
+fn read_multi_tcp_stream(
+    stream: TcpStream,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    reassembler: Arc<Mutex<TcpReassembler>>,
+) {
+    let mut reader = ChunkReader::new(stream);
+
+    while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
+        let chunk = match reader.read_chunk() {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                log::debug!("multi-TCP read failed: {error}");
+                break;
+            }
+        };
+
+        let mut frames = Vec::new();
+        let result = {
+            let mut guard = lock(&reassembler);
+            guard.push(chunk, &mut frames)
+        };
+        if let Err(error) = result {
+            log::warn!("multi-TCP reassembly failed: {error}");
+            break;
+        }
+        for frame in frames {
+            match frame {
+                Ok(frame) => {
+                    let _ = handle_frame(frame, &shared);
+                }
+                Err(error) => log::warn!("ignoring a malformed multi-TCP message: {error}"),
+            }
+        }
+    }
+
+    done.store(true, Ordering::Relaxed);
 }
 
 /// Reads frames, follows a routing redirect, and reconnects with a backoff when the
@@ -855,6 +1067,8 @@ fn read_loop(
             }
         }
     }
+
+    *lock(&shared.media) = None;
 
     if !shared.closed.swap(true, Ordering::Relaxed) {
         push_event(&shared, Event::State(State::Disconnected));
@@ -1527,6 +1741,7 @@ mod tests {
             writer: Mutex::new(None),
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
+            media: Mutex::new(None),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
             own_remote_input: None,

@@ -129,7 +129,11 @@ pub(crate) fn carrier_order(offer: &TransportOffer, allowed: RelayCarriers) -> V
     if offer.quic.is_some() && allowed.contains(RelayCarriers::QUIC) {
         order.push(Carrier::Quic);
     }
-    if offer.tcp.is_some() && offer.udp.is_some() && allowed.contains(RelayCarriers::MULTI_TCP) {
+    // The reference sender also requires a UDP offer before trying multi-TCP.
+    // avconduit accepts a TCP offer on its own so a receiver that only enables
+    // MULTI_TCP can use it; a real peer that offers both still gets the same
+    // order.
+    if offer.tcp.is_some() && allowed.contains(RelayCarriers::MULTI_TCP) {
         order.push(Carrier::MultiTcp);
     }
     if offer.udp.is_some() && allowed.contains(RelayCarriers::UDP_UNICAST) {
@@ -187,14 +191,14 @@ mod tests {
     }
 
     #[test]
-    fn multi_tcp_needs_both_tcp_and_udp_offers() {
+    fn multi_tcp_needs_a_tcp_offer() {
         let tcp_only = offer(r#"video_tcp_port_v1="6000" audio_tcp_port_v1="6001""#);
 
         assert_eq!(tcp_only.tcp, Some((6000, 6001)));
         assert_eq!(tcp_only.udp, None);
         assert_eq!(
             carrier_order(&tcp_only, RelayCarriers::ALL),
-            vec![Carrier::Inline]
+            vec![Carrier::MultiTcp, Carrier::Inline]
         );
 
         let tcp_and_udp = offer(

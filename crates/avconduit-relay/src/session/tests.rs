@@ -14,8 +14,8 @@ use avconduit_core::{
     AudioCodec, AudioFrame, BitDepth, Codec, ColorDescription, ColorMatrix, ColorMatrixKind,
     ColorPrimaries, ColorRange, ColorTransfer, ConduitError, EncodedAudio, EncodedFrame, Event,
     Kinds, KvmButtons, KvmEvent, MediaSink, MediaSource, Metadata, PictureInfo, PixelFormat,
-    PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat, State,
-    StreamQuality, TallyState, VideoFrame, planes_to_rgba8,
+    PlanarPicture, PlaneView, ReceiverConfig, ReconnectPolicy, RelayCarriers, RoutingTarget,
+    SampleFormat, State, StreamQuality, TallyState, VideoFrame, planes_to_rgba8,
 };
 
 use super::encoder::{PictureEncoder, ShqEncoder};
@@ -2903,4 +2903,99 @@ fn a_one_pixel_wide_422_frame_is_refused_by_the_sender() {
             other => panic!("{format} was refused for the wrong reason: {other:?}"),
         }
     }
+}
+
+/// A receiver that enables the multi-TCP carrier advertises its listeners and the
+/// source opens the two connections of each media type.
+#[test]
+fn a_multi_tcp_session_carries_a_picture_and_audio() {
+    let sender = Sender::bind_configured(
+        "127.0.0.1:0",
+        "Multi TCP Source",
+        None,
+        false,
+        RelayCarriers::MULTI_TCP,
+    )
+    .expect("bind the source");
+    let target = sender.local_addr().to_string();
+    let receiver = Receiver::connect_with(
+        &target,
+        &ReceiverConfig {
+            carriers: RelayCarriers::MULTI_TCP,
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+
+    send_picture(&sender, &gradient(64, 16, 7));
+
+    let picture = next_picture(&receiver);
+
+    assert_eq!((picture.width(), picture.height()), (64, 16));
+
+    send_audio_block(&sender, &audio_block(96));
+
+    let audio = next_audio(&receiver);
+
+    assert_eq!(audio.samples(), 96);
+    assert_eq!(audio.channels(), 2);
+}
+
+/// Two receivers on the multi-TCP carrier each get the same picture.
+#[test]
+fn two_multi_tcp_receivers_get_the_same_picture() {
+    let sender = Sender::bind_configured(
+        "127.0.0.1:0",
+        "Multi TCP Source",
+        None,
+        false,
+        RelayCarriers::MULTI_TCP,
+    )
+    .expect("bind the source");
+    let target = sender.local_addr().to_string();
+    let receivers: Vec<Receiver> = (0..2)
+        .map(|_| {
+            Receiver::connect_with(
+                &target,
+                &ReceiverConfig {
+                    carriers: RelayCarriers::MULTI_TCP,
+                    reconnect: ReconnectPolicy::None,
+                    ..ReceiverConfig::default()
+                },
+            )
+            .expect("connect a receiver")
+        })
+        .collect();
+
+    wait_for_sessions(&sender, 2);
+    send_picture(&sender, &mid_grey(64, 16));
+
+    let first = next_picture(&receivers[0]);
+    let second = next_picture(&receivers[1]);
+
+    assert_eq!(first.data(), second.data());
+    assert_eq!(sender.active_sessions(), 2);
+}
+
+/// A source that does not allow multi-TCP keeps the inline path even when the
+/// receiver offers its multi-TCP listeners.
+#[test]
+fn a_multi_tcp_offer_falls_back_to_inline_when_the_source_does_not_allow_it() {
+    let (sender, target) = source();
+    let receiver = Receiver::connect_with(
+        &target,
+        &ReceiverConfig {
+            carriers: RelayCarriers::MULTI_TCP,
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+    send_picture(&sender, &mid_grey(64, 16));
+    assert_eq!(next_picture(&receiver).width(), 64);
 }
