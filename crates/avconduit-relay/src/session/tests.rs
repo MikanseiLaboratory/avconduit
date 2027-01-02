@@ -3037,3 +3037,41 @@ fn a_udp_unicast_session_carries_a_picture_and_audio() {
     assert_eq!(audio.samples(), 96);
     assert_eq!(audio.channels(), 2);
 }
+
+/// A receiver that asks for multicast joins the groups announced by the source and
+/// receives video and audio from them.
+#[test]
+fn a_multicast_session_carries_a_picture_and_audio() {
+    let sender = Sender::bind_configured(
+        "127.0.0.1:0",
+        "Multicast Source",
+        None,
+        false,
+        RelayCarriers::UDP_MULTICAST,
+    )
+    .expect("bind the source");
+    let target = sender.local_addr().to_string();
+    let receiver = Receiver::connect_with(
+        &target,
+        &ReceiverConfig {
+            carriers: RelayCarriers::UDP_MULTICAST,
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+    send_picture(&sender, &gradient(64, 16, 11));
+
+    let picture = next_picture(&receiver);
+
+    assert_eq!((picture.width(), picture.height()), (64, 16));
+
+    send_audio_block(&sender, &audio_block(96));
+
+    let audio = next_audio(&receiver);
+
+    assert_eq!(audio.samples(), 96);
+    assert_eq!(audio.channels(), 2);
+}

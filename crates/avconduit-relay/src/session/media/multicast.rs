@@ -7,6 +7,7 @@
 #![allow(dead_code)] // used by the sender/receiver integration in the next step
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::xml::Element;
 use crate::wire::names;
@@ -28,6 +29,26 @@ pub(crate) struct MulticastOffer {
     pub(crate) proxy_id: u32,
     pub(crate) video_id: u32,
     pub(crate) audio_id: u32,
+}
+
+/// Fixed multicast ports for the proxy video, full video and audio streams.
+pub(crate) const PROXY_PORT: u16 = 29_250;
+pub(crate) const VIDEO_PORT: u16 = 29_251;
+pub(crate) const AUDIO_PORT: u16 = 29_252;
+
+static GROUP_COUNTER: AtomicU64 = AtomicU64::new(0x51ed_270b);
+
+/// A fresh multicast group in 239.255.0.0/16 with both host octets non-zero.
+pub(crate) fn random_group() -> Ipv4Addr {
+    let value = GROUP_COUNTER.fetch_add(0x9e37_79b9, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or_default();
+    let mixed = value ^ now.rotate_left(21);
+    let third = ((mixed >> 8) as u8).max(1);
+    let fourth = (mixed as u8).max(1);
+    Ipv4Addr::new(239, 255, third, fourth)
 }
 
 /// Builds the multicast announcement document for `offer`.

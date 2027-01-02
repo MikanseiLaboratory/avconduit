@@ -67,6 +67,7 @@ use super::audio;
 use super::carrier::TransportOffer;
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::media::multi_tcp::{ChunkReader, TICK, TcpReassembler};
+use super::media::multicast::{self, MulticastStream};
 use super::media::udp::{UdpReassembler, is_probe, probe_reply};
 use super::xml::{self, Element};
 use crate::codec::{self, Picture, Plane};
@@ -189,6 +190,12 @@ struct Shared {
 
     /// UDP unicast endpoints bound for the current session.
     udp_media: Mutex<Option<MediaEndpoints>>,
+
+    /// Multicast endpoints joined for the current session.
+    multicast_media: Mutex<Option<MediaEndpoints>>,
+
+    /// A multicast announcement waiting for the reading loop to join its groups.
+    pending_multicast: Mutex<Option<Vec<MulticastStream>>>,
 
     /// What the peer has told us about itself.
     peer: Mutex<Peer>,
@@ -314,6 +321,8 @@ impl Receiver {
             closed: AtomicBool::new(false),
             media: Mutex::new(None),
             udp_media: Mutex::new(None),
+            multicast_media: Mutex::new(None),
+            pending_multicast: Mutex::new(None),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
             own_remote_input,
@@ -533,6 +542,8 @@ impl Receiver {
         self.shared.events.close();
         *lock(&self.shared.media) = None;
         *lock(&self.shared.udp_media) = None;
+        *lock(&self.shared.multicast_media) = None;
+        *lock(&self.shared.pending_multicast) = None;
 
         if let Some(reader) = lock(&self.reader).take() {
             let _ = reader.join();
@@ -783,6 +794,9 @@ fn open_session(
         None
     };
     *lock(&shared.udp_media) = udp_endpoints;
+    if config.carriers.contains(RelayCarriers::UDP_MULTICAST) {
+        offer.multicast = true;
+    }
 
     connection.write_text(
         Kind::Control,
@@ -916,7 +930,7 @@ fn start_udp_unicast(
             thread::Builder::new()
                 .name("nct-udp-in".into())
                 .spawn(move || {
-                    receive_udp_stream(socket, id, shared, stop);
+                    receive_udp_stream(socket, id, shared, stop, true);
                 })?,
         );
     }
@@ -925,7 +939,14 @@ fn start_udp_unicast(
 }
 
 /// Answers probes and reassembles one UDP media stream into frames.
-fn receive_udp_stream(socket: UdpSocket, id: u32, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+fn receive_udp_stream(
+    socket: UdpSocket,
+    id: u32,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    answer_probes: bool,
+) {
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
     let mut reassembler = UdpReassembler::new(id, Limits::DEFAULT);
     let mut buffer = vec![0u8; 65_536];
     let mut out = Vec::new();
@@ -934,7 +955,7 @@ fn receive_udp_stream(socket: UdpSocket, id: u32, shared: Arc<Shared>, stop: Arc
         match socket.recv_from(&mut buffer) {
             Ok((length, from)) => {
                 let datagram = &buffer[..length];
-                if is_probe(datagram, &[id]) {
+                if answer_probes && is_probe(datagram, &[id]) {
                     if let Ok(probe) = <&[u8; 7]>::try_from(datagram) {
                         let _ = socket.send_to(&probe_reply(probe), from);
                     }
@@ -966,6 +987,54 @@ fn receive_udp_stream(socket: UdpSocket, id: u32, shared: Arc<Shared>, stop: Arc
             }
         }
     }
+}
+
+/// Joins the announced multicast streams and starts one receive thread per stream.
+fn start_multicast_endpoints(
+    shared: &Arc<Shared>,
+    streams: &[MulticastStream],
+    config: &ReceiverConfig,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    let (mut have_video, mut have_audio) = (false, false);
+
+    for stream in streams {
+        let is_video = match stream.kind.as_str() {
+            names::STREAM_TYPE_FULL if !have_video => {
+                have_video = true;
+                true
+            }
+            names::STREAM_TYPE_AUDIO if !have_audio => {
+                have_audio = true;
+                false
+            }
+            _ => continue,
+        };
+        let _ = is_video;
+
+        match multicast::join_stream(stream, config.interface) {
+            Ok(socket) => {
+                let shared = Arc::clone(shared);
+                let stop = Arc::clone(&stop);
+                let id = stream.id;
+                match thread::Builder::new()
+                    .name("nct-multicast-in".into())
+                    .spawn(move || receive_udp_stream(socket, id, shared, stop, false))
+                {
+                    Ok(thread) => threads.push(thread),
+                    Err(error) => log::warn!("multicast receive thread failed: {error}"),
+                }
+            }
+            Err(error) => log::warn!("multicast join for {} failed: {error}", stream.address),
+        }
+    }
+
+    *lock(&shared.multicast_media) = if threads.is_empty() {
+        None
+    } else {
+        Some(MediaEndpoints { stop, threads })
+    };
 }
 
 /// Serves one accepted sender connection: dial back to its source port, write the
@@ -1095,11 +1164,17 @@ fn read_loop(
             }
 
             match connection.read_frame_within(SESSION_POLL) {
-                Ok(Wait::Frame(frame)) => match handle_frame(frame, &shared) {
-                    Step::Continue => {}
-                    Step::Redirect => break,
-                    Step::Stop => break 'session,
-                },
+                Ok(Wait::Frame(frame)) => {
+                    let step = handle_frame(frame, &shared);
+                    if let Some(streams) = lock(&shared.pending_multicast).take() {
+                        start_multicast_endpoints(&shared, &streams, &config);
+                    }
+                    match step {
+                        Step::Continue => {}
+                        Step::Redirect => break,
+                        Step::Stop => break 'session,
+                    }
+                }
                 Ok(Wait::Idle) => {}
                 Ok(Wait::End) => {
                     // End of stream at a frame boundary is a clean end (§4.4), not an
@@ -1181,6 +1256,8 @@ fn read_loop(
 
     *lock(&shared.media) = None;
     *lock(&shared.udp_media) = None;
+    *lock(&shared.multicast_media) = None;
+    *lock(&shared.pending_multicast) = None;
 
     if !shared.closed.swap(true, Ordering::Relaxed) {
         push_event(&shared, Event::State(State::Disconnected));
@@ -1257,6 +1334,12 @@ fn handle_frame(frame: Frame, shared: &Shared) -> Step {
 
                 if is_control {
                     match Element::parse(text.as_bytes()) {
+                        Ok(element) if element.name() == names::MULTICAST_ANNOUNCEMENT => {
+                            *lock(&shared.pending_multicast) =
+                                Some(multicast::parse_announcement(text));
+
+                            Step::Continue
+                        }
                         Ok(element) => handle_text(&element, shared),
                         Err(error) => {
                             log::warn!("ignoring a malformed text message: {error}");
@@ -1855,6 +1938,8 @@ mod tests {
             closed: AtomicBool::new(false),
             media: Mutex::new(None),
             udp_media: Mutex::new(None),
+            multicast_media: Mutex::new(None),
+            pending_multicast: Mutex::new(None),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
             own_remote_input: None,
