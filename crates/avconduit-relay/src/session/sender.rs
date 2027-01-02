@@ -51,7 +51,9 @@
 //! accepts are the same setting.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{
+    IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -70,6 +72,7 @@ use super::carrier::{Carrier, TransportOffer, carrier_order};
 use super::encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait, audio_message, picture_message};
 use super::media::multi_tcp::write_striped;
+use super::media::udp::{Packets, probe, probe_reply};
 use super::xml::{self, Element};
 use crate::wire::names;
 use crate::wire::{Field, Kind, Layout, PictureHeader, color, kvm};
@@ -226,6 +229,9 @@ struct Session {
     /// The multi-TCP media path, when this session selected it.
     multi_tcp: Mutex<Option<MultiTcpPath>>,
 
+    /// The UDP unicast media path, when this session selected it.
+    udp: Mutex<Option<UdpPath>>,
+
     /// The stream this receiver last asked for (`control.md` §3.7).
     quality: Mutex<StreamQuality>,
 
@@ -277,6 +283,7 @@ impl Session {
             active: AtomicBool::new(false),
             tally: Mutex::new(Tally::default()),
             multi_tcp: Mutex::new(None),
+            udp: Mutex::new(None),
             quality: Mutex::new(StreamQuality::Full),
             remote_input: Mutex::new(None),
         }
@@ -368,6 +375,110 @@ fn tcp_pair(ip: IpAddr, port: u16) -> io::Result<[TcpStream; 2]> {
     }
 
     Ok([first, second])
+}
+
+/// The UDP unicast sockets, peer addresses and running packet sequence numbers.
+struct UdpPath {
+    video: UdpSocket,
+    audio: UdpSocket,
+    video_to: SocketAddr,
+    audio_to: SocketAddr,
+    video_id: u32,
+    audio_id: u32,
+    video_seq: u16,
+    audio_seq: u16,
+    video_packets: Packets,
+    audio_packets: Packets,
+}
+
+impl UdpPath {
+    fn connect(
+        ip: IpAddr,
+        (video_port, video_id): (u16, u32),
+        (audio_port, audio_id): (u16, u32),
+    ) -> io::Result<Self> {
+        probe_udp(ip, video_port, video_id)?;
+        probe_udp(ip, audio_port, audio_id)?;
+
+        let video = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let audio = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let _ = socket2::SockRef::from(&video).set_send_buffer_size(8 << 20);
+        let _ = socket2::SockRef::from(&audio).set_send_buffer_size(8 << 20);
+
+        Ok(Self {
+            video,
+            audio,
+            video_to: SocketAddr::new(ip, video_port),
+            audio_to: SocketAddr::new(ip, audio_port),
+            video_id,
+            audio_id,
+            video_seq: 0,
+            audio_seq: 0,
+            video_packets: Packets::default(),
+            audio_packets: Packets::default(),
+        })
+    }
+
+    fn send_video(&mut self, message: &[u8]) -> io::Result<()> {
+        self.video_packets.send_message(
+            &self.video,
+            self.video_to,
+            message,
+            self.video_id,
+            &mut self.video_seq,
+        )
+    }
+
+    fn send_audio(&mut self, message: &[u8]) -> io::Result<()> {
+        self.audio_packets.send_message(
+            &self.audio,
+            self.audio_to,
+            message,
+            self.audio_id,
+            &mut self.audio_seq,
+        )
+    }
+}
+
+/// Probes one UDP port twice and waits for the XOR reply.
+fn probe_udp(ip: IpAddr, port: u16, id: u32) -> io::Result<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let request = probe(id);
+    let expected = probe_reply(&request);
+    let mut answered = false;
+
+    for _ in 0..2 {
+        socket.send_to(&request, SocketAddr::new(ip, port))?;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            socket.set_read_timeout(Some(left))?;
+            let mut buffer = [0u8; 16];
+            match socket.recv_from(&mut buffer) {
+                Ok((length, _)) if buffer[..length] == expected[..] => {
+                    answered = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if answered {
+            break;
+        }
+    }
+
+    if answered {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no reply to the probes of UDP port {port}"),
+        ))
+    }
 }
 
 impl Sender {
@@ -875,6 +986,7 @@ impl Shared {
     fn retire(&self, session: &Arc<Session>) {
         session.active.store(false, Ordering::Relaxed);
         *lock(&session.multi_tcp) = None;
+        *lock(&session.udp) = None;
 
         if let Some(connection) = lock(&session.writer).take() {
             // §4.4: never write on after a partial write; shutting the socket down
@@ -904,6 +1016,7 @@ impl Shared {
         for session in self.snapshot() {
             session.active.store(false, Ordering::Relaxed);
             *lock(&session.multi_tcp) = None;
+            *lock(&session.udp) = None;
 
             if let Some(connection) = lock(&session.writer).take() {
                 connection.shutdown();
@@ -960,10 +1073,10 @@ impl Sender {
             ..audio::AudioHeader::fowt(samples as u32, u32::from(frame.channels()), frame.rate())
         };
         let mut written = 0u64;
-        let any_multi_tcp = sessions
+        let any_out_of_band = sessions
             .iter()
-            .any(|session| lock(&session.multi_tcp).is_some());
-        let message = if any_multi_tcp {
+            .any(|session| lock(&session.multi_tcp).is_some() || lock(&session.udp).is_some());
+        let message = if any_out_of_band {
             Some(audio_message(&header, &payload)?)
         } else {
             None
@@ -976,8 +1089,21 @@ impl Sender {
 
             let result = if let Some(path) = lock(&session.multi_tcp).as_mut() {
                 Some(
-                    path.send_audio(message.as_deref().expect("built for a multi-TCP session"))
-                        .map_err(ConduitError::Io),
+                    path.send_audio(
+                        message
+                            .as_deref()
+                            .expect("built for an out-of-band session"),
+                    )
+                    .map_err(ConduitError::Io),
+                )
+            } else if let Some(path) = lock(&session.udp).as_mut() {
+                Some(
+                    path.send_audio(
+                        message
+                            .as_deref()
+                            .expect("built for an out-of-band session"),
+                    )
+                    .map_err(ConduitError::Io),
                 )
             } else {
                 lock(&session.writer)
@@ -1045,10 +1171,10 @@ impl MediaSink for Sender {
         let index = self.shared.frame_index.fetch_add(1, Ordering::Relaxed);
         let header = picture_header(frame, &encoded, index, quality);
         let mut written = 0u64;
-        let any_multi_tcp = sessions
+        let any_out_of_band = sessions
             .iter()
-            .any(|session| lock(&session.multi_tcp).is_some());
-        let message = if any_multi_tcp {
+            .any(|session| lock(&session.multi_tcp).is_some() || lock(&session.udp).is_some());
+        let message = if any_out_of_band {
             Some(picture_message(&header, &encoded.payload)?)
         } else {
             None
@@ -1062,8 +1188,21 @@ impl MediaSink for Sender {
 
             let result = if let Some(path) = lock(&session.multi_tcp).as_mut() {
                 Some(
-                    path.send_video(message.as_deref().expect("built for a multi-TCP session"))
-                        .map_err(ConduitError::Io),
+                    path.send_video(
+                        message
+                            .as_deref()
+                            .expect("built for an out-of-band session"),
+                    )
+                    .map_err(ConduitError::Io),
+                )
+            } else if let Some(path) = lock(&session.udp).as_mut() {
+                Some(
+                    path.send_video(
+                        message
+                            .as_deref()
+                            .expect("built for an out-of-band session"),
+                    )
+                    .map_err(ConduitError::Io),
                 )
             } else {
                 lock(&session.writer)
@@ -1153,10 +1292,10 @@ impl MediaSink for Sender {
             metadata: String::new(),
         };
         let mut written = 0u64;
-        let any_multi_tcp = sessions
+        let any_out_of_band = sessions
             .iter()
-            .any(|session| lock(&session.multi_tcp).is_some());
-        let message = if any_multi_tcp {
+            .any(|session| lock(&session.multi_tcp).is_some() || lock(&session.udp).is_some());
+        let message = if any_out_of_band {
             Some(picture_message(&header, &frame.data)?)
         } else {
             None
@@ -1169,8 +1308,21 @@ impl MediaSink for Sender {
 
             let result = if let Some(path) = lock(&session.multi_tcp).as_mut() {
                 Some(
-                    path.send_video(message.as_deref().expect("built for a multi-TCP session"))
-                        .map_err(ConduitError::Io),
+                    path.send_video(
+                        message
+                            .as_deref()
+                            .expect("built for an out-of-band session"),
+                    )
+                    .map_err(ConduitError::Io),
+                )
+            } else if let Some(path) = lock(&session.udp).as_mut() {
+                Some(
+                    path.send_video(
+                        message
+                            .as_deref()
+                            .expect("built for an out-of-band session"),
+                    )
+                    .map_err(ConduitError::Io),
                 )
             } else {
                 lock(&session.writer)
@@ -1243,10 +1395,10 @@ impl MediaSink for Sender {
         }
 
         let mut written = 0u64;
-        let any_multi_tcp = sessions
+        let any_out_of_band = sessions
             .iter()
-            .any(|session| lock(&session.multi_tcp).is_some());
-        let message = if any_multi_tcp {
+            .any(|session| lock(&session.multi_tcp).is_some() || lock(&session.udp).is_some());
+        let message = if any_out_of_band {
             Some(audio_message(&header, &unit.data)?)
         } else {
             None
@@ -1259,8 +1411,21 @@ impl MediaSink for Sender {
 
             let result = if let Some(path) = lock(&session.multi_tcp).as_mut() {
                 Some(
-                    path.send_audio(message.as_deref().expect("built for a multi-TCP session"))
-                        .map_err(ConduitError::Io),
+                    path.send_audio(
+                        message
+                            .as_deref()
+                            .expect("built for an out-of-band session"),
+                    )
+                    .map_err(ConduitError::Io),
+                )
+            } else if let Some(path) = lock(&session.udp).as_mut() {
+                Some(
+                    path.send_audio(
+                        message
+                            .as_deref()
+                            .expect("built for an out-of-band session"),
+                    )
+                    .map_err(ConduitError::Io),
                 )
             } else {
                 lock(&session.writer)
@@ -1745,6 +1910,7 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                                 ) {
                                     Ok(path) => {
                                         *lock(&session.multi_tcp) = Some(path);
+                                        *lock(&session.udp) = None;
                                         selected = Carrier::MultiTcp;
                                         built = true;
                                         break;
@@ -1755,8 +1921,28 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                                     ),
                                 }
                             }
+                            Carrier::UdpUnicast => {
+                                let Some((video, audio)) = offer.udp else {
+                                    continue;
+                                };
+
+                                match UdpPath::connect(session.peer.ip(), video, audio) {
+                                    Ok(path) => {
+                                        *lock(&session.udp) = Some(path);
+                                        *lock(&session.multi_tcp) = None;
+                                        selected = Carrier::UdpUnicast;
+                                        built = true;
+                                        break;
+                                    }
+                                    Err(error) => log::debug!(
+                                        "UDP unicast to {} failed: {error}; trying the next carrier",
+                                        session.peer
+                                    ),
+                                }
+                            }
                             Carrier::Inline => {
                                 *lock(&session.multi_tcp) = None;
+                                *lock(&session.udp) = None;
                                 selected = Carrier::Inline;
                                 built = true;
                                 break;

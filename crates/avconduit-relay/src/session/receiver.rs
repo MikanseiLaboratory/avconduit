@@ -49,7 +49,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -67,6 +67,7 @@ use super::audio;
 use super::carrier::TransportOffer;
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::media::multi_tcp::{ChunkReader, TICK, TcpReassembler};
+use super::media::udp::{UdpReassembler, is_probe, probe_reply};
 use super::xml::{self, Element};
 use crate::codec::{self, Picture, Plane};
 use crate::wire::names;
@@ -185,6 +186,9 @@ struct Shared {
 
     /// Media endpoints bound for the current session (multi-TCP today; UDP/QUIC later).
     media: Mutex<Option<MediaEndpoints>>,
+
+    /// UDP unicast endpoints bound for the current session.
+    udp_media: Mutex<Option<MediaEndpoints>>,
 
     /// What the peer has told us about itself.
     peer: Mutex<Peer>,
@@ -309,6 +313,7 @@ impl Receiver {
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
             media: Mutex::new(None),
+            udp_media: Mutex::new(None),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
             own_remote_input,
@@ -527,6 +532,7 @@ impl Receiver {
 
         self.shared.events.close();
         *lock(&self.shared.media) = None;
+        *lock(&self.shared.udp_media) = None;
 
         if let Some(reader) = lock(&self.reader).take() {
             let _ = reader.join();
@@ -745,25 +751,38 @@ fn open_session(
         &xml::video(xml::Quality::from_stream(quality)),
     )?;
 
-    let (offer, endpoints) = if config.carriers.contains(RelayCarriers::MULTI_TCP) {
+    let mut offer = TransportOffer::default();
+    let endpoints = if config.carriers.contains(RelayCarriers::MULTI_TCP) {
         match start_multi_tcp(shared, config, peer_ip) {
-            Ok((video, audio, endpoints)) => (
-                TransportOffer {
-                    tcp: Some((video, audio)),
-                    ..TransportOffer::default()
-                },
-                Some(endpoints),
-            ),
+            Ok((video, audio, endpoints)) => {
+                offer.tcp = Some((video, audio));
+                Some(endpoints)
+            }
             Err(error) => {
                 log::warn!("multi-TCP endpoint could not start: {error}");
-                (TransportOffer::default(), None)
+                None
             }
         }
     } else {
-        (TransportOffer::default(), None)
+        None
     };
-
     *lock(&shared.media) = endpoints;
+
+    let udp_endpoints = if config.carriers.contains(RelayCarriers::UDP_UNICAST) {
+        match start_udp_unicast(shared, config) {
+            Ok((udp, endpoints)) => {
+                offer.udp = Some(udp);
+                Some(endpoints)
+            }
+            Err(error) => {
+                log::warn!("UDP unicast endpoint could not start: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    *lock(&shared.udp_media) = udp_endpoints;
 
     connection.write_text(
         Kind::Control,
@@ -855,6 +874,98 @@ fn start_multi_tcp(
     }
 
     Ok((video_port, audio_port, MediaEndpoints { stop, threads }))
+}
+
+static NEXT_UDP_ID: AtomicU64 = AtomicU64::new(0x9e37_79b9);
+
+fn next_udp_stream_id() -> u32 {
+    let counter = NEXT_UDP_ID.fetch_add(0x9e37_79b9, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or_default();
+    ((counter ^ now.rotate_left(17)) as u32) | 1
+}
+
+/// Binds the video and audio UDP unicast sockets for one session and returns the
+/// ports and stream identifiers with the endpoint handle.
+type UdpStreams = ((u16, u32), (u16, u32));
+
+fn start_udp_unicast(
+    shared: &Arc<Shared>,
+    config: &ReceiverConfig,
+) -> std::io::Result<(UdpStreams, MediaEndpoints)> {
+    let bind_ip = config
+        .interface
+        .map(IpAddr::V4)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    let mut streams = Vec::new();
+
+    for _ in 0..2 {
+        let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))?;
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+        let port = socket.local_addr()?.port();
+        let id = next_udp_stream_id();
+        streams.push((port, id));
+
+        let shared = Arc::clone(shared);
+        let stop = Arc::clone(&stop);
+        threads.push(
+            thread::Builder::new()
+                .name("nct-udp-in".into())
+                .spawn(move || {
+                    receive_udp_stream(socket, id, shared, stop);
+                })?,
+        );
+    }
+
+    Ok(((streams[0], streams[1]), MediaEndpoints { stop, threads }))
+}
+
+/// Answers probes and reassembles one UDP media stream into frames.
+fn receive_udp_stream(socket: UdpSocket, id: u32, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+    let mut reassembler = UdpReassembler::new(id, Limits::DEFAULT);
+    let mut buffer = vec![0u8; 65_536];
+    let mut out = Vec::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        match socket.recv_from(&mut buffer) {
+            Ok((length, from)) => {
+                let datagram = &buffer[..length];
+                if is_probe(datagram, &[id]) {
+                    if let Ok(probe) = <&[u8; 7]>::try_from(datagram) {
+                        let _ = socket.send_to(&probe_reply(probe), from);
+                    }
+                    continue;
+                }
+
+                reassembler.push(datagram, &mut out);
+                for frame in out.drain(..) {
+                    match frame {
+                        Ok(frame) => {
+                            let _ = handle_frame(frame, &shared);
+                        }
+                        Err(error) => {
+                            log::warn!("ignoring a malformed UDP media message: {error}");
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => {
+                log::debug!("UDP receive failed: {error}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 /// Serves one accepted sender connection: dial back to its source port, write the
@@ -1069,6 +1180,7 @@ fn read_loop(
     }
 
     *lock(&shared.media) = None;
+    *lock(&shared.udp_media) = None;
 
     if !shared.closed.swap(true, Ordering::Relaxed) {
         push_event(&shared, Event::State(State::Disconnected));
@@ -1742,6 +1854,7 @@ mod tests {
             events: Queue::new(EVENT_QUEUE),
             closed: AtomicBool::new(false),
             media: Mutex::new(None),
+            udp_media: Mutex::new(None),
             peer: Mutex::new(Peer::default()),
             requested_quality: Mutex::new(StreamQuality::Full),
             own_remote_input: None,

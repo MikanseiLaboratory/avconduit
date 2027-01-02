@@ -2999,3 +2999,41 @@ fn a_multi_tcp_offer_falls_back_to_inline_when_the_source_does_not_allow_it() {
     send_picture(&sender, &mid_grey(64, 16));
     assert_eq!(next_picture(&receiver).width(), 64);
 }
+
+/// A receiver that enables UDP unicast advertises its sockets and stream ids; the
+/// source probes both ports and sends the media as FEC groups.
+#[test]
+fn a_udp_unicast_session_carries_a_picture_and_audio() {
+    let sender = Sender::bind_configured(
+        "127.0.0.1:0",
+        "UDP Source",
+        None,
+        false,
+        RelayCarriers::UDP_UNICAST,
+    )
+    .expect("bind the source");
+    let target = sender.local_addr().to_string();
+    let receiver = Receiver::connect_with(
+        &target,
+        &ReceiverConfig {
+            carriers: RelayCarriers::UDP_UNICAST,
+            reconnect: ReconnectPolicy::None,
+            ..ReceiverConfig::default()
+        },
+    )
+    .expect("connect the receiver");
+
+    wait_for_sessions(&sender, 1);
+    send_picture(&sender, &gradient(64, 16, 9));
+
+    let picture = next_picture(&receiver);
+
+    assert_eq!((picture.width(), picture.height()), (64, 16));
+
+    send_audio_block(&sender, &audio_block(96));
+
+    let audio = next_audio(&receiver);
+
+    assert_eq!(audio.samples(), 96);
+    assert_eq!(audio.channels(), 2);
+}
