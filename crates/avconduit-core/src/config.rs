@@ -84,6 +84,61 @@ impl RoutingTarget {
     }
 }
 
+/// Which relay media carriers a source may open or a receiver may offer.
+///
+/// The value is a set of bits: combine carriers with [`RelayCarriers::union`]. The
+/// default is [`RelayCarriers::INLINE`], which keeps the original control-connection
+/// media path. `QUIC` is honoured only by a build that has the relay `quic` feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayCarriers(u8);
+
+impl RelayCarriers {
+    /// Media written inline on the control connection.
+    pub const INLINE: Self = Self(1 << 0);
+    /// Media striped over two TCP connections per media type.
+    pub const MULTI_TCP: Self = Self(1 << 1);
+    /// Media over UDP unicast with 15 + 1 FEC.
+    pub const UDP_UNICAST: Self = Self(1 << 2);
+    /// Media over UDP multicast with FEC.
+    pub const UDP_MULTICAST: Self = Self(1 << 3);
+    /// Media over the QUIC link, when the relay `quic` feature is built.
+    pub const QUIC: Self = Self(1 << 4);
+    /// No carriers.
+    pub const NONE: Self = Self(0);
+    /// Every carrier this crate knows.
+    pub const ALL: Self = Self(0x1f);
+
+    /// The carriers in either set.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The carriers in both sets.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Whether every carrier in `other` is in this set.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether this set names no carrier.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl Default for RelayCarriers {
+    fn default() -> Self {
+        Self::INLINE
+    }
+}
+
 /// How a sender behaves.
 #[derive(Clone, Debug)]
 pub struct SenderConfig {
@@ -94,6 +149,13 @@ pub struct SenderConfig {
     ///
     /// See [`DiscoveryConfig::interface`]; the same warning applies.
     pub interface: Option<Ipv4Addr>,
+    /// Which relay media carriers this source may open.
+    ///
+    /// The default is [`RelayCarriers::INLINE`]. A receiver advertises what it is
+    /// willing to accept in its enabled-streams element; the source chooses from
+    /// the intersection and falls back to the inline carrier when a carrier cannot
+    /// be opened.
+    pub carriers: RelayCarriers,
     /// Protects the session when the transport supports it.
     pub passphrase: Option<Arc<str>>,
     /// How many frames may wait for the network before sends fail with
@@ -136,6 +198,7 @@ impl Default for SenderConfig {
         Self {
             transport: None,
             interface: None,
+            carriers: RelayCarriers::default(),
             passphrase: None,
             queue_depth: 4,
             groups: alloc::vec![String::from("public")],
@@ -177,6 +240,12 @@ pub struct ReceiverConfig {
     ///
     /// See [`DiscoveryConfig::interface`]; the same warning applies.
     pub interface: Option<Ipv4Addr>,
+    /// Which relay media carriers this receiver offers to a source.
+    ///
+    /// The default is [`RelayCarriers::INLINE`]. Offer other carriers here to have
+    /// the receiver bind their media endpoints and advertise them in its
+    /// enabled-streams element.
+    pub carriers: RelayCarriers,
     /// Requests a pixel layout. When set, the transport converts; when unset,
     /// frames arrive in whatever layout the transport decodes natively.
     pub preferred_format: Option<PixelFormat>,
@@ -213,6 +282,7 @@ impl Default for ReceiverConfig {
         Self {
             kinds: Kinds::VIDEO | Kinds::AUDIO,
             interface: None,
+            carriers: RelayCarriers::default(),
             preferred_format: None,
             audio_max_latency: Duration::from_millis(100),
             reconnect: ReconnectPolicy::default(),
@@ -252,6 +322,13 @@ impl SenderConfig {
         self.accepts_input = accepts;
         self
     }
+
+    /// Chooses which relay media carriers this source may open.
+    #[must_use]
+    pub fn with_carriers(mut self, carriers: RelayCarriers) -> Self {
+        self.carriers = carriers;
+        self
+    }
 }
 
 impl ReceiverConfig {
@@ -269,6 +346,13 @@ impl ReceiverConfig {
     #[must_use]
     pub fn with_remote_input(mut self, address: impl Into<String>) -> Self {
         self.remote_input = Some(address.into());
+        self
+    }
+
+    /// Chooses which relay media carriers this receiver offers to a source.
+    #[must_use]
+    pub fn with_carriers(mut self, carriers: RelayCarriers) -> Self {
+        self.carriers = carriers;
         self
     }
 }
@@ -301,6 +385,21 @@ mod tests {
                 .with_follow_routing(false)
                 .follow_routing
         );
+    }
+
+    #[test]
+    fn the_inline_carrier_is_the_default_and_carriers_compose() {
+        let carriers = RelayCarriers::INLINE.union(RelayCarriers::MULTI_TCP);
+
+        assert_eq!(RelayCarriers::default(), RelayCarriers::INLINE);
+        assert!(carriers.contains(RelayCarriers::INLINE));
+        assert!(carriers.contains(RelayCarriers::MULTI_TCP));
+        assert!(!carriers.contains(RelayCarriers::UDP_UNICAST));
+        assert_eq!(
+            carriers.intersection(RelayCarriers::MULTI_TCP),
+            RelayCarriers::MULTI_TCP
+        );
+        assert!(RelayCarriers::NONE.is_empty());
     }
 
     #[test]

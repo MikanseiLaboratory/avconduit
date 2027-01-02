@@ -59,12 +59,13 @@ use std::time::{Duration, Instant};
 
 use avconduit_core::{
     AudioCodec, AudioFrame, Codec, ConduitError, EncodedAudio, EncodedFrame, Event, KvmEvent,
-    MediaSink, Metadata, RoutingTarget, Statistics, StreamQuality, StreamStats, TallyState,
-    VideoFrame,
+    MediaSink, Metadata, RelayCarriers, RoutingTarget, Statistics, StreamQuality, StreamStats,
+    TallyState, VideoFrame,
 };
 use avconduit_net::Queue;
 
 use super::audio;
+use super::carrier::{Carrier, TransportOffer, carrier_order};
 use super::encoder::{EncodedPicture, PictureEncoder, ShqEncoder};
 use super::frame::{Connection, Frame, Limits, SESSION_POLL, Wait};
 use super::xml::{self, Element};
@@ -125,6 +126,9 @@ pub struct Sender {
 struct Shared {
     /// The name to report in the identify element.
     name: String,
+
+    /// Which media carriers this source may open.
+    carriers: RelayCarriers,
 
     /// Whether this source advertises the remote-input capability and accepts
     /// events.
@@ -307,7 +311,7 @@ impl Sender {
         name: &str,
         encoder: Arc<dyn PictureEncoder>,
     ) -> Result<Self, ConduitError> {
-        Self::bind_routing(addr, name, encoder, None, false)
+        Self::bind_routing(addr, name, encoder, None, false, RelayCarriers::default())
     }
 
     /// Listens on `addr`, reporting `name`, and accepts remote input.
@@ -327,7 +331,14 @@ impl Sender {
         addr: impl ToSocketAddrs,
         name: &str,
     ) -> Result<Self, ConduitError> {
-        Self::bind_routing(addr, name, Arc::new(ShqEncoder), None, true)
+        Self::bind_routing(
+            addr,
+            name,
+            Arc::new(ShqEncoder),
+            None,
+            true,
+            RelayCarriers::default(),
+        )
     }
 
     /// Listens on `addr` as a routing source that points every receiver at `target`
@@ -366,7 +377,32 @@ impl Sender {
             ));
         }
 
-        Self::bind_routing(addr, name, Arc::new(ShqEncoder), Some(target), false)
+        Self::bind_routing(
+            addr,
+            name,
+            Arc::new(ShqEncoder),
+            Some(target),
+            false,
+            RelayCarriers::default(),
+        )
+    }
+
+    /// The facade's constructor: a source with the configured carrier set.
+    pub(crate) fn bind_configured(
+        addr: impl ToSocketAddrs,
+        name: &str,
+        routing: Option<RoutingTarget>,
+        accepts_input: bool,
+        carriers: RelayCarriers,
+    ) -> Result<Self, ConduitError> {
+        Self::bind_routing(
+            addr,
+            name,
+            Arc::new(ShqEncoder),
+            routing,
+            accepts_input,
+            carriers,
+        )
     }
 
     /// The one constructor: a source, optionally a router.
@@ -376,12 +412,14 @@ impl Sender {
         encoder: Arc<dyn PictureEncoder>,
         routing: Option<RoutingTarget>,
         accepts_input: bool,
+        carriers: RelayCarriers,
     ) -> Result<Self, ConduitError> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
         let shared = Arc::new(Shared {
             name: name.to_owned(),
+            carriers,
             accepts_input,
             routing: Mutex::new(routing),
             encoder,
@@ -1528,6 +1566,30 @@ fn handle_frame(frame: Frame, shared: &Shared, session: &Arc<Session>) -> bool {
                     // idle.
                     let video = element.flag(names::VIDEO).unwrap_or(false);
                     let audio = element.flag(names::AUDIO).unwrap_or(false);
+                    let offer = TransportOffer::parse(&element);
+                    let order = carrier_order(&offer, shared.carriers);
+
+                    if offer.is_inline_only() {
+                        log::debug!("receiver offered only the inline carrier");
+                    }
+
+                    for carrier in order.iter().filter(|carrier| **carrier != Carrier::Inline) {
+                        log::debug!(
+                            "receiver offered {}; that carrier is not built yet, trying the next",
+                            carrier.label()
+                        );
+                    }
+
+                    let selected = order
+                        .iter()
+                        .copied()
+                        .find(|carrier| *carrier == Carrier::Inline)
+                        .unwrap_or(Carrier::Inline);
+                    log::debug!(
+                        "receiver {} selected the {} carrier",
+                        session.peer,
+                        selected.label()
+                    );
 
                     if !video && !audio {
                         log::warn!(

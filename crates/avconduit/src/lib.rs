@@ -54,9 +54,9 @@ pub use avconduit_core::{
     AudioCodec, AudioFrame, BitDepth, Capabilities, Codec, ColorDescription, ColorMatrix,
     ColorMatrixKind, ColorPrimaries, ColorRange, ColorTransfer, ConduitError, DiscoveryConfig,
     EncodedAudio, EncodedFrame, Event, Frame, Kinds, KvmButtons, KvmEvent, Metadata, PeerInfo,
-    PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy, RoutingTarget, SampleFormat,
-    SenderConfig, SimdCaps, SourceId, SourceInfo, State, Statistics, StreamQuality, StreamStats,
-    TallyState, Transport, VideoFrame, simd_capabilities,
+    PictureInfo, PixelFormat, ReceiverConfig, ReconnectPolicy, RelayCarriers, RoutingTarget,
+    SampleFormat, SenderConfig, SimdCaps, SourceId, SourceInfo, State, Statistics, StreamQuality,
+    StreamStats, TallyState, Transport, VideoFrame, simd_capabilities,
 };
 pub use discovery::{Discovery, DiscoveryEvent};
 

@@ -68,13 +68,13 @@ impl BackendFactory for Relay {
         let address = std::net::SocketAddr::new(std::net::IpAddr::V4(interface), 0);
         // UNVERIFIED: SenderConfig has no port and this layer does not announce, so
         // the source takes an ephemeral port and a caller reads `local_addr`.
-        let sender = match &config.routing {
-            Some(target) => session::Sender::bind_router_named(address, name, target.clone())?,
-            None if config.accepts_input => {
-                session::Sender::bind_named_accepting_input(address, name)?
-            }
-            None => session::Sender::bind_named(address, name)?,
-        };
+        let sender = session::Sender::bind_configured(
+            address,
+            name,
+            config.routing.clone(),
+            config.accepts_input,
+            config.carriers,
+        )?;
 
         // Announce only once the port is known: the record carries it, and a source
         // nobody can resolve is the same as no source.

@@ -186,6 +186,7 @@
 //!   with no transport attributes is the form this layer sends.
 
 pub mod audio;
+mod carrier;
 pub mod encoder;
 pub mod frame;
 pub mod receiver;

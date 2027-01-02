@@ -15,6 +15,7 @@
 
 use avconduit_core::{ConduitError, StreamQuality};
 
+use super::carrier::TransportOffer;
 use crate::wire::names;
 
 /// The advertised text kind, `3`, as a decimal string (§3.7).
@@ -129,16 +130,58 @@ pub fn keyframe() -> String {
 /// are the whole difference between "a session opened" and "pictures arrive".
 #[must_use]
 pub fn enabled_streams(video: bool, audio: bool, text: bool) -> String {
-    element(
-        names::ENABLED_STREAMS,
-        &[
-            (names::VIDEO, bool_value(video)),
-            (names::AUDIO, bool_value(audio)),
-            (names::TEXT, bool_value(text)),
-            (names::SKIP_BLOCK, "true"),
-            (names::SHORT_DC, "true"),
-        ],
-    )
+    enabled_streams_with_offer(video, audio, text, &TransportOffer::default())
+}
+
+/// Which media a receiver wants, with the transport attributes it offers.
+///
+/// The attributes are the offer the source selects a carrier from (`transport.md`
+/// §2.2). An empty offer writes exactly the inline-only element.
+#[must_use]
+pub(crate) fn enabled_streams_with_offer(
+    video: bool,
+    audio: bool,
+    text: bool,
+    offer: &TransportOffer,
+) -> String {
+    let mut attributes: Vec<(&str, String)> = vec![
+        (names::VIDEO, bool_value(video).to_owned()),
+        (names::AUDIO, bool_value(audio).to_owned()),
+        (names::TEXT, bool_value(text).to_owned()),
+        (names::SKIP_BLOCK, "true".to_owned()),
+        (names::SHORT_DC, "true".to_owned()),
+    ];
+
+    if offer.multicast {
+        attributes.push((names::VIDEO_MULTICAST, "true".to_owned()));
+        attributes.push((names::AUDIO_MULTICAST, "true".to_owned()));
+    }
+
+    if let Some(((video_port, video_id), (audio_port, audio_id))) = offer.udp {
+        attributes.push((names::VIDEO_UNICAST_PORT, video_port.to_string()));
+        attributes.push((names::VIDEO_UNICAST_ID, video_id.to_string()));
+        attributes.push((names::AUDIO_UNICAST_PORT, audio_port.to_string()));
+        attributes.push((names::AUDIO_UNICAST_ID, audio_id.to_string()));
+    }
+
+    if let Some((video_port, audio_port)) = offer.tcp {
+        attributes.push((names::VIDEO_TCP_PORT, video_port.to_string()));
+        attributes.push((names::AUDIO_TCP_PORT, audio_port.to_string()));
+    }
+
+    if let Some((port, video_id, audio_id)) = offer.quic {
+        attributes.push((names::VIDEO_QUIC_PORT, port.to_string()));
+        attributes.push((names::VIDEO_QUIC_ID, video_id.to_string()));
+        attributes.push((names::AUDIO_QUIC_PORT, port.to_string()));
+        attributes.push((names::AUDIO_QUIC_ID, audio_id.to_string()));
+    }
+
+    let references: Vec<(&str, &str)> = attributes
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+
+    element(names::ENABLED_STREAMS, &references)
 }
 
 /// The message with which a routing source sends a receiver to the real source
@@ -600,6 +643,42 @@ mod tests {
                     (names::TEXT, "true"),
                     (names::SKIP_BLOCK, "true"),
                     (names::SHORT_DC, "true"),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn enabled_streams_with_an_offer_carries_every_transport_attribute() {
+        let offer = TransportOffer {
+            quic: Some((5990, 7, 8)),
+            udp: Some(((6100, 9), (6101, 10))),
+            tcp: Some((6000, 6001)),
+            multicast: true,
+        };
+
+        assert_eq!(
+            enabled_streams_with_offer(true, true, true, &offer),
+            documented_bytes(
+                names::ENABLED_STREAMS,
+                &[
+                    (names::VIDEO, "true"),
+                    (names::AUDIO, "true"),
+                    (names::TEXT, "true"),
+                    (names::SKIP_BLOCK, "true"),
+                    (names::SHORT_DC, "true"),
+                    (names::VIDEO_MULTICAST, "true"),
+                    (names::AUDIO_MULTICAST, "true"),
+                    (names::VIDEO_UNICAST_PORT, "6100"),
+                    (names::VIDEO_UNICAST_ID, "9"),
+                    (names::AUDIO_UNICAST_PORT, "6101"),
+                    (names::AUDIO_UNICAST_ID, "10"),
+                    (names::VIDEO_TCP_PORT, "6000"),
+                    (names::AUDIO_TCP_PORT, "6001"),
+                    (names::VIDEO_QUIC_PORT, "5990"),
+                    (names::VIDEO_QUIC_ID, "7"),
+                    (names::AUDIO_QUIC_PORT, "5990"),
+                    (names::AUDIO_QUIC_ID, "8"),
                 ]
             )
         );
