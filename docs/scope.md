@@ -106,9 +106,9 @@ carrier is opt-in.
 | Carrier | Definition of done | State |
 |---|---|---|
 | Inline | Media on the control connection, the compatibility fallback | done; default |
-| multi-TCP | Two TCP connections per media type, striped chunks, ticks and reassembly | done in-library; loopback tests `session::tests::a_multi_tcp_session_carries_a_picture_and_audio`, `two_multi_tcp_receivers_get_the_same_picture`, `a_multi_tcp_offer_falls_back_to_inline_when_the_source_does_not_allow_it`; real-peer interop not yet run |
-| UDP unicast + FEC (RUDP) | probe/reply, 15+1 FEC, sequence resync and fallback | done in-library; loopback test `session::tests::a_udp_unicast_session_carries_a_picture_and_audio`; unit tests `session::media::udp::tests::*`; real-peer interop not yet run |
-| UDP multicast | announcement, group join/send, TTL 1 and FEC | done in-library; loopback test `session::tests::a_multicast_session_carries_a_picture_and_audio`; the proxy entry shares the full video stream, and real-peer interop is not yet run |
+| multi-TCP | Two TCP connections per media type, striped chunks, ticks and reassembly | done in-library; loopback tests `session::tests::a_multi_tcp_session_carries_a_picture_and_audio`, `two_multi_tcp_receivers_get_the_same_picture`, `a_multi_tcp_offer_falls_back_to_inline_when_the_source_does_not_allow_it`; vMix Pro 30.0.0.25 source delivered 1920x1080 video + 48 kHz stereo when TCP+UDP were offered |
+| UDP unicast + FEC (RUDP) | probe/reply, 15+1 FEC, sequence resync and fallback | done in-library; loopback test `session::tests::a_udp_unicast_session_carries_a_picture_and_audio`; unit tests `session::media::udp::tests::*`; vMix Pro 30.0.0.25 source delivered 1920x1080 video + 48 kHz stereo with UDP only offered |
+| UDP multicast | announcement, group join/send, TTL 1 and FEC | done in-library; loopback test `session::tests::a_multicast_session_carries_a_picture_and_audio`; a vMix multicast-only offer delivered video+audio, though that probe does not distinguish multicast from inline fallback; the proxy entry shares the full video stream |
 | QUIC link | Stream-based QUIC media carrier | **not implemented**; tracked separately |
 | Selection | multicast when both sides allow it, then QUIC, multi-TCP, UDP unicast, inline | `session::carrier::tests::*`; QUIC is skipped until built, and multi-TCP can be selected from a TCP-only offer |
 

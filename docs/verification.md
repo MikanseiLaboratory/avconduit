@@ -133,9 +133,12 @@ The default carrier remains inline. The opt-in carriers and their local evidence
 - `session::tests::a_multicast_session_carries_a_picture_and_audio` and `session::media::multicast::tests::*` — announcement round-trip, malformed stream refusal and multicast loopback video/audio.
 - `session::carrier::tests::*` — offer parsing, zero/out-of-range port refusal, and the documented selection order.
 
-These are loopback tests in the library suite. Real-peer interoperability has not
-been run for the new carriers yet; the multicast proxy entry shares the full video
-group, and QUIC is not implemented.
+Real-peer check (2027-01-02, vMix Pro 30.0.0.25 NDI source `DESKTOP-BUIITN0
+(vMix - Output 1)`): offering only UDP unicast received 1920x1080 video and 48 kHz
+stereo audio; offering multi-TCP + UDP also received video and audio; offering
+multicast only also received, though that probe does not distinguish multicast from
+an inline fallback. The multicast proxy entry shares the full video group, and QUIC
+is not implemented.
 
 ### The bridge example
 
